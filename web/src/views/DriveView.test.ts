@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
+import { reactive } from "vue";
+import { visibleEntries, type Entry, type SortDirection, type SortKey } from "@/util/fileOrder";
 import DriveView from "./DriveView.vue";
 import { useConfirm } from "@/composables/useConfirm";
 import { usePrompt } from "@/composables/usePrompt";
@@ -14,12 +16,13 @@ const STUB = vi.hoisted(() => ({
   currentFolderId: null as string | null,
   displayNames: {} as Record<string, string>,
   displayMimes: {} as Record<string, string>,
+  displayCreatedAt: {} as Record<string, number>,
   setPage: vi.fn(),
   previewLoading: false,
   currentMode: "auto",
   effectiveMode: "normal",
   setFolderMode: vi.fn().mockResolvedValue(undefined),
-  paginatedView: [] as Array<{ kind: "folder" | "file"; folder?: { id: string; name: string }; file?: FileMeta }>,
+  entries: [] as Entry[],
   files: [] as FileMeta[],
   preview: null as { meta: FileMeta; url: string; kind: string; name: string; player?: unknown } | null,
   remove: vi.fn().mockResolvedValue(undefined),
@@ -39,7 +42,7 @@ vi.mock("@/stores/files", () => ({
   useFilesStore: () => ({
     get files() { return STUB.files; },
     loading: false, error: null, uploading: false, uploadProgress: 0,
-    downloading: false, displayNames: STUB.displayNames, displayMimes: STUB.displayMimes, activeUploads: [],
+    downloading: false, displayNames: STUB.displayNames, displayMimes: STUB.displayMimes, displayCreatedAt: STUB.displayCreatedAt, activeUploads: [],
     get previewLoading() { return STUB.previewLoading; },
     activeDownloads: [] as { fileId: string; name: string; progress: number; phase: string }[],
     fileParents: {},
@@ -56,15 +59,19 @@ vi.mock("@/stores/files", () => ({
 vi.mock("@/stores/folders", () => ({
   PAGE_SIZE: 50,
   FolderModeUnsupportedError: class extends Error {},
-  useFoldersStore: () => ({
+  useFoldersStore: () => reactive({
     folders: [],
     get currentFolderId() { return STUB.currentFolderId; },
     get currentMode() { return STUB.currentMode; },
     get effectiveMode() { return STUB.effectiveMode; },
     setFolderMode: STUB.setFolderMode, page: 0, loading: false, error: null,
-    breadcrumbs: [], totalPages: 1,
-    get combinedChildren() { return STUB.paginatedView; },
-    get paginatedView() { return STUB.paginatedView.slice(0, 50); },
+    breadcrumbs: [],
+    sortKey: "createdAt" as SortKey, sortDir: "desc" as SortDirection, search: "",
+    get combinedChildren() {
+      return visibleEntries(STUB.entries, STUB.displayNames, STUB.displayCreatedAt, this.search, this.sortKey, this.sortDir);
+    },
+    get totalPages() { return Math.max(1, Math.ceil(this.combinedChildren.length / 50)); },
+    get paginatedView() { return this.combinedChildren.slice(this.page * 50, (this.page + 1) * 50); },
     loadTree: STUB.loadTree, navigateTo: vi.fn(), setPage: STUB.setPage,
     createFolder: vi.fn().mockResolvedValue(undefined), renameFolder: vi.fn().mockResolvedValue(undefined),
     moveFolder: vi.fn().mockResolvedValue(undefined), deleteFolder: STUB.deleteFolder,
@@ -102,12 +109,13 @@ describe("DriveView", () => {
     STUB.currentMode = "auto";
     STUB.effectiveMode = "normal";
     STUB.setFolderMode.mockClear();
-    STUB.paginatedView = [];
+    STUB.entries = [];
     STUB.files = [];
     STUB.preview = null;
     STUB.previewLoading = false;
     STUB.displayNames = {};
     STUB.displayMimes = {};
+    STUB.displayCreatedAt = {};
     STUB.setPage.mockClear();
     STUB.remove.mockClear();
     STUB.deleteFolder.mockClear();
@@ -152,7 +160,7 @@ describe("DriveView", () => {
     setActivePinia(createPinia());
     STUB.currentFolderId = "album";
     STUB.effectiveMode = "photos";
-    STUB.paginatedView = [{ kind: "file", file: makeFile("photo") }];
+    STUB.entries = [{ kind: "file", file: makeFile("photo") }];
     const w = mount(DriveView, { global: { stubs: { ...stubs, FileThumbnail: true }, plugins: [i18n] } });
     await flushPromises();
     expect(w.find('[data-view="gallery"]').exists()).toBe(true);
@@ -164,6 +172,27 @@ describe("DriveView", () => {
     expect((select.element as HTMLSelectElement).value).toBe("auto");
   });
 
+  it("switches between creation time and filename in the gallery toolbar", async () => {
+    setActivePinia(createPinia());
+    STUB.effectiveMode = "photos";
+    STUB.entries = ["a", "b", "c"].map(id => ({ kind: "file", file: makeFile(id) }));
+    STUB.displayNames = { a: "fox-2.jpg", b: "fox-1.jpg", c: "fox-3.jpg" };
+    STUB.displayCreatedAt = { a: 300, b: 100, c: 200 };
+    const w = mount(DriveView, { global: { stubs: { ...stubs, FileThumbnail: true }, plugins: [i18n] } });
+    await flushPromises();
+    const covers = () => w.findAll('[data-view="gallery"] button[id^="drive-file-"]').map(el => el.attributes("title"));
+    expect(covers()).toEqual(["fox-2.jpg", "fox-3.jpg", "fox-1.jpg"]);
+    const picker = w.get('select[aria-label="Sort by"]');
+    await picker.setValue("name");
+    expect(covers()).toEqual(["fox-1.jpg", "fox-2.jpg", "fox-3.jpg"]);
+    await w.get('button[aria-label="Switch to descending order"]').trigger("click");
+    expect(covers()).toEqual(["fox-3.jpg", "fox-2.jpg", "fox-1.jpg"]);
+    await picker.setValue("createdAt");
+    await w.get('button[aria-label="Switch to ascending order"]').trigger("click");
+    expect(covers()).toEqual(["fox-1.jpg", "fox-3.jpg", "fox-2.jpg"]);
+    w.unmount();
+  });
+
   it("follows filtered cover order across pages, skips ineligible files and updates the page after a successful switch", async () => {
     setActivePinia(createPinia());
     const current = makeFile("b");
@@ -173,12 +202,12 @@ describe("DriveView", () => {
     STUB.displayNames = { a: "trip-a.jpg", b: "trip-b.jpg", c: "trip-z.jpg", d: "trip-c.jpg",
       skip: "other.jpg", doc: "trip-b2.jpg", pending: "trip-b3.jpg", huge: "trip-b4.jpg" };
     STUB.displayMimes.doc = "text/plain";
-    STUB.paginatedView = [
+    STUB.entries = [
       { kind: "file", file: current }, { kind: "file", file: makeFile("skip") },
       { kind: "file", file: makeFile("a") }, { kind: "file", file: makeFile("doc") },
       { kind: "file", file: { ...makeFile("pending"), status: "pending" } },
       { kind: "file", file: { ...makeFile("huge"), total_size: 1024 ** 3 } },
-      ...Array.from({ length: 44 }, (_, i) => ({ kind: "folder" as const, folder: { name: "folder", id: String(i) } })),
+      ...Array.from({ length: 45 }, (_, i) => ({ kind: "folder" as const, folder: { name: "trip folder", id: String(i) } })),
       { kind: "file", file: other }, { kind: "file", file: target },
     ];
     const w = mount(DriveView, { global: { stubs, plugins: [i18n] } });
@@ -206,7 +235,7 @@ describe("DriveView", () => {
   describe("bulk delete", () => {
     it("removes every selected file and clears selection when confirmed", async () => {
       setActivePinia(createPinia());
-      STUB.paginatedView = [
+      STUB.entries = [
         { kind: "file", file: makeFile("f1") },
         { kind: "file", file: makeFile("f2") },
       ];
@@ -233,7 +262,7 @@ describe("DriveView", () => {
 
     it("deletes nothing when the confirm dialog is cancelled", async () => {
       setActivePinia(createPinia());
-      STUB.paginatedView = [
+      STUB.entries = [
         { kind: "file", file: makeFile("f1") },
         { kind: "file", file: makeFile("f2") },
       ];

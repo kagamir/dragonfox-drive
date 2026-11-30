@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { setActivePinia, createPinia } from "pinia";
 import { flushPromises } from "@vue/test-utils";
-import { toBase64, type Manifest } from "@/crypto/file";
+import { parseManifest, toBase64, type Manifest } from "@/crypto/file";
 import type { FileMeta } from "@/api/types";
 
 const {
@@ -133,7 +133,7 @@ describe("files store", () => {
       class { static isTypeSupported = () => true; };
   });
 
-  it("updates cached names and media types when a remote manifest changes or disappears", async () => {
+  it("updates cached names, media types and source dates when a remote manifest changes or disappears", async () => {
     useAuthStore().masterKey = new Uint8Array(32);
     const files = useFilesStore();
     const row = {
@@ -145,8 +145,9 @@ describe("files store", () => {
     vi.mocked(filesApi.list).mockResolvedValueOnce({ files: [row] });
     await files.refresh();
     expect(files.displayMimes.f1).toBe("text/plain");
+    expect(files.displayCreatedAt.f1).toBeUndefined();
     const manifest = {
-      version: 1, name: "photo", mime: "image/jpeg", size: 2, created_at: "",
+      version: 1, name: "photo", mime: "image/jpeg", size: 2, created_at: "2017-05-06T07:08:09.010Z",
       iv_base: "", content_id: "", chunk_size: 4 * 1024 * 1024,
     };
     vi.mocked(cryptoApi.decryptManifestWithKey).mockResolvedValueOnce(manifest);
@@ -154,10 +155,16 @@ describe("files store", () => {
     await files.refresh();
     expect(files.displayNames.f1).toBe("photo");
     expect(files.displayMimes.f1).toBe("image/jpeg");
+    expect(files.displayCreatedAt.f1).toBe(Date.parse(manifest.created_at));
+    // An unchanged manifest is reused when refreshing the same listing.
+    vi.mocked(filesApi.list).mockResolvedValueOnce({ files: [{ ...row, encrypted_manifest: "Yg==" }] });
+    await files.refresh();
+    expect(files.displayCreatedAt.f1).toBe(Date.parse(manifest.created_at));
     vi.mocked(filesApi.list).mockResolvedValueOnce({ files: [] });
     await files.refresh();
     expect(files.displayMimes.f1).toBeUndefined();
     expect(files.displayNames.f1).toBeUndefined();
+    expect(files.displayCreatedAt.f1).toBeUndefined();
   });
 
   it.each(["cold load", "refresh"])("keeps unresolved rows out of the root during a %s", async (phase) => {
@@ -252,8 +259,14 @@ describe("files store", () => {
     const auth = useAuthStore();
     auth.masterKey = new Uint8Array(32) as any;
     const files = useFilesStore();
-    const file = new File([new Uint8Array([7, 7])], "u.txt", { type: "text/plain" });
+    const sourceDate = "2009-07-02T11:12:13.456Z";
+    const file = new File([new Uint8Array([7, 7])], "u.txt", {
+      type: "text/plain", lastModified: Date.parse(sourceDate),
+    });
     await files.upload(file);
+    const sealed = vi.mocked(cryptoApi.seal).mock.lastCall!;
+    expect(parseManifest(sealed[1]).created_at).toBe(sourceDate);
+    expect(createMock.mock.lastCall![0]).not.toHaveProperty("created_at");
     expect(createMock).toHaveBeenCalledWith(
       expect.objectContaining({ total_size: 2, chunk_count: 1 }),
     );

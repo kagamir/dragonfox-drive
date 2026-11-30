@@ -18,6 +18,7 @@ import dev.dragonfox.drive.transfer.ManualTransfers
 import dev.dragonfox.drive.transfer.TransferPhase
 import java.io.File
 import java.io.FileNotFoundException
+import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -86,6 +87,9 @@ class HomeTransferTest {
             val outer = File(root, "same.txt").apply { writeText("top") }
             val inner = File(nested, "same.txt").apply { writeText("another file — 東京") }
 
+            val originalMillis = 978_307_200_000L
+            check(inner.setLastModified(originalMillis))
+
             denyStart = true
             runTask(TransferPhase.FAILED) { transfer.uploadFolder(destination.id, provider.tree(root)) }
             assertEquals(app.getString(R.string.transfer_background_unavailable), transfer.state.value.error)
@@ -110,6 +114,8 @@ class HomeTransferTest {
             assertEquals(outer.length(), uploaded.single { it.parentId == album.id && it.name == outer.name }.size)
             val source = uploaded.single { it.parentId == child.id && it.name == inner.name }
 
+            assertEquals(Instant.ofEpochMilli(originalMillis).toString(), source.createdAt)
+
             val output = File(base, "saved.txt").apply { check(createNewFile()) }
             stopOnStart = true
             runTask(TransferPhase.CANCELLED) { transfer.download(source, provider.document(output)) }
@@ -120,7 +126,7 @@ class HomeTransferTest {
             assertArrayEquals(inner.readBytes(), output.readBytes())
             assertEquals(inner.length(), transfer.state.value.bytes)
 
-            val looseA = File(base, "a.txt").apply { writeText("A") }
+            val looseA = File(base, "a.txt").apply { writeText("A"); check(setLastModified(originalMillis)) }
             val looseB = File(base, "b.bin").apply { writeBytes(byteArrayOf(0, 127, -128)) }
             provider.failNextRead = looseB
             runTask(TransferPhase.FAILED) {
@@ -135,6 +141,7 @@ class HomeTransferTest {
             val loose = api.listFiles().filter { it.parentId == null }
             assertEquals(listOf(looseA.name, looseB.name), loose.map { it.name }.sorted())
             assertEquals(successfulId, loose.single { it.name == looseA.name }.id)
+            assertEquals(Instant.ofEpochMilli(originalMillis).toString(), loose.single { it.name == looseA.name }.createdAt)
 
             output.writeText("existing local file")
             runTask(TransferPhase.FAILED) { transfer.download(source, provider.document(output)) }
@@ -177,7 +184,7 @@ private class FixtureDocuments(private val base: File) : ContentProvider() {
         sortOrder: String?): Cursor {
         val columns = projection ?: arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE,
-            DocumentsContract.Document.COLUMN_SIZE)
+            DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED)
         val parent = file(uri)
         val values = if (uri.lastPathSegment == "children") parent.listFiles()!!.sortedBy { it.name } else listOf(parent)
         return MatrixCursor(columns).apply {
@@ -188,6 +195,7 @@ private class FixtureDocuments(private val base: File) : ContentProvider() {
                     DocumentsContract.Document.COLUMN_MIME_TYPE -> mime(entry)
                     // Some documents providers only know the length when the stream is consumed.
                     DocumentsContract.Document.COLUMN_SIZE -> if (entry.parentFile != base && entry.isFile) null else entry.length()
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED -> entry.lastModified()
                     else -> null
                 }
             })

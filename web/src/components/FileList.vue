@@ -8,12 +8,13 @@ import DfBadge from "@/components/ui/DfBadge.vue";
 import DfEmpty from "@/components/ui/DfEmpty.vue";
 import DfDropdown from "@/components/ui/DfDropdown.vue";
 import { MoreHorizontal } from "lucide-vue-next";
-import { keyOf, menuFor, visibleEntries, type Entry, type MenuHandlers, type SortKey } from "@/components/fileMenu";
+import { keyOf, menuFor, type Entry, type MenuHandlers } from "@/components/fileMenu";
+import { entryCreatedAt, type SortKey } from "@/util/fileOrder";
 
 const props = withDefaults(defineProps<{
   entries: Entry[];
   displayNames: Record<string, string>;
-  search: string;
+  displayCreatedAt?: Record<string, number>;
   view?: "list" | "grid" | "gallery";
   selection?: string[];
   sortKey?: SortKey;
@@ -21,8 +22,9 @@ const props = withDefaults(defineProps<{
 }>(), {
   view: "list",
   selection: () => [],
-  sortKey: "name",
-  sortDir: "asc",
+  displayCreatedAt: () => ({}),
+  sortKey: "createdAt",
+  sortDir: "desc",
 });
 
 const emit = defineEmits<{
@@ -42,7 +44,7 @@ const emit = defineEmits<{
   contextmenu: [MouseEvent, Entry];
 }>();
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 
 const lastSelected = ref<string | null>(null);
 
@@ -59,7 +61,11 @@ function fmtSize(n: number): string {
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
-const sorted = computed(() => visibleEntries(props.entries, props.displayNames, props.search, props.sortKey, props.sortDir));
+const dateFormat = computed(() => new Intl.DateTimeFormat(locale.value, { dateStyle: "short", timeStyle: "short" }));
+function formatCreatedAt(entry: Entry): string {
+  const time = entryCreatedAt(entry, props.displayCreatedAt);
+  return Number.isFinite(time) ? dateFormat.value.format(time) : "—";
+}
 
 function statusVariant(s: string) {
   return s === "ready" ? "ok" : s === "uploading" || s === "pending" ? "proc" : "neutral";
@@ -87,7 +93,7 @@ function toggle(e: Entry, shift: boolean) {
   const k = keyOf(e);
   const next = new Set(props.selection);
   if (shift && lastSelected.value && lastSelected.value !== k) {
-    const keys = sorted.value.map(keyOf);
+    const keys = props.entries.map(keyOf);
     const a = keys.indexOf(lastSelected.value);
     const b = keys.indexOf(k);
     if (a >= 0 && b >= 0) {
@@ -115,7 +121,7 @@ function onContextmenu(ev: MouseEvent, e: Entry) {
 </script>
 
 <template>
-  <DfEmpty v-if="!sorted.length" :title="t('drive.empty')" :description="t('drive.emptyDesc')" />
+  <DfEmpty v-if="!entries.length" :title="t('drive.empty')" :description="t('drive.emptyDesc')" />
   <template v-else>
     <div
       v-if="view !== 'list'"
@@ -125,7 +131,7 @@ function onContextmenu(ev: MouseEvent, e: Entry) {
       :data-view="view"
     >
       <div
-        v-for="e in sorted"
+        v-for="e in entries"
         :key="keyOf(e)"
         class="relative min-w-0 rounded-xl border bg-surface transition-colors hover:border-brand"
         :class="[selection.includes(keyOf(e)) ? 'border-brand ring-1 ring-brand' : 'border-border',
@@ -177,11 +183,15 @@ function onContextmenu(ev: MouseEvent, e: Entry) {
     </div>
 
     <template v-else>
-      <div class="grid grid-cols-[auto_1fr_auto_auto_auto] gap-3 border-b border-border px-3 pb-2 text-xs font-medium text-fg-muted">
+      <div class="grid grid-cols-[auto_1fr_auto_auto_auto] lg:grid-cols-[auto_minmax(0,1fr)_10rem_4.5rem_5rem_2rem] gap-3 border-b border-border px-3 pb-2 text-xs font-medium text-fg-muted">
         <span class="w-4" />
         <button class="flex items-center gap-1 hover:text-fg" @click="onSort('name')">
           {{ t("drive.name") }}
           <span v-if="sortKey === 'name'">{{ sortDir === "asc" ? "▲" : "▼" }}</span>
+        </button>
+        <button class="hidden items-center gap-1 hover:text-fg lg:flex" @click="onSort('createdAt')">
+          {{ t("drive.createdAt") }}
+          <span v-if="sortKey === 'createdAt'">{{ sortDir === "asc" ? "▲" : "▼" }}</span>
         </button>
         <button class="hidden items-center gap-1 hover:text-fg sm:flex" @click="onSort('size')">
           {{ t("drive.size") }}
@@ -196,9 +206,9 @@ function onContextmenu(ev: MouseEvent, e: Entry) {
 
       <ul class="flex flex-col gap-1">
         <li
-          v-for="e in sorted"
+          v-for="e in entries"
           :key="keyOf(e)"
-          class="group grid grid-cols-[auto_1fr_auto_auto_auto] items-center gap-3 rounded-lg border border-transparent px-3 py-2 transition-colors hover:border-border hover:bg-surface"
+          class="group grid grid-cols-[auto_1fr_auto_auto_auto] lg:grid-cols-[auto_minmax(0,1fr)_10rem_4.5rem_5rem_2rem] items-center gap-3 rounded-lg border border-transparent px-3 py-2 transition-colors hover:border-border hover:bg-surface"
           @contextmenu="onContextmenu($event, e)"
         >
           <input type="checkbox" class="accent-brand"
@@ -212,6 +222,7 @@ function onContextmenu(ev: MouseEvent, e: Entry) {
               @click="e.kind === 'folder' ? emit('openFolder', e.folder.id) : emit('openFile', e.file)"
             >{{ e.kind === "folder" ? e.folder.name : fname(e.file) }}</button>
           </div>
+          <span class="hidden text-xs tabular-nums text-fg-muted lg:block">{{ formatCreatedAt(e) }}</span>
           <span v-if="e.kind === 'file'" class="hidden text-xs text-fg-muted sm:block">{{ fmtSize(e.file.total_size) }}</span>
           <span v-else class="hidden text-xs text-fg-muted sm:block"></span>
           <div class="flex items-center justify-end">

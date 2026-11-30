@@ -41,6 +41,8 @@ export default {
     actions: "Actions for {name}",
   },
   drive: {
+    createdAt: "Date created", sortBy: "Sort by",
+    sortAscending: "Switch to ascending order", sortDescending: "Switch to descending order",
     unreadableLocations: "Some file locations could not be read ({n}). Refresh to try again.",
     textReadError: "Unable to read this text file.",
     myFiles: "My files", newFolder: "New folder", searchHere: "Search this folder…",

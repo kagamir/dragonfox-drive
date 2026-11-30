@@ -5,8 +5,6 @@
     <string name="df_folder_normal">普通文件夹</string>
     <string name="df_folder_photos">图片文件夹</string>
     <string name="df_empty_drive_folder">文件夹为空。</string>
-    <string name="df_photos">图片</string>
-    <string name="df_other_files">其他文件</string>
     <string name="df_no_preview">无法预览此图片</string>
     <string name="df_no_exif">没有可显示的拍摄参数。</string>
     <string name="df_camera_info">照片信息</string>
@@ -20,4 +18,9 @@
     <string name="df_camera_focal">焦距</string>
     <string name="df_camera_dimensions">尺寸</string>
     <string name="df_camera_location">拍摄坐标</string>
+    <string name="df_sort_files">文件排序，%1$s</string>
+    <string name="df_sort_newest">创建时间（从新到旧）</string>
+    <string name="df_sort_oldest">创建时间（从旧到新）</string>
+    <string name="df_sort_name_asc">文件名（升序）</string>
+    <string name="df_sort_name_desc">文件名（降序）</string>
 </resources>

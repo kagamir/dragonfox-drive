@@ -37,7 +37,6 @@ describe("FileList", () => {
       props: {
         entries: [fileEntry(makeFile({ id: "f1" }))],
         displayNames: {},
-        search: "",
         view: "grid",
       },
       global,
@@ -52,7 +51,7 @@ describe("FileList", () => {
       props: {
         entries: [folderEntry("trips", "Trips"), fileEntry(photo), fileEntry(makeFile({ id: "doc" }))],
         displayNames: { photo: "sunrise.jpg", doc: "notes.txt" },
-        search: "", view: "gallery",
+        view: "gallery",
       },
       global: { ...global, stubs: { FileThumbnail: true } },
     });
@@ -67,7 +66,7 @@ describe("FileList", () => {
     await flushPromises();
     await w.get('[role="menu"]').findAll("button").find(b => b.text() === "Download")!.trigger("click");
     expect(w.emitted("download")?.[0]).toEqual([photo]);
-    await w.setProps({ search: "sunrise" });
+    await w.setProps({ entries: [fileEntry(photo)] });
     expect(w.findAll("file-thumbnail-stub")).toHaveLength(1);
   });
 
@@ -76,7 +75,6 @@ describe("FileList", () => {
       props: {
         entries: [folderEntry("d1", "Documents"), fileEntry(makeFile({ id: "f1" }))],
         displayNames: { f1: "report.pdf" },
-        search: "",
         view: "list",
       },
       global,
@@ -92,7 +90,6 @@ describe("FileList", () => {
       props: {
         entries: [folderEntry("d1", "Docs"), fileEntry(makeFile({ id: "f1" }))],
         displayNames: {},
-        search: "",
         view: "list",
       },
       global,
@@ -110,7 +107,7 @@ describe("FileList", () => {
   it("⋯ menu delete item emits deleteFile for a ready file", async () => {
     const e = fileEntry(makeFile({ id: "f1" }));
     const w = mount(FileList, {
-      props: { entries: [e], displayNames: {}, search: "", view: "list", selection: [] },
+      props: { entries: [e], displayNames: {}, view: "list", selection: [] },
       global,
     });
     const trigger = w.findAll("button").find((b) => b.classes().includes("opacity-0"));
@@ -129,7 +126,7 @@ describe("FileList", () => {
   it("⋯ menu rename item emits renameFile for a ready file", async () => {
     const e = fileEntry(makeFile({ id: "f1", status: "ready" }));
     const w = mount(FileList, {
-      props: { entries: [e], displayNames: {}, search: "", view: "list", selection: [] },
+      props: { entries: [e], displayNames: {}, view: "list", selection: [] },
       global,
     });
     const trigger = w.findAll("button").find((b) => b.classes().includes("opacity-0"));
@@ -148,7 +145,7 @@ describe("FileList", () => {
   it("⋯ menu rename item is disabled for a non-ready file (no emit)", async () => {
     const e = fileEntry(makeFile({ id: "f1", status: "uploading" }));
     const w = mount(FileList, {
-      props: { entries: [e], displayNames: {}, search: "", view: "list", selection: [] },
+      props: { entries: [e], displayNames: {}, view: "list", selection: [] },
       global,
     });
     const trigger = w.findAll("button").find((b) => b.classes().includes("opacity-0"));
@@ -172,7 +169,6 @@ describe("FileList", () => {
       props: {
         entries: [e],
         displayNames: {},
-        search: "",
         view: "list",
         selection: [],
       },
@@ -192,7 +188,6 @@ describe("FileList", () => {
       props: {
         entries: [a, b, c],
         displayNames: {},
-        search: "",
         view: "list",
         selection: [],
       },
@@ -211,7 +206,6 @@ describe("FileList", () => {
       props: {
         entries: [fileEntry(makeFile({ id: "f1" }))],
         displayNames: {},
-        search: "",
         view: "list",
         sortKey: "size",
       },
@@ -223,73 +217,29 @@ describe("FileList", () => {
     expect(w.emitted("update:sortKey")![0][0]).toBe("name");
   });
 
-  it("status sort (asc): folders pin top, then ready < uploading < pending", () => {
-    const ready = fileEntry(makeFile({ id: "ready", status: "ready" }));
-    const uploading = fileEntry(makeFile({ id: "uploading", status: "uploading" }));
-    const pending = fileEntry(makeFile({ id: "pending", status: "pending" }));
-    const folder = folderEntry("d1", "Documents");
-    const w = mount(FileList, {
-      props: {
-        entries: [pending, uploading, ready, folder],
-        displayNames: {},
-        search: "",
-        view: "list",
-        sortKey: "status",
-        sortDir: "asc",
-      },
-      global,
-    });
-    const rows = w.findAll("li").map((r) => r.text());
-    expect(rows[0]).toMatch(/Documents/);
-    expect(rows[1]).toMatch(/ready/);
-    expect(rows[2]).toMatch(/uploading/);
-    expect(rows[3]).toMatch(/pending/);
-  });
-
-  it("status sort (desc) reverses file order but keeps folders on top", () => {
-    const ready = fileEntry(makeFile({ id: "ready", status: "ready" }));
-    const pending = fileEntry(makeFile({ id: "pending", status: "pending" }));
-    const folder = folderEntry("d1", "Documents");
-    const w = mount(FileList, {
-      props: {
-        entries: [ready, pending, folder],
-        displayNames: {},
-        search: "",
-        view: "list",
-        sortKey: "status",
-        sortDir: "desc",
-      },
-      global,
-    });
-    const rows = w.findAll("li").map((r) => r.text());
-    expect(rows[0]).toMatch(/Documents/);
-    expect(rows[1]).toMatch(/pending/);
-    expect(rows[2]).toMatch(/ready/);
-  });
-
-  it("renders size and status in separate columns of the list row", () => {
+  it("shows the source creation date, size and status in separate columns", () => {
+    const original = Date.parse("2013-03-11T12:00:00Z");
     const w = mount(FileList, {
       props: {
         entries: [fileEntry(makeFile({ id: "f1", total_size: 2048, status: "uploading" }))],
+        displayCreatedAt: { f1: original },
         displayNames: {},
-        search: "",
         view: "list",
       },
       global,
     });
     const li = w.find("li");
-    expect(li.classes().some((c) => c.includes("grid-cols-[auto_1fr_auto_auto_auto]"))).toBe(true);
     const kids = li.element.children;
-    expect(kids.length).toBe(5);
-    expect(kids[2].tagName).toBe("SPAN");
-    expect(kids[2].textContent).toMatch(/2\.0 KB/);
-    expect(kids[3].tagName).toBe("DIV");
-    expect(kids[3].textContent).toMatch(/Uploading/);
+    expect(kids.length).toBe(6);
+    const format = new Intl.DateTimeFormat(i18n.global.locale.value, { dateStyle: "short", timeStyle: "short" });
+    expect(kids[2].textContent).toBe(format.format(original));
+    expect(kids[3].textContent).toBe("2.0 KB");
+    expect(kids[4].textContent).toContain("Uploading");
   });
 
   it("renders the DfEmpty title when entries is empty", () => {
     const w = mount(FileList, {
-      props: { entries: [], displayNames: {}, search: "", view: "list" },
+      props: { entries: [], displayNames: {}, view: "list" },
       global,
     });
     expect(w.text()).toMatch(/Nothing here yet/);

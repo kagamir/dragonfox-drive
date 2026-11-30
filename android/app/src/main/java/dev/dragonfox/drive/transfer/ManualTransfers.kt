@@ -195,7 +195,7 @@ class ManualTransfers(
                 }
                 if (name != null) {
                     checkActive()
-                    remote.record(client.uploadStream(parentId, name, source.size, file.mime, source.open) { sent ->
+                    remote.record(client.uploadStream(parentId, name, source.size, file.mime, documents.createdAt(file), source.open) { sent ->
                         checkActive()
                         active.update { it.copy(bytes = sent) }
                     })

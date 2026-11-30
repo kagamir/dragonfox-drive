@@ -56,7 +56,7 @@ export interface Manifest {
    */
   content_id: string;
   plaintext_sha256?: string; // hex; omitted for multi-chunk P2a uploads
-  created_at: string; // RFC-3339
+  created_at: string; // RFC 3339 source timestamp; older clients recorded upload time.
 }
 
 /**
@@ -108,11 +108,17 @@ function toWrapped(ct: Uint8Array, iv: Uint8Array): WrappedKey {
   return { ciphertext: ct, iv };
 }
 
+/** Use a source timestamp when available, including dates at or before the Unix epoch. */
+export function manifestCreatedAt(sourceMillis?: number): string {
+  return new Date(sourceMillis ?? Date.now()).toJSON() ?? new Date().toISOString();
+}
+
 export async function encryptFile(
   masterKey: RawKey,
   plaintext: Uint8Array,
   name: string,
   mime: string,
+  sourceMillis?: number,
 ): Promise<EncryptedFilePayload> {
   const fileKey = generateFileKey();
   const ivBase = randomBytes(12);
@@ -138,7 +144,7 @@ export async function encryptFile(
     iv_base: toBase64(ivBase),
     content_id: contentId,
     plaintext_sha256: toHex(sha),
-    created_at: new Date().toISOString(),
+    created_at: manifestCreatedAt(sourceMillis),
   };
   const manifestBytes = serializeManifest(manifest);
   const encManifest = await encrypt(fileKey, manifestBytes);

@@ -152,7 +152,7 @@ class DriveClient(session: DriveSession, private val onSession: (DriveSession) -
                     val wire = row.decryptField("encrypted_type", key).decodeToString()
                     FolderType.entries.firstOrNull { it.wire == wire } ?: FolderType.AUTO
                 } catch (_: Exception) { FolderType.AUTO }
-                folders += CloudFolder(id, parent, name, type)
+                folders += CloudFolder(id, parent, name, type, cloudTimestamp(row.optString("created_at")))
                 queue.add(id to key)
             }
         }
@@ -331,7 +331,7 @@ class DriveClient(session: DriveSession, private val onSession: (DriveSession) -
             val revision = digestHex(encrypted)
             val digest = manifest.optString("plaintext_sha256", "").takeIf { it.isNotEmpty() }
             val file = CloudFile(id, parent, manifest.getString("name"), manifest.getLong("size"), digest, revision,
-                manifest.optString("mime", ""), manifest.optString("created_at", "").takeIf { it.isNotBlank() })
+                manifest.optString("mime", ""), cloudTimestamp(manifest.optString("created_at")) ?: cloudTimestamp(row.optString("created_at")))
             readableFiles[id] = chunkSource(fileKey, row, manifest, revision)
             result += file
         }
@@ -424,7 +424,8 @@ class DriveClient(session: DriveSession, private val onSession: (DriveSession) -
         require(file.isFile) { "找不到本地文件" }
         val size = file.length()
         val modified = file.lastModified()
-        return uploadStream(parentId, file.name, size, mime, { file.inputStream() }, onProgress) {
+        val createdAt = filesystemCreatedAt(file.toPath()) ?: modified.takeIf { it > 0 }?.let(Instant::ofEpochMilli)
+        return uploadVerified(parentId, file.name, size, mime, createdAt ?: Instant.now(), { file.inputStream() }, onProgress) {
             check(file.length() == size && file.lastModified() == modified) { "本地文件在上传期间发生变化，将在下一次同步重试" }
         }
     }
@@ -437,9 +438,13 @@ class DriveClient(session: DriveSession, private val onSession: (DriveSession) -
 
     fun uploadStream(parentId: String?, name: String, size: Long, mime: String,
         open: () -> InputStream, onProgress: (Long) -> Unit): CloudFile =
-        uploadStream(parentId, name, size, mime, open, onProgress) {}
+        uploadStream(parentId, name, size, mime, null, open, onProgress)
 
-    private fun uploadStream(parentId: String?, name: String, size: Long, mime: String,
+    internal fun uploadStream(parentId: String?, name: String, size: Long, mime: String, createdAt: Instant?,
+        open: () -> InputStream, onProgress: (Long) -> Unit): CloudFile =
+        uploadVerified(parentId, name, size, mime, createdAt ?: Instant.now(), open, onProgress) {}
+
+    private fun uploadVerified(parentId: String?, name: String, size: Long, mime: String, createdAt: Instant,
         open: () -> InputStream, onProgress: (Long) -> Unit, verifySource: () -> Unit): CloudFile {
         require(size >= 0 && name.isNotEmpty())
         val count = if (size == 0L) 1L else (size - 1) / CHUNK_SIZE + 1
@@ -483,7 +488,7 @@ class DriveClient(session: DriveSession, private val onSession: (DriveSession) -
             val manifest = JSONObject().put("version", 1).put("name", name)
                 .put("mime", mime.ifBlank { "application/octet-stream" }).put("size", size)
                 .put("chunk_size", CHUNK_SIZE).put("iv_base", WireCrypto.b64(ivBase))
-                .put("content_id", contentId).put("plaintext_sha256", hash).put("created_at", Instant.now().toString())
+                .put("content_id", contentId).put("plaintext_sha256", hash).put("created_at", createdAt.toString())
             val sealed = WireCrypto.seal(key, WireCrypto.pad(manifest.toString().toByteArray(), 256))
             json("PUT", path + "/manifest", JSONObject().putEncrypted("encrypted_manifest", sealed))
             onProgress(size)

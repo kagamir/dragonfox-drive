@@ -13,7 +13,7 @@ describe("file crypto", () => {
   it("round-trips a small file byte-identical", async () => {
     const master = generateMasterKey();
     const pt = new TextEncoder().encode("hello dragonfox");
-    const payload = await encryptFile(master, pt, "note.txt", "text/plain");
+    const payload = await encryptFile(master, pt, "note.txt", "text/plain", 0);
     const { plaintext, manifest } = await decryptFile(
       master,
       payload.encrypted_file_key,
@@ -25,6 +25,7 @@ describe("file crypto", () => {
     expect(Array.from(plaintext)).toEqual(Array.from(pt));
     expect(manifest.name).toBe("note.txt");
     expect(manifest.mime).toBe("text/plain");
+    expect(manifest.created_at).toBe("1970-01-01T00:00:00.000Z");
     expect(manifest.size).toBe(pt.length);
     // content_id is a 32-hex-char (16-byte) per-file identity bound into chunk AAD.
     expect(manifest.content_id).toMatch(/^[0-9a-f]{32}$/);

@@ -16,7 +16,8 @@ import UploadDropzone from "@/components/UploadDropzone.vue";
 import UploadQueueDrawer from "@/components/UploadQueueDrawer.vue";
 import DownloadQueueDrawer from "@/components/DownloadQueueDrawer.vue";
 import FileList from "@/components/FileList.vue";
-import { menuFor, parseKey, visibleEntries, type Entry, type MenuHandlers, type SortKey } from "@/components/fileMenu";
+import { menuFor, parseKey, type Entry, type MenuHandlers } from "@/components/fileMenu";
+import type { SortKey } from "@/util/fileOrder";
 import DfBreadcrumbs from "@/components/ui/DfBreadcrumbs.vue";
 import DfButton from "@/components/ui/DfButton.vue";
 import DfSegmented from "@/components/ui/DfSegmented.vue";
@@ -26,7 +27,7 @@ import DfContextMenu from "@/components/ui/DfContextMenu.vue";
 import FilePreviewModal from "@/components/FilePreviewModal.vue";
 import MovePickerModal from "@/components/MovePickerModal.vue";
 import ShareDialog from "@/components/ShareDialog.vue";
-import { Images, Folder, List, LayoutGrid, FolderPlus, FilePlus, Search } from "lucide-vue-next";
+import { Images, Folder, List, LayoutGrid, FolderPlus, FilePlus, Search, ArrowDownWideNarrow, ArrowUpNarrowWide } from "lucide-vue-next";
 
 const { t } = useI18n();
 const auth = useAuthStore();
@@ -42,10 +43,14 @@ const bulkMoveSelection = ref<string[]>([]);
 const shareTarget = ref<FileMeta | null>(null);
 const newTextFileName = ref<string | null>(null);
 const view = ref<"list" | "grid">("list");
-const search = ref("");
 const selection = ref<string[]>([]);
-const sortKey = ref<SortKey>("name");
-const sortDir = ref<"asc" | "desc">("asc");
+const sortKey = computed<SortKey>({
+  get: () => folders.sortKey,
+  set: (key) => {
+    folders.sortKey = key;
+    folders.sortDir = key === "createdAt" ? "desc" : "asc";
+  },
+});
 const bulkMoving = ref(false);
 const ctxMenu = ref<InstanceType<typeof DfContextMenu> | null>(null);
 const ctxTarget = ref<Entry | null>(null);
@@ -89,21 +94,15 @@ async function closePreview() {
     document.getElementById("drive-file-" + photoId)?.focus();
   }
 }
-// The list sorts and filters within each page. Traverse the same pages in order
-// so the next photo always matches the next eligible cover in the browser.
 const photos = computed(() => {
   const items: { file: FileMeta; page: number }[] = [];
-  const entries = folders.combinedChildren;
-  for (let start = 0; start < entries.length; start += PAGE_SIZE) {
-    const page = visibleEntries(entries.slice(start, start + PAGE_SIZE), files.displayNames, search.value, sortKey.value, sortDir.value);
-    for (const entry of page) {
-      if (entry.kind !== "file") continue;
-      const f = entry.file;
-      if (f.status === "ready" && canPreview("image", f.total_size) && mediaKind(files.displayMimes[f.id], files.displayNames[f.id]) === "image") {
-        items.push({ file: f, page: start / PAGE_SIZE });
-      }
+  folders.combinedChildren.forEach((entry, index) => {
+    if (entry.kind !== "file") return;
+    const file = entry.file;
+    if (file.status === "ready" && canPreview("image", file.total_size) && mediaKind(files.displayMimes[file.id], files.displayNames[file.id]) === "image") {
+      items.push({ file, page: Math.floor(index / PAGE_SIZE) });
     }
-  }
+  });
   return items;
 });
 const photoIndex = computed(() => files.preview?.kind === "image"
@@ -289,7 +288,6 @@ const savingMode = ref(false);
 
 watch(() => folders.currentFolderId, () => {
   files.closePreview();
-  search.value = "";
   selection.value = [];
 });
 
@@ -341,7 +339,7 @@ const queueUploads = computed(() =>
       </div>
       <div class="drive-tools">
         <DfBreadcrumbs :items="crumbs" @navigate="(id) => folders.navigateTo(id)" />
-        <DfInput v-model="search" class="drive-search" :aria-label="t('drive.searchHere')" :placeholder="t('drive.searchHere')">
+        <DfInput v-model="folders.search" class="drive-search" :aria-label="t('drive.searchHere')" :placeholder="t('drive.searchHere')">
           <template #prefix><Search class="h-4 w-4 text-fg-muted" /></template>
         </DfInput>
         <div class="drive-actions">
@@ -351,6 +349,20 @@ const queueUploads = computed(() =>
           <DfButton variant="ghost" size="sm" data-testid="new-text-file-btn" @click="newTextFile">
             <template #icon><FilePlus class="h-4 w-4" /></template>{{ t("drive.newTextFile") }}
           </DfButton>
+          <div class="inline-flex items-stretch rounded-lg border border-border bg-surface text-xs font-semibold text-fg">
+            <select v-model="sortKey" :aria-label="t('drive.sortBy')" class="rounded-s-lg bg-transparent px-2 py-1.5">
+              <option value="createdAt">{{ t("drive.createdAt") }}</option>
+              <option value="name">{{ t("drive.fileName") }}</option>
+              <option value="size">{{ t("drive.size") }}</option>
+              <option value="status">{{ t("drive.status") }}</option>
+            </select>
+            <button type="button" class="grid place-items-center rounded-e-lg border-s border-border px-2 hover:bg-bg"
+              :aria-label="t(folders.sortDir === 'desc' ? 'drive.sortAscending' : 'drive.sortDescending')"
+              :title="t(folders.sortDir === 'desc' ? 'drive.sortAscending' : 'drive.sortDescending')"
+              @click="folders.sortDir = folders.sortDir === 'desc' ? 'asc' : 'desc'">
+              <component :is="folders.sortDir === 'desc' ? ArrowDownWideNarrow : ArrowUpNarrowWide" class="size-4" aria-hidden="true" />
+            </button>
+          </div>
           <DfSegmented v-if="!gallery" v-model="view" :options="[
             { value: 'list', icon: List, ariaLabel: t('gallery.listView') },
             { value: 'grid', icon: LayoutGrid, ariaLabel: t('gallery.gridView') },
@@ -375,11 +387,11 @@ const queueUploads = computed(() =>
         <FileList v-else
           :entries="folders.paginatedView"
           :display-names="files.displayNames"
-          :search="search"
+          :display-created-at="files.displayCreatedAt"
           :view="gallery ? 'gallery' : view"
           :selection="selection"
           :sort-key="sortKey"
-          :sort-dir="sortDir"
+          :sort-dir="folders.sortDir"
           @open-folder="(id) => folders.navigateTo(id)"
           @open-file="openFile"
           @download="download"
@@ -392,7 +404,7 @@ const queueUploads = computed(() =>
           @delete-file="removeFile"
           @update:selection="(s: string[]) => (selection = s)"
           @update:sort-key="(k: SortKey) => (sortKey = k)"
-          @update:sort-dir="(d: 'asc' | 'desc') => (sortDir = d)"
+          @update:sort-dir="(d: 'asc' | 'desc') => (folders.sortDir = d)"
           @contextmenu="onCtx"
         />
       </div>

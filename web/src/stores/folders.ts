@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { ref, computed } from "vue";
+import { ref, computed, watch } from "vue";
 
 import { foldersApi } from "@/api/folders";
 import { cryptoApi, ensureCryptoReady } from "@/workers/crypto";
@@ -12,7 +12,7 @@ import type {
   FolderInfo,
   PatchFolderRequest,
 } from "@/api/types";
-import type { FileMeta } from "@/api/types";
+import { visibleEntries, type Entry, type SortDirection, type SortKey } from "@/util/fileOrder";
 
 import { mediaKind } from "@/util/media";
 import { encrypt, decrypt } from "@/crypto/symmetric";
@@ -29,22 +29,15 @@ export interface FolderNode {
   createdAt: string;
 }
 
-export interface FolderEntry {
-  kind: "folder";
-  folder: FolderNode;
-}
-export interface FileEntry {
-  kind: "file";
-  file: FileMeta;
-}
-export type TreeEntry = FolderEntry | FileEntry;
-
 export const PAGE_SIZE = 50;
 
 export const useFoldersStore = defineStore("folders", () => {
   const folders = ref<FolderNode[]>([]);
   const currentFolderId = ref<string | null>(null);
   const page = ref(0);
+  const search = ref("");
+  const sortKey = ref<SortKey>("createdAt");
+  const sortDir = ref<SortDirection>("desc");
   const loading = ref(false);
   const error = ref<string | null>(null);
 
@@ -97,29 +90,26 @@ export const useFoldersStore = defineStore("folders", () => {
     return path;
   });
 
-  const childrenFolders = computed(() =>
-    folders.value
-      .filter((f) => f.parentId === currentFolderId.value)
-      .sort((a, b) => a.name.localeCompare(b.name)),
-  );
-
-  const combinedChildren = computed<TreeEntry[]>(() => {
-    const filesStore = useFilesStore();
-    const folderRows: FolderEntry[] = childrenFolders.value.map((folder) => ({ kind: "folder", folder }));
-    const fileRows: FileEntry[] = filesStore
-      .filesWithParent(currentFolderId.value)
-      .map((file) => ({ kind: "file", file }));
-    return [...folderRows, ...fileRows];
+  const combinedChildren = computed<Entry[]>(() => {
+    const files = useFilesStore();
+    const entries: Entry[] = folders.value
+      .filter(folder => folder.parentId === currentFolderId.value)
+      .map(folder => ({ kind: "folder", folder }));
+    for (const file of files.filesWithParent(currentFolderId.value)) entries.push({ kind: "file", file });
+    return visibleEntries(entries, files.displayNames, files.displayCreatedAt, search.value, sortKey.value, sortDir.value);
   });
 
   const totalPages = computed(() =>
     Math.max(1, Math.ceil(combinedChildren.value.length / PAGE_SIZE)),
   );
 
-  const paginatedView = computed<TreeEntry[]>(() => {
+  const paginatedView = computed<Entry[]>(() => {
     const start = page.value * PAGE_SIZE;
     return combinedChildren.value.slice(start, start + PAGE_SIZE);
   });
+
+  watch([search, sortKey, sortDir], () => { page.value = 0; });
+  watch(totalPages, count => { if (page.value >= count) page.value = count - 1; });
 
   async function loadTree(): Promise<void> {
     loading.value = true;
@@ -203,8 +193,6 @@ export const useFoldersStore = defineStore("folders", () => {
         name: nameById.get(s.row.id) ?? "(encrypted)",
         createdAt: s.row.created_at,
       }));
-
-      if (page.value > totalPages.value - 1) page.value = totalPages.value - 1;
     } catch (e) {
       error.value = (e as Error).message;
     } finally {
@@ -214,6 +202,7 @@ export const useFoldersStore = defineStore("folders", () => {
 
   function navigateTo(folderId: string | null): void {
     currentFolderId.value = folderId;
+    search.value = "";
     page.value = 0;
   }
 
@@ -344,6 +333,9 @@ export const useFoldersStore = defineStore("folders", () => {
     currentFolderId,
     currentMode,
     effectiveMode,
+    search,
+    sortKey,
+    sortDir,
     setFolderMode,
     page,
     loading,

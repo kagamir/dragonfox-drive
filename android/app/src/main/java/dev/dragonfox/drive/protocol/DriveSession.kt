@@ -15,7 +15,8 @@ class DriveSession(
 
 enum class FolderType(val wire: String?) { AUTO(null), NORMAL("normal"), PHOTOS("photos") }
 
-data class CloudFolder(val id: String, val parentId: String?, val name: String, val type: FolderType = FolderType.AUTO)
+data class CloudFolder(val id: String, val parentId: String?, val name: String, val type: FolderType = FolderType.AUTO,
+    val createdAt: String? = null)
 
 data class CloudFile(
     val id: String, val parentId: String?, val name: String, val size: Long,

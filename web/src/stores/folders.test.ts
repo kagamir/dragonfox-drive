@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { setActivePinia, createPinia } from "pinia";
+import { nextTick } from "vue";
+import type { Entry } from "@/util/fileOrder";
 
 const { listMock, createMock, patchMock, removeMock } = vi.hoisted(() => ({
   listMock: vi.fn(),
@@ -51,20 +53,29 @@ vi.mock("@/workers/crypto", () => ({
   ensureCryptoReady: vi.fn().mockResolvedValue(undefined),
 }));
 
-const { filesWithParentMock, filesRefreshMock } = vi.hoisted(() => ({
-  filesWithParentMock: vi.fn<(_parent: string | null) => {id: string; status?: string}[]>(() => []),
+interface ListedFile {
+  id: string;
+  status?: string;
+  created_at?: string;
+  total_size?: number;
+}
+
+const { filesWithParentMock, filesRefreshMock, metadata } = vi.hoisted(() => ({
+  filesWithParentMock: vi.fn<(_parent: string | null) => ListedFile[]>(() => []),
   filesRefreshMock: vi.fn().mockResolvedValue(undefined),
+  metadata: { names: {} as Record<string, string>, createdAt: {} as Record<string, number> },
 }));
 vi.mock("@/api/files", () => ({ filesApi: {} }));
 vi.mock("@/stores/files", () => ({
   useFilesStore: () => ({
     filesWithParent: filesWithParentMock, refresh: filesRefreshMock,
     displayMimes: { jpg: "image/jpeg", raw: "application/octet-stream", vid: "video/mp4", doc: "application/pdf" },
-    displayNames: { raw: "camera.DNG", doc: "misleading.jpg" },
+    displayNames: metadata.names,
+    displayCreatedAt: metadata.createdAt,
   }),
 }));
 
-import { useFoldersStore } from "./folders";
+import { PAGE_SIZE, useFoldersStore } from "./folders";
 import { useAuthStore } from "./auth";
 
 const ENC = "AA==";
@@ -83,6 +94,14 @@ function row(id: string, parentId: string | null) {
   };
 }
 
+function ids(entries: Entry[]) {
+  return entries.map((entry) => entry.kind === "folder" ? entry.folder.id : entry.file.id);
+}
+
+function folder(id: string, name: string, createdAt: string) {
+  return { id, name, createdAt, parentId: null, folderKey: new Uint8Array(32) };
+}
+
 describe("folders store", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
@@ -96,6 +115,8 @@ describe("folders store", () => {
     filesWithParentMock.mockReset();
     filesWithParentMock.mockReturnValue([]);
     filesRefreshMock.mockClear();
+    metadata.names = { raw: "camera.DNG", doc: "misleading.jpg" };
+    metadata.createdAt = {};
   });
 
   it("loadTree decrypts shape, unwraps the key chain, and decrypts names", async () => {
@@ -231,6 +252,75 @@ describe("folders store", () => {
 
     expect(folders.paginatedView.length).toBe(2);
     expect(folders.totalPages).toBe(1);
+  });
+
+  it("orders by original creation date by default and keeps folder rows first in either direction", () => {
+    const uploaded = "2026-01-15 00:00:00";
+    filesWithParentMock.mockReturnValue([
+      { id: "tie-b", created_at: uploaded },
+      { id: "older", created_at: uploaded },
+      { id: "legacy", created_at: "2015-03-01 00:00:00" },
+      { id: "tie-a", created_at: uploaded },
+      { id: "tie-first", created_at: uploaded },
+    ]);
+    const sameDate = Date.parse("2021-06-11T03:00:00Z");
+    metadata.createdAt = { older: Date.parse("2015-02-28T23:45:00Z"), "tie-b": sameDate, "tie-a": sameDate, "tie-first": sameDate };
+    metadata.names = { older: "Beta", legacy: "Gamma", "tie-first": "Alps", "tie-a": "Zen", "tie-b": "Zen" };
+
+    const folders = useFoldersStore();
+    folders.folders = [
+      folder("album-old", "Zen", "2010-03-01 00:00:00"),
+      folder("album-new", "Alps", "2012-03-01 00:00:00"),
+    ];
+    expect(folders.sortKey).toBe("createdAt");
+    expect(folders.sortDir).toBe("desc");
+    expect(ids(folders.paginatedView)).toEqual(["album-new", "album-old", "tie-first", "tie-a", "tie-b", "legacy", "older"]);
+    folders.sortDir = "asc";
+    expect(ids(folders.paginatedView)).toEqual(["album-old", "album-new", "older", "legacy", "tie-first", "tie-a", "tie-b"]);
+
+    folders.sortKey = "name";
+    expect(ids(folders.paginatedView)).toEqual(["album-new", "album-old", "tie-first", "older", "legacy", "tie-a", "tie-b"]);
+    folders.sortDir = "desc";
+    expect(ids(folders.paginatedView)).toEqual(["album-old", "album-new", "tie-a", "tie-b", "legacy", "older", "tie-first"]);
+  });
+
+  it("sorts and searches the whole directory before cutting it into pages", async () => {
+    const records = Array.from({ length: PAGE_SIZE + 1 }, (_, i) => ({ id: String(i) }));
+    for (const [i, file] of records.entries()) {
+      metadata.names[file.id] = i === 1 || i === PAGE_SIZE ? `Travel ${i}` : `Notes ${i}`;
+      metadata.createdAt[file.id] = Date.UTC(2010, 0, i + 1);
+    }
+    filesWithParentMock.mockReturnValue(records);
+
+    const folders = useFoldersStore();
+    expect(folders.paginatedView).toHaveLength(PAGE_SIZE);
+    expect(ids(folders.paginatedView)[0]).toBe(String(PAGE_SIZE));
+    expect(folders.totalPages).toBe(2);
+    folders.setPage(1);
+    expect(ids(folders.paginatedView)).toEqual(["0"]);
+    folders.search = "  TRAVEL  ";
+    await nextTick();
+    expect(folders.page).toBe(0);
+    expect(ids(folders.paginatedView)).toEqual([String(PAGE_SIZE), "1"]);
+    expect(folders.totalPages).toBe(1);
+  });
+
+  it.each([
+    ["status", "asc", ["ready", "uploading", "pending"]],
+    ["status", "desc", ["pending", "uploading", "ready"]],
+    ["size", "asc", ["uploading", "pending", "ready"]],
+    ["size", "desc", ["ready", "pending", "uploading"]],
+  ] as const)("retains %s sorting in %s order", (key, direction, expected) => {
+    filesWithParentMock.mockReturnValue([
+      { id: "pending", status: "pending", total_size: 20 },
+      { id: "ready", status: "ready", total_size: 30 },
+      { id: "uploading", status: "uploading", total_size: 10 },
+    ]);
+    const folders = useFoldersStore();
+    folders.folders = [folder("top", "Top", "2020-01-01T00:00:00Z")];
+    folders.sortKey = key;
+    folders.sortDir = direction;
+    expect(ids(folders.paginatedView)).toEqual(["top", ...expected]);
   });
 
   it("createFolder posts wrapped key + encrypted name/parent and appends locally", async () => {

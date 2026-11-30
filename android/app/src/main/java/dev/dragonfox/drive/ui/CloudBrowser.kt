@@ -27,7 +27,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource as label
 import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,10 +55,15 @@ internal fun CloudBrowser(
 ) {
     var folderId by rememberSaveable { mutableStateOf<String?>(null) }
     var photoId by rememberSaveable { mutableStateOf<String?>(null) }
+    var sort by rememberSaveable { mutableStateOf(HomeSort.NEWEST) }
     val folder = folders.find { it.id == folderId }
     val photo = files.find { it.id == photoId }
-    val children = remember(folders, folderId) { folders.filter { it.parentId == folderId }.sortedBy { it.name.lowercase() } }
-    val entries = remember(files, folderId) { files.filter { it.parentId == folderId }.sortedBy { it.name.lowercase() } }
+    val children = remember(folders, folderId, sort) {
+        sort.order(folders.filter { it.parentId == folderId }, CloudFolder::name, CloudFolder::createdAt, CloudFolder::id)
+    }
+    val entries = remember(files, folderId, sort) {
+        sort.order(files.filter { it.parentId == folderId }, CloudFile::name, CloudFile::createdAt, CloudFile::id)
+    }
     val itemsHere = remember(children, entries) {
         children.map { HomeItem(it.id, true, it.name) } + entries.map { HomeItem(it.id, false, it.name) }
     }
@@ -168,7 +172,7 @@ internal fun CloudBrowser(
     }
     val canGoBack = photoId != null || folderId != null || selecting || onExit != null
     BackHandler(enabled = canGoBack, onBack = ::back)
-    val grid = key(folderId) { rememberLazyGridState() }
+    val grid = key(folderId, sort) { rememberLazyGridState() }
     if (photo != null) {
         val images = remember(entries) { entries.filter { it.isImage } }
         val index = images.indexOfFirst { it.id == photo.id }
@@ -196,6 +200,7 @@ internal fun CloudBrowser(
             }
         } else {
             HomeHeader(folder?.name ?: label(R.string.df_root), if (canGoBack) ::back else null) {
+                HomeSortMenu(sort) { sort = it }
                 if (folder != null) Box {
                     IconButton(onClick = { showTypes = true }, enabled = !loading && !saving) {
                         Icon(Icons.Outlined.MoreVert, label(R.string.df_folder_display))
@@ -283,24 +288,16 @@ internal fun CloudBrowser(
                         null, tint = if (item.isFolder) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant) },
                     trailingContent = accessory, modifier = gestures)
             }
-            LazyVerticalGrid(columns = GridCells.Adaptive(116.dp), state = grid, contentPadding = PaddingValues(12.dp),
+            LazyVerticalGrid(columns = GridCells.Adaptive(116.dp), state = grid, modifier = Modifier.testTag("home-items"),
+                contentPadding = PaddingValues(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 items(children, key = { "folder-" + it.id }, span = { GridItemSpan(maxLineSpan) }) { child ->
                     row(HomeItem(child.id, true, child.name), null, false)
                 }
-                if (gallery) {
-                    val images = entries.filter { it.isImage }
-                    val others = entries.filterNot { it.isImage }
-                    if (images.isNotEmpty()) {
-                        item(span = { GridItemSpan(maxLineSpan) }) { GroupLabel(label(R.string.df_photos)) }
-                        items(images, key = { it.id }) { file -> row(HomeItem(file.id, false, file.name), file, true) }
-                    }
-                    if (others.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { GroupLabel(label(R.string.df_other_files)) }
-                    items(others, key = { it.id }, span = { GridItemSpan(maxLineSpan) }) { file ->
-                        row(HomeItem(file.id, false, file.name), file, false)
-                    }
-                } else items(entries, key = { it.id }, span = { GridItemSpan(maxLineSpan) }) { file ->
-                    row(HomeItem(file.id, false, file.name), file, false)
+                items(entries, key = { it.id }, span = { file ->
+                    GridItemSpan(if (gallery && file.isImage) 1 else maxLineSpan)
+                }) { file ->
+                    row(HomeItem(file.id, false, file.name), file, gallery && file.isImage)
                 }
             }
         }
@@ -344,16 +341,31 @@ private val toolFileSaver = listSaver<CloudFile?, Any>(
         (fields[7] as String).ifEmpty { null }) },
 )
 
+@Composable
+private fun HomeSortMenu(sort: HomeSort, choose: (HomeSort) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { expanded = true }) {
+            Icon(painterResource(R.drawable.df_sort), label(R.string.df_sort_files, label(sort.label)))
+        }
+        DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+            HomeSort.entries.forEach { option ->
+                DropdownMenuItem(text = { Text(label(option.label)) },
+                    leadingIcon = { RadioButton(selected = sort == option, onClick = null) },
+                    modifier = Modifier.semantics { selected = sort == option },
+                    onClick = {
+                        choose(option)
+                        expanded = false
+                    })
+            }
+        }
+    }
+}
+
 private fun FolderType.labelId() = when (this) {
     FolderType.AUTO -> R.string.df_folder_auto
     FolderType.NORMAL -> R.string.df_folder_normal
     FolderType.PHOTOS -> R.string.df_folder_photos
-}
-
-@Composable
-private fun GroupLabel(text: String) {
-    Text(text, Modifier.padding(top = 8.dp, bottom = 4.dp).semantics { heading() },
-        style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable

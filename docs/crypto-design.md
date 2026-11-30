@@ -99,6 +99,13 @@ an opaque blob. The server cannot read its contents:
 ```
 
 The manifest is encrypted with `file_key` and uploaded alongside the chunks.
+Its `created_at` holds the source file’s creation time when available. The web
+file picker and drag-and-drop expose only the modification time, which the web
+client uses for this field. Android uses the source modification time if it
+cannot read the creation time, then the upload time if neither is available.
+Older clients recorded the upload time. Renaming, moving and editing a file
+preserve the recorded timestamp. The API row’s separate `created_at` marks
+when the server created the upload record.
 
 ## Folder tree (P3)
 

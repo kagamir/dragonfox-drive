@@ -140,8 +140,9 @@ export const api = {
     plaintext: Uint8Array,
     name: string,
     mime: string,
+    sourceMillis?: number,
   ): Promise<EncryptedFilePayload> {
-    return encryptFilePayload(masterKey, plaintext, name, mime);
+    return encryptFilePayload(masterKey, plaintext, name, mime, sourceMillis);
   },
 
   async decryptManifest(
