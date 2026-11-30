@@ -49,12 +49,14 @@ import org.junit.runner.RunWith
 class GalleryScreenTest {
     @get:Rule val screen = createComposeRule()
 
-    @Test fun filenameSortUpdatesBothTheGalleryAndItsPreviewNavigation() {
+    @Test fun galleryAndPreviewUseTheSelectedCaptureCreationOrNameOrder() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val album = CloudFolder("album", null, "Travel", FolderType.PHOTOS)
-        val newest = CloudFile("new", album.id, "Zebra.jpg", 10, createdAt = "2025-02-01T00:00:00Z")
-        val oldest = CloudFile("old", album.id, "Apple.jpg", 10, createdAt = "2025-01-01T00:00:00Z")
-        val notes = CloudFile("text", album.id, "Notes.txt", 12, createdAt = "2025-01-15T00:00:00Z")
+        val album = CloudFolder("album", null, "Travel", FolderType.AUTO)
+        val newest = CloudFile("new", album.id, "IMG_19990101_123000.jpg", 10, createdAt = "2025-01-01T00:00:00Z",
+            capturedAt = "2025-03-01T00:00:00Z")
+        val oldest = CloudFile("old", album.id, "IMG_20990101_123000.jpg", 10, createdAt = "2025-02-01T00:00:00Z",
+            capturedAt = "2024-12-01T00:00:00Z")
+        val notes = CloudFile("text", album.id, "IMG_20000101_123000.txt", 12, createdAt = "2025-01-15T00:00:00Z")
         screen.setContent {
             MaterialTheme {
                 CloudBrowser(listOf(album), listOf(oldest, newest, notes), refresh = {}, changeType = { _, _ -> },
@@ -71,11 +73,20 @@ class GalleryScreenTest {
             screen.onNodeWithTag("viewer-title").assertTextEquals(second.name)
             screen.onNodeWithContentDescription(context.getString(R.string.df_back)).performClick()
         }
+        fun currentSort(label: Int) = screen.onNodeWithContentDescription(context.getString(R.string.df_sort_files, context.getString(label)))
+        currentSort(R.string.df_sort_newest).assertIsDisplayed()
         screen.onNodeWithText(album.name).performClick()
         openFirstThenNext(newest, oldest)
-        screen.onNodeWithContentDescription(context.getString(R.string.df_sort_files, context.getString(R.string.df_sort_newest))).performClick()
-        screen.onNodeWithText(context.getString(R.string.df_sort_name_asc)).performClick()
+        currentSort(R.string.df_sort_capture_newest).performClick()
+        screen.onNodeWithText(context.getString(R.string.df_sort_newest)).performClick()
         openFirstThenNext(oldest, newest)
+        currentSort(R.string.df_sort_newest).performClick()
+        screen.onNodeWithText(context.getString(R.string.df_sort_name_asc)).performClick()
+        openFirstThenNext(newest, oldest)
+        screen.onNodeWithContentDescription(context.getString(R.string.df_back)).performClick()
+        currentSort(R.string.df_sort_newest).assertIsDisplayed()
+        screen.onNodeWithText(album.name).performClick()
+        currentSort(R.string.df_sort_name_asc).assertIsDisplayed()
     }
 
     @Test fun openAndSwitchWhileLoadingThenShrinkToOneThirdOfFit() {
@@ -144,9 +155,14 @@ class GalleryScreenTest {
             } finally { bitmap.recycle() }
             ExifInterface(photo.path).apply {
                 setAttribute(ExifInterface.TAG_MODEL, "DragonFox test camera")
+                setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, "2026:11:29 12:02:36")
+                setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, "+08:00")
+                setAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, "456")
                 saveAttributes()
             }
-            api.upload(album.id, photo, "image/jpeg") {}
+            val uploaded = api.upload(album.id, photo, "image/jpeg") {}
+            assertEquals("2026-11-29T04:02:36.456Z", uploaded.capturedAt)
+            assertEquals(uploaded.capturedAt, api.listFiles().single { it.id == uploaded.id }.capturedAt)
             screen.setContent {
                 var folders by remember { mutableStateOf<List<CloudFolder>>(emptyList()) }
                 var files by remember { mutableStateOf<List<CloudFile>>(emptyList()) }

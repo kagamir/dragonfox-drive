@@ -11,6 +11,8 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
+import android.graphics.Bitmap
+import androidx.exifinterface.media.ExifInterface
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.dragonfox.drive.protocol.DriveClient
@@ -127,7 +129,16 @@ class HomeTransferTest {
             assertEquals(inner.length(), transfer.state.value.bytes)
 
             val looseA = File(base, "a.txt").apply { writeText("A"); check(setLastModified(originalMillis)) }
-            val looseB = File(base, "b.bin").apply { writeBytes(byteArrayOf(0, 127, -128)) }
+            val looseB = File(base, "b.jpg")
+            val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+            try {
+                looseB.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it)) }
+            } finally { bitmap.recycle() }
+            ExifInterface(looseB).apply {
+                setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, "2026:11:28 12:12:19")
+                setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, "+08:00")
+                saveAttributes()
+            }
             provider.failNextRead = looseB
             runTask(TransferPhase.FAILED) {
                 transfer.uploadFiles(null, listOf(provider.document(looseA), provider.document(looseB)))
@@ -141,6 +152,7 @@ class HomeTransferTest {
             val loose = api.listFiles().filter { it.parentId == null }
             assertEquals(listOf(looseA.name, looseB.name), loose.map { it.name }.sorted())
             assertEquals(successfulId, loose.single { it.name == looseA.name }.id)
+            assertEquals("2026-11-28T04:12:19Z", loose.single { it.name == looseB.name }.capturedAt)
             assertEquals(Instant.ofEpochMilli(originalMillis).toString(), loose.single { it.name == looseA.name }.createdAt)
 
             output.writeText("existing local file")

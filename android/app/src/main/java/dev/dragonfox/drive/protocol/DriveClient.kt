@@ -1,5 +1,6 @@
 package dev.dragonfox.drive.protocol
 
+import dev.dragonfox.drive.gallery.photoCaptureTime
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.DataInputStream
@@ -440,7 +441,8 @@ class DriveClient internal constructor(session: DriveSession, private val clock:
             val revision = digestHex(encrypted)
             val digest = manifest.optString("plaintext_sha256", "").takeIf { it.isNotEmpty() }
             val file = CloudFile(id, parent, manifest.getString("name"), manifest.getLong("size"), digest, revision,
-                manifest.optString("mime", ""), cloudTimestamp(manifest.optString("created_at")) ?: cloudTimestamp(row.optString("created_at")))
+                manifest.optString("mime", ""), cloudTimestamp(manifest.optString("created_at")) ?: cloudTimestamp(row.optString("created_at")),
+                cloudTimestamp(manifest.optString("captured_at")))
             readableFiles[id] = chunkSource(fileKey, row, manifest, revision)
             result += file
         }
@@ -575,12 +577,15 @@ class DriveClient internal constructor(session: DriveSession, private val clock:
         try {
             rememberUpload(id)
             var done = 0L
+            val file = CloudFile(id, parentId, name, size, mime = mime.ifBlank { "application/octet-stream" }, createdAt = createdAt.toString())
+            var capturedAt: String? = null
             val digest = MessageDigest.getInstance("SHA-256")
             DataInputStream(open()).use { input ->
                 repeat(count.toInt()) { index ->
                     onProgress(done)
                     val plain = ByteArray(minOf(CHUNK_SIZE.toLong(), size - done).toInt())
                     input.readFully(plain)
+                    if (index == 0 && file.isImage) capturedAt = photoCaptureTime(plain)
                     digest.update(plain)
                     val cipher = WireCrypto.chunk(key, ivBase, index, contentId, plain)
                     var sent = 0
@@ -595,9 +600,10 @@ class DriveClient internal constructor(session: DriveSession, private val clock:
             }
             val hash = WireCrypto.hex(digest.digest())
             val manifest = JSONObject().put("version", 1).put("name", name)
-                .put("mime", mime.ifBlank { "application/octet-stream" }).put("size", size)
+                .put("mime", file.mime).put("size", size)
                 .put("chunk_size", CHUNK_SIZE).put("iv_base", WireCrypto.b64(ivBase))
-                .put("content_id", contentId).put("plaintext_sha256", hash).put("created_at", createdAt.toString())
+                .put("content_id", contentId).put("plaintext_sha256", hash).put("created_at", file.createdAt)
+            capturedAt?.let { manifest.put("captured_at", it) }
             val sealed = WireCrypto.seal(key, WireCrypto.pad(manifest.toString().toByteArray(), 256))
             json("PUT", path + "/manifest", JSONObject().putEncrypted("encrypted_manifest", sealed))
             onProgress(size)
@@ -608,8 +614,7 @@ class DriveClient internal constructor(session: DriveSession, private val clock:
                 sources[id] = ChunkSource(key.copyOf(), ivBase, contentId, count.toInt(), revision)
             }
             forgetUploads(setOf(id))
-            return CloudFile(id, parentId, name, size, hash, revision,
-                manifest.getString("mime"), manifest.getString("created_at"))
+            return file.copy(sha256 = hash, revision = revision, capturedAt = capturedAt)
         } catch (e: Exception) {
             // A lost finalize response may refer to a committed file; reconciliation will find it by its digest.
             if (!finalizing) runCatching {

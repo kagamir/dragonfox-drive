@@ -42,6 +42,7 @@ export default {
     actions: "{name} 的操作",
   },
   drive: {
+    capturedAt: "拍摄时间",
     createdAt: "创建时间", sortBy: "排序方式",
     sortAscending: "切换为升序", sortDescending: "切换为降序",
     unreadableLocations: "有 {n} 个文件的所属目录无法读取，可以刷新重试。",

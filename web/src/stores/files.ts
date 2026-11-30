@@ -9,7 +9,7 @@ import { useAuthStore } from "./auth";
 import { useFoldersStore } from "./folders";
 import { FILE_CHUNK_SIZE, chunkCount, newContentId, manifestCreatedAt, serializeManifest, toBase64, fromBase64, toHex, type Manifest } from "@/crypto/file";
 import { kindOf, canPreview, PREVIEW_CAPS, type FileKind } from "@/crypto/preview";
-import { displayMime } from "@/util/media";
+import { displayMime, mediaKind } from "@/util/media";
 import type { WrappedKey } from "@/crypto/keys";
 
 export interface UploadSession {
@@ -70,6 +70,7 @@ export const useFilesStore = defineStore("files", () => {
   const displayNames = ref<Record<string, string>>({});
   const displayMimes = ref<Record<string, string>>({});
   const displayCreatedAt = ref<Record<string, number>>({});
+  const displayCapturedAt = ref<Record<string, number>>({});
   let refreshId = 0;
   const fileParents = ref<Record<string, string | null>>({});
   const unplacedFileCount = ref(0);
@@ -81,6 +82,7 @@ export const useFilesStore = defineStore("files", () => {
     displayNames.value = {};
     displayMimes.value = {};
     displayCreatedAt.value = {};
+    displayCapturedAt.value = {};
     unplacedFileCount.value = 0;
     loading.value = false;
     error.value = null;
@@ -179,6 +181,7 @@ export const useFilesStore = defineStore("files", () => {
       const names: Record<string, string> = {};
       const mimes: Record<string, string> = {};
       const dates: Record<string, number> = {};
+      const captures: Record<string, number> = {};
       let unplaced = 0;
       await asyncPool(4, rows, async (file) => {
         if (id !== refreshId) return;
@@ -202,6 +205,8 @@ export const useFilesStore = defineStore("files", () => {
           mimes[file.id] = displayMimes.value[file.id] ?? "";
           const cachedDate = displayCreatedAt.value[file.id];
           if (cachedDate !== undefined) dates[file.id] = cachedDate;
+          const cachedCapture = displayCapturedAt.value[file.id];
+          if (cachedCapture !== undefined) captures[file.id] = cachedCapture;
           return;
         }
         try {
@@ -210,6 +215,10 @@ export const useFilesStore = defineStore("files", () => {
           mimes[file.id] = manifest.mime || "";
           const created = Date.parse(manifest.created_at);
           if (Number.isFinite(created)) dates[file.id] = created;
+          if (manifest.captured_at) {
+            const captured = Date.parse(manifest.captured_at);
+            if (Number.isFinite(captured)) captures[file.id] = captured;
+          }
         } catch {
           // A file with an unreadable manifest remains accessible by ID in its own folder.
         }
@@ -222,6 +231,7 @@ export const useFilesStore = defineStore("files", () => {
       displayNames.value = names;
       displayMimes.value = mimes;
       displayCreatedAt.value = dates;
+      displayCapturedAt.value = captures;
       unplacedFileCount.value = unplaced;
       files.value = rows;
     } catch (e) {
@@ -285,6 +295,7 @@ export const useFilesStore = defineStore("files", () => {
         content_id: contentId,
         // File pickers and drag-and-drop expose the source modification time.
         created_at: manifestCreatedAt(file.lastModified),
+        captured_at: mediaKind(file.type, file.name) === "image" ? await cryptoApi.readCaptureTime(file) : undefined,
       };
       const manifestBytes = serializeManifest(manifestObj);
       const em = await cryptoApi.seal(fileKey, manifestBytes);
@@ -718,6 +729,7 @@ export const useFilesStore = defineStore("files", () => {
     displayNames,
     displayMimes,
     displayCreatedAt,
+    displayCapturedAt,
     activeUploads,
     activeDownloads,
     fileParents,

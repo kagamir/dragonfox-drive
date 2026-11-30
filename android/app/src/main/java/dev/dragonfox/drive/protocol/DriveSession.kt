@@ -38,7 +38,8 @@ data class CloudFolder(val id: String, val parentId: String?, val name: String, 
 
 data class CloudFile(
     val id: String, val parentId: String?, val name: String, val size: Long,
-    val sha256: String? = null, val revision: String = "", val mime: String = "", val createdAt: String? = null
+    val sha256: String? = null, val revision: String = "", val mime: String = "", val createdAt: String? = null,
+    val capturedAt: String? = null
 ) {
     val isImage: Boolean get() {
         val type = mime.substringBefore(';').trim().lowercase()

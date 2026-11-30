@@ -20,7 +20,10 @@ In **Home**, open the destination folder and tap **+** to create a folder or tex
 
 Use an item’s **⋮** menu to rename, move or delete it. Long-press an item to select several files and folders, then move or delete them together. Deleting a folder also deletes its contents. Files can be downloaded or shared with a link. For text files, open the editor to change and save their content. Update the server along with the app to enable conflict checks when another device changes the same file or directory tree.
 
-The folder menu also lets you choose automatic, normal or photo display. Tap a photo to zoom and expand its camera details.
+The folder menu also lets you choose automatic, normal or photo display.
+Cloud photo folders open with the newest shots first, using EXIF capture time
+when available and the recorded file creation time otherwise. You can also
+choose file creation time or filename as the sort order. Tap a photo to zoom and expand its camera details.
 
 Use **Sync** to choose the backup source and destination, enable automatic uploads, and see current tasks. Tap an album cover to browse its photos and videos, or use its checkmark to select it. Albums are ordered by the creation time of their newest media item. The four cover tiles match the first four items in the album, read from left to right. The client uses file creation time where available. If the filesystem cannot distinguish it from modification time, the client uses the date Android first indexed the media, then falls back to modification time for unindexed files. Equal timestamps are ordered by path. Open an album to see its full directory path. The storage root counts as level **1**. The scanner stops at the configured depth (default **5**) for album discovery and uploads, including scheduled scans. Each album shows media stored directly in that folder. Level **5** albums also include deeper media within the scan limit. Existing recursive backup selections keep their saved scope. With a limit below **5**, it displays only the levels actually scanned.
 

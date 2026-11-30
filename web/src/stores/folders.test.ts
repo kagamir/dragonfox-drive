@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { setActivePinia, createPinia } from "pinia";
-import { nextTick } from "vue";
+import { nextTick, ref } from "vue";
 import type { Entry } from "@/util/fileOrder";
 
 const { listMock, createMock, patchMock, removeMock } = vi.hoisted(() => ({
@@ -63,7 +63,7 @@ interface ListedFile {
 const { filesWithParentMock, filesRefreshMock, metadata } = vi.hoisted(() => ({
   filesWithParentMock: vi.fn<(_parent: string | null) => ListedFile[]>(() => []),
   filesRefreshMock: vi.fn().mockResolvedValue(undefined),
-  metadata: { names: {} as Record<string, string>, createdAt: {} as Record<string, number> },
+  metadata: { names: {} as Record<string, string>, createdAt: {} as Record<string, number>, capturedAt: {} as Record<string, number> },
 }));
 vi.mock("@/api/files", () => ({ filesApi: {} }));
 vi.mock("@/stores/files", () => ({
@@ -71,7 +71,7 @@ vi.mock("@/stores/files", () => ({
     filesWithParent: filesWithParentMock, refresh: filesRefreshMock,
     displayMimes: { jpg: "image/jpeg", raw: "application/octet-stream", vid: "video/mp4", doc: "application/pdf" },
     displayNames: metadata.names,
-    displayCreatedAt: metadata.createdAt,
+    displayCreatedAt: metadata.createdAt, displayCapturedAt: metadata.capturedAt,
   }),
 }));
 
@@ -117,6 +117,7 @@ describe("folders store", () => {
     filesRefreshMock.mockClear();
     metadata.names = { raw: "camera.DNG", doc: "misleading.jpg" };
     metadata.createdAt = {};
+    metadata.capturedAt = {};
   });
 
   it("loadTree decrypts shape, unwraps the key chain, and decrypts names", async () => {
@@ -282,6 +283,51 @@ describe("folders store", () => {
     expect(ids(folders.paginatedView)).toEqual(["album-new", "album-old", "tie-first", "older", "legacy", "tie-a", "tie-b"]);
     folders.sortDir = "desc";
     expect(ids(folders.paginatedView)).toEqual(["album-old", "album-new", "tie-a", "tie-b", "legacy", "older", "tie-first"]);
+  });
+
+  it("restores independent album and file sorting as auto folders are recognized", () => {
+    const ready = ref<ListedFile[]>([]);
+    filesWithParentMock.mockImplementation(() => ready.value);
+    const folders = useFoldersStore();
+    folders.folders = [folder("camera", "Camera", "2020-01-01")];
+    folders.navigateTo("camera");
+    folders.sortKey = "name";
+    expect(folders.sortDir).toBe("asc");
+    // Decrypted names become available after navigation, turning auto mode into photos.
+    ready.value = [{ id: "jpg", status: "ready" }];
+    expect(folders.sortKey).toBe("capturedAt");
+    expect(folders.sortDir).toBe("desc");
+    folders.sortKey = "createdAt";
+    folders.sortDir = "asc";
+    folders.navigateTo(null);
+    expect(folders.sortKey).toBe("name");
+    folders.navigateTo("camera");
+    expect([folders.sortKey, folders.sortDir]).toEqual(["createdAt", "asc"]);
+  });
+
+  it("paginates and filters albums by capture time with stable same-second ties", () => {
+    const files = Array.from({ length: PAGE_SIZE + 2 }, (_, i) => {
+      const id = String(i).padStart(2, "0");
+      metadata.names[id] = `IMG_20261128_1220${id}.jpg`;
+      metadata.createdAt[id] = 100 - i;
+      metadata.capturedAt[id] = Date.UTC(2024, 9, 18, 9, 30, i);
+      return { id, status: "ready" };
+    }).reverse();
+    metadata.names["20"] = metadata.names["21"]!;
+    metadata.capturedAt["20"] = metadata.capturedAt["21"]!;
+    metadata.capturedAt["00"] = Date.parse("2026-11-29T23:00:00Z");
+    filesWithParentMock.mockReturnValue(files);
+    const folders = useFoldersStore();
+    folders.folders = [folder("camera", "Camera", "2020-01-01")];
+    folders.navigateTo("camera");
+    expect(ids(folders.paginatedView).slice(0, 3)).toEqual(["00", "51", "50"]);
+    expect(ids(folders.combinedChildren).slice(31, 33)).toEqual(["20", "21"]);
+    folders.setPage(1);
+    expect(ids(folders.paginatedView)).toEqual(["02", "01"]);
+    folders.search = "122021";
+    expect(ids(folders.combinedChildren)).toEqual(["20", "21"]);
+    folders.sortDir = "asc";
+    expect(ids(folders.combinedChildren)).toEqual(["20", "21"]);
   });
 
   it("sorts and searches the whole directory before cutting it into pages", async () => {

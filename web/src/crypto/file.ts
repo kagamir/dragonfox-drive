@@ -21,6 +21,8 @@ import {
 } from "./keys";
 import { randomBytes, type RawKey } from "./kdf";
 import { pad, unpad } from "./pad";
+import { mediaKind } from "@/util/media";
+import { readCaptureTime } from "@/util/imageExif";
 
 export const FILE_CHUNK_SIZE = 4 * 1024 * 1024;
 
@@ -57,6 +59,7 @@ export interface Manifest {
   content_id: string;
   plaintext_sha256?: string; // hex; omitted for multi-chunk P2a uploads
   created_at: string; // RFC 3339 source timestamp; older clients recorded upload time.
+  captured_at?: string; // RFC 3339 original camera time from EXIF.
 }
 
 /**
@@ -145,6 +148,7 @@ export async function encryptFile(
     content_id: contentId,
     plaintext_sha256: toHex(sha),
     created_at: manifestCreatedAt(sourceMillis),
+    captured_at: mediaKind(mime, name) === "image" ? await readCaptureTime(plaintext) : undefined,
   };
   const manifestBytes = serializeManifest(manifest);
   const encManifest = await encrypt(fileKey, manifestBytes);

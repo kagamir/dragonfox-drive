@@ -64,6 +64,8 @@ class ServerInteropTest {
             assertEquals(sample.name, copy.name)
             assertEquals(sample.length(), copy.size)
             assertEquals(sha256(bytes), copy.sha256)
+            // This JPEG-named fixture contains arbitrary bytes with no camera metadata.
+            assertEquals(null, copy.capturedAt)
             // A current manifest has a hash, whereas earlier web uploads omitted it.
             // The viewer can still decrypt the complete original from this freshly restored account.
             val decrypted = MessageDigest.getInstance("SHA-256")

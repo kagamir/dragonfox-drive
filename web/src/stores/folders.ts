@@ -36,8 +36,8 @@ export const useFoldersStore = defineStore("folders", () => {
   const currentFolderId = ref<string | null>(null);
   const page = ref(0);
   const search = ref("");
-  const sortKey = ref<SortKey>("createdAt");
-  const sortDir = ref<SortDirection>("desc");
+  type SortOrder = { key: SortKey; direction: SortDirection };
+  const sortChoices = ref<Partial<Record<"normal" | "photos", SortOrder>>>({});
   const loading = ref(false);
   const error = ref<string | null>(null);
 
@@ -68,6 +68,21 @@ export const useFoldersStore = defineStore("folders", () => {
     return pictures.length * 2 > ready.length ? "photos" : "normal";
   });
 
+  const order = computed<SortOrder>(() => sortChoices.value[effectiveMode.value] ?? {
+    key: effectiveMode.value === "photos" ? "capturedAt" : "createdAt", direction: "desc",
+  });
+  const sortKey = computed<SortKey>({
+    get: () => order.value.key,
+    set(key) {
+      const direction = key === "capturedAt" || key === "createdAt" ? "desc" : "asc";
+      sortChoices.value[effectiveMode.value] = { key, direction };
+    },
+  });
+  const sortDir = computed<SortDirection>({
+    get: () => order.value.direction,
+    set(direction) { sortChoices.value[effectiveMode.value] = { key: order.value.key, direction }; },
+  });
+
   async function setFolderMode(id: string, mode: FolderMode): Promise<void> {
     const node = byId.value.get(id);
     if (!node) throw new Error("Folder not found");
@@ -96,7 +111,7 @@ export const useFoldersStore = defineStore("folders", () => {
       .filter(folder => folder.parentId === currentFolderId.value)
       .map(folder => ({ kind: "folder", folder }));
     for (const file of files.filesWithParent(currentFolderId.value)) entries.push({ kind: "file", file });
-    return visibleEntries(entries, files.displayNames, files.displayCreatedAt, search.value, sortKey.value, sortDir.value);
+    return visibleEntries(entries, files, search.value, sortKey.value, sortDir.value);
   });
 
   const totalPages = computed(() =>

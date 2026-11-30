@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, it, expect, beforeAll } from "vitest";
 
 import { encryptFile, decryptFile, decryptManifest, chunkCount, chunkAad, encryptFileChunk, decryptFileChunk, FILE_CHUNK_SIZE } from "./file";
@@ -29,6 +30,16 @@ describe("file crypto", () => {
     expect(manifest.size).toBe(pt.length);
     // content_id is a 32-hex-char (16-byte) per-file identity bound into chunk AAD.
     expect(manifest.content_id).toMatch(/^[0-9a-f]{32}$/);
+  });
+
+  it("keeps camera time when encrypting a photo through the whole-file path", async () => {
+    const master = generateMasterKey();
+    const image = readFileSync("src/util/__fixtures__/camera.jpg");
+    const payload = await encryptFile(master, image, "photo.jpg", "image/jpeg", 0);
+    const manifest = await decryptManifest(master, payload.encrypted_file_key, payload.encrypted_file_key_nonce,
+      payload.encrypted_manifest, payload.encrypted_manifest_nonce);
+    expect(manifest.captured_at).toBe(new Date(2025, 10, 15, 9, 10, 11).toISOString());
+    expect(manifest.created_at).toBe("1970-01-01T00:00:00.000Z");
   });
 
   it("chunkAad is distinct per (content_id, index) — binds a chunk to its slot", () => {

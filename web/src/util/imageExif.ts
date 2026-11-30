@@ -22,7 +22,7 @@ function positive(value: unknown) {
 
 const rounded = (n: number) => String(Number(n.toPrecision(4)));
 
-export async function readCameraData(bytes: Uint8Array): Promise<CameraData> {
+async function readTags(bytes: Uint8Array, pick: string[]): Promise<Record<string, unknown>> {
   if (bytes.length < 4) return {};
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
   const magic = view.getUint32(0);
@@ -30,9 +30,12 @@ export async function readCameraData(bytes: Uint8Array): Promise<CameraData> {
       magic === 0x4d4d002a || (bytes.length >= 12 && view.getUint32(4) === 0x66747970))) {
     return {};
   }
-  const raw = await parse(bytes, { pick: tags, reviveValues: false, gps: false, xmp: false, icc: false,
-    iptc: false, ifd1: false, makerNote: false, userComment: false }) as Record<string, unknown> | undefined;
-  if (!raw) return {};
+  return await parse(bytes, { pick, reviveValues: false, gps: false, xmp: false, icc: false,
+    iptc: false, ifd1: false, makerNote: false, userComment: false }) ?? {};
+}
+
+export async function readCameraData(bytes: Uint8Array): Promise<CameraData> {
+  const raw = await readTags(bytes, tags);
   const result: CameraData = {};
   const camera = product(raw.Make, raw.Model);
   const lens = product(raw.LensMake, raw.LensModel);
@@ -51,30 +54,60 @@ export async function readCameraData(bytes: Uint8Array): Promise<CameraData> {
   return result;
 }
 
-export async function readCameraBlob(blob: Blob): Promise<CameraData> {
-  const limit = 4 * 1024 * 1024;
-  const head = new DataView(await blob.slice(0, 12).arrayBuffer());
-  if (head.byteLength < 12) return {};
+async function exifBytes(source: Blob | Uint8Array, limit: number, maxChunks = Infinity): Promise<Uint8Array | undefined> {
+  const length = source instanceof Uint8Array ? source.length : source.size;
+  if (length < 12) return;
+  const slice = async (start: number, end: number) => source instanceof Uint8Array
+    ? source.subarray(start, end) : new Uint8Array(await source.slice(start, end).arrayBuffer());
+  const view = (bytes: Uint8Array) => new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  const head = view(await slice(0, 12));
   const webp = head.getUint32(0) === 0x52494646 && head.getUint32(8) === 0x57454250;
   const png = head.getUint32(0) === 0x89504e47 && head.getUint32(4) === 0x0d0a1a0a;
-  if (!webp && !png) return readCameraData(new Uint8Array(await blob.slice(0, limit).arrayBuffer()));
+  if (!webp && !png) return slice(0, limit);
 
   // Both formats may store EXIF *after* compressed pixels. Seek from header to
   // header and read only the tagged segment, regardless of the size of the image.
   let offset = webp ? 12 : 8;
-  while (offset + 8 <= blob.size) {
-    const chunk = new DataView(await blob.slice(offset, offset + 8).arrayBuffer());
+  for (let i = 0; i < maxChunks && offset + 8 <= length; i++) {
+    const chunk = view(await slice(offset, offset + 8));
     const size = webp ? chunk.getUint32(4, true) : chunk.getUint32(0);
     const type = chunk.getUint32(webp ? 0 : 4);
     const start = offset + 8;
-    if (start + size > blob.size) throw new Error("Truncated image chunk");
+    if (start + size > length) throw new Error("Truncated image chunk");
     if (type === (webp ? 0x45584946 : 0x65584966)) {
       if (size > limit) throw new Error("EXIF segment exceeds read limit");
-      const bytes = new Uint8Array(await blob.slice(start, start + size).arrayBuffer());
+      const bytes = await slice(start, start + size);
       const withPrefix = bytes.length >= 6 && [69, 120, 105, 102, 0, 0].every((n, i) => bytes[i] === n);
-      return readCameraData(withPrefix ? bytes.subarray(6) : bytes);
+      return withPrefix ? bytes.subarray(6) : bytes;
     }
     offset = start + size + (webp ? size % 2 : 4);
   }
-  return {};
+}
+
+export async function readCameraBlob(blob: Blob): Promise<CameraData> {
+  const bytes = await exifBytes(blob, 4 * 1024 * 1024);
+  return bytes ? readCameraData(bytes) : {};
+}
+
+/** Preserve the camera's original time independently of file creation or modification. */
+export async function readCaptureTime(source: Blob | Uint8Array): Promise<string | undefined> {
+  try {
+    const bytes = await exifBytes(source, 256 * 1024, 128);
+    if (!bytes) return;
+    const raw = await readTags(bytes, ["DateTimeOriginal", "OffsetTimeOriginal", "SubSecTimeOriginal"]);
+    const date = /^(\d{4}):(\d{2}):(\d{2}) (\d{2}:\d{2}:\d{2})$/.exec(text(raw.DateTimeOriginal));
+    if (!date || date[1] === "0000") return;
+    const wall = `${date[1]}-${date[2]}-${date[3]}T${date[4]}`;
+    // Date.parse normalizes impossible dates such as February 30 or 24:00.
+    if (new Date(wall + "Z").toJSON()?.slice(0, 19) !== wall) return;
+    const offset = text(raw.OffsetTimeOriginal);
+    if (offset && !/^(?:Z|[+-](?:(?:0\d|1[0-7]):[0-5]\d|18:00))$/.test(offset)) return;
+    const fraction = text(raw.SubSecTimeOriginal);
+    const millis = /^\d+$/.test(fraction) ? fraction.slice(0, 3).padEnd(3, "0") : "000";
+    // Cameras without an offset record local wall time. Interpret that time on the uploading device.
+    return new Date(`${wall}.${millis}${offset}`).toJSON() ?? undefined;
+  } catch {
+    // Incomplete or unsupported metadata must not prevent uploading the original.
+    return undefined;
+  }
 }

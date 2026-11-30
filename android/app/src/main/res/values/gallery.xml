@@ -20,6 +20,8 @@
     <string name="df_camera_dimensions">Dimensions</string>
     <string name="df_camera_location">Coordinates</string>
     <string name="df_sort_files">Sort files, %1$s</string>
+    <string name="df_sort_capture_newest">Date taken (newest first)</string>
+    <string name="df_sort_capture_oldest">Date taken (oldest first)</string>
     <string name="df_sort_newest">Created (newest first)</string>
     <string name="df_sort_oldest">Created (oldest first)</string>
     <string name="df_sort_name_asc">Filename (A–Z)</string>

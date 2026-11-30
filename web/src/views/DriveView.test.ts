@@ -17,6 +17,7 @@ const STUB = vi.hoisted(() => ({
   displayNames: {} as Record<string, string>,
   displayMimes: {} as Record<string, string>,
   displayCreatedAt: {} as Record<string, number>,
+  displayCapturedAt: {} as Record<string, number>,
   setPage: vi.fn(),
   previewLoading: false,
   currentMode: "auto",
@@ -42,7 +43,7 @@ vi.mock("@/stores/files", () => ({
   useFilesStore: () => ({
     get files() { return STUB.files; },
     loading: false, error: null, uploading: false, uploadProgress: 0,
-    downloading: false, displayNames: STUB.displayNames, displayMimes: STUB.displayMimes, displayCreatedAt: STUB.displayCreatedAt, activeUploads: [],
+    downloading: false, displayNames: STUB.displayNames, displayMimes: STUB.displayMimes, displayCreatedAt: STUB.displayCreatedAt, displayCapturedAt: STUB.displayCapturedAt, activeUploads: [],
     get previewLoading() { return STUB.previewLoading; },
     activeDownloads: [] as { fileId: string; name: string; progress: number; phase: string }[],
     fileParents: {},
@@ -66,9 +67,14 @@ vi.mock("@/stores/folders", () => ({
     get effectiveMode() { return STUB.effectiveMode; },
     setFolderMode: STUB.setFolderMode, page: 0, loading: false, error: null,
     breadcrumbs: [],
-    sortKey: "createdAt" as SortKey, sortDir: "desc" as SortDirection, search: "",
+    chosenKey: null as SortKey | null, sortDir: "desc" as SortDirection, search: "",
+    get sortKey(): SortKey { return this.chosenKey ?? (STUB.effectiveMode === "photos" ? "capturedAt" : "createdAt"); },
+    set sortKey(key: SortKey) {
+      this.chosenKey = key;
+      this.sortDir = key === "capturedAt" || key === "createdAt" ? "desc" : "asc";
+    },
     get combinedChildren() {
-      return visibleEntries(STUB.entries, STUB.displayNames, STUB.displayCreatedAt, this.search, this.sortKey, this.sortDir);
+      return visibleEntries(STUB.entries, STUB, this.search, this.sortKey, this.sortDir);
     },
     get totalPages() { return Math.max(1, Math.ceil(this.combinedChildren.length / 50)); },
     get paginatedView() { return this.combinedChildren.slice(this.page * 50, (this.page + 1) * 50); },
@@ -116,6 +122,7 @@ describe("DriveView", () => {
     STUB.displayNames = {};
     STUB.displayMimes = {};
     STUB.displayCreatedAt = {};
+    STUB.displayCapturedAt = {};
     STUB.setPage.mockClear();
     STUB.remove.mockClear();
     STUB.deleteFolder.mockClear();
@@ -190,6 +197,33 @@ describe("DriveView", () => {
     await picker.setValue("createdAt");
     await w.get('button[aria-label="Switch to ascending order"]').trigger("click");
     expect(covers()).toEqual(["fox-1.jpg", "fox-3.jpg", "fox-2.jpg"]);
+    w.unmount();
+  });
+
+  it("opens the next album cover in shooting order, with a separate creation-time option", async () => {
+    setActivePinia(createPinia());
+    STUB.effectiveMode = "photos";
+    const images = ["a", "b", "c", "d"].map(makeFile);
+    STUB.entries = images.map(file => ({ kind: "file", file }));
+    STUB.displayNames = { a: "IMG_20261128_121219.jpg", b: "IMG_20261128_112151.jpg",
+      c: "IMG_20261129_120236.jpg", d: "IMG_20261129_120221.jpg" };
+    STUB.displayCreatedAt = { a: 400, b: 300, c: 200, d: 100 };
+    // Names, creation times and EXIF deliberately disagree. Two legacy files have no EXIF field.
+    STUB.displayCapturedAt = { b: 1000, c: 50 };
+    STUB.preview = { kind: "image", meta: images[1]!, url: "blob:b", name: STUB.displayNames.b! };
+    const w = mount(DriveView, { global: { stubs: { ...stubs, FileThumbnail: true }, plugins: [i18n] } });
+    await flushPromises();
+    const coverIds = () => w.findAll('[data-view="gallery"] button[id^="drive-file-"]').map(el => el.attributes("id"));
+    const picker = w.get<HTMLSelectElement>('select[aria-label="Sort by"]');
+    expect(picker.element.value).toBe("capturedAt");
+    expect(coverIds()).toEqual(["drive-file-b", "drive-file-a", "drive-file-d", "drive-file-c"]);
+    expect(w.get("#drive-file-b").find('[title^="Date taken"]').exists()).toBe(true);
+    expect(w.get("#drive-file-a").find('[title^="Date created"]').exists()).toBe(true);
+    w.getComponent({ name: "FilePreviewModal" }).vm.$emit("navigate", 1);
+    await flushPromises();
+    expect(STUB.openPreview).toHaveBeenCalledWith(images[0]);
+    await picker.setValue("createdAt");
+    expect(coverIds()).toEqual(["drive-file-a", "drive-file-b", "drive-file-c", "drive-file-d"]);
     w.unmount();
   });
 

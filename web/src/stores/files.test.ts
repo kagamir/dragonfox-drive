@@ -50,6 +50,7 @@ vi.mock("@/api/client", async (importOriginal) => {
 
 vi.mock("@/workers/crypto", () => ({
   cryptoApi: {
+    readCaptureTime: vi.fn().mockResolvedValue(undefined),
     newFileKeyMaterial: vi.fn(() => ({
       fileKey: new Uint8Array(32),
       ivBase: new Uint8Array(12),
@@ -146,8 +147,10 @@ describe("files store", () => {
     await files.refresh();
     expect(files.displayMimes.f1).toBe("text/plain");
     expect(files.displayCreatedAt.f1).toBeUndefined();
+    expect(files.displayCapturedAt.f1).toBeUndefined();
     const manifest = {
       version: 1, name: "photo", mime: "image/jpeg", size: 2, created_at: "2017-05-06T07:08:09.010Z",
+      captured_at: "2014-03-21T14:09:10+08:00",
       iv_base: "", content_id: "", chunk_size: 4 * 1024 * 1024,
     };
     vi.mocked(cryptoApi.decryptManifestWithKey).mockResolvedValueOnce(manifest);
@@ -156,15 +159,18 @@ describe("files store", () => {
     expect(files.displayNames.f1).toBe("photo");
     expect(files.displayMimes.f1).toBe("image/jpeg");
     expect(files.displayCreatedAt.f1).toBe(Date.parse(manifest.created_at));
+    expect(files.displayCapturedAt.f1).toBe(Date.parse(manifest.captured_at));
     // An unchanged manifest is reused when refreshing the same listing.
     vi.mocked(filesApi.list).mockResolvedValueOnce({ files: [{ ...row, encrypted_manifest: "Yg==" }] });
     await files.refresh();
     expect(files.displayCreatedAt.f1).toBe(Date.parse(manifest.created_at));
+    expect(files.displayCapturedAt.f1).toBe(Date.parse(manifest.captured_at));
     vi.mocked(filesApi.list).mockResolvedValueOnce({ files: [] });
     await files.refresh();
     expect(files.displayMimes.f1).toBeUndefined();
     expect(files.displayNames.f1).toBeUndefined();
     expect(files.displayCreatedAt.f1).toBeUndefined();
+    expect(files.displayCapturedAt.f1).toBeUndefined();
   });
 
   it.each(["cold load", "refresh"])("keeps unresolved rows out of the root during a %s", async (phase) => {
@@ -255,6 +261,21 @@ describe("files store", () => {
     expect(files.displayNames.moved).toBe("dl.txt");
   });
 
+  it("uploads camera time inside the encrypted manifest independently of the source file time", async () => {
+    useAuthStore().masterKey = new Uint8Array(32);
+    const captured = "2026-11-28T04:02:18.123Z";
+    const created = "2026-11-30T14:00:00.000Z";
+    vi.mocked(cryptoApi.readCaptureTime).mockResolvedValueOnce(captured);
+    const file = new File(["bytes"], "renamed.jpg", { type: "image/jpeg", lastModified: Date.parse(created) });
+    await useFilesStore().upload(file);
+    expect(cryptoApi.readCaptureTime).toHaveBeenCalledWith(file);
+    expect(parseManifest(vi.mocked(cryptoApi.seal).mock.lastCall![1])).toMatchObject({
+      created_at: created, captured_at: captured,
+    });
+    expect(createMock.mock.lastCall![0]).not.toHaveProperty("captured_at");
+    expect(putManifestMock.mock.lastCall![1]).not.toHaveProperty("captured_at");
+  });
+
   it("upload runs create → putManifest → putChunk → finalize", async () => {
     const auth = useAuthStore();
     auth.masterKey = new Uint8Array(32) as any;
@@ -266,6 +287,7 @@ describe("files store", () => {
     await files.upload(file);
     const sealed = vi.mocked(cryptoApi.seal).mock.lastCall!;
     expect(parseManifest(sealed[1]).created_at).toBe(sourceDate);
+    expect(parseManifest(sealed[1])).not.toHaveProperty("captured_at");
     expect(createMock.mock.lastCall![0]).not.toHaveProperty("created_at");
     expect(createMock).toHaveBeenCalledWith(
       expect.objectContaining({ total_size: 2, chunk_count: 1 }),

@@ -6,6 +6,7 @@
  */
 
 import * as Comlink from "comlink";
+import { readCaptureTime } from "@/util/imageExif";
 
 import { initCrypto, sodium } from "@/crypto";
 import {
@@ -132,6 +133,8 @@ export const api = {
   ): Promise<{ ciphertext: Uint8Array; iv: Uint8Array }> {
     return encrypt(key, plaintext);
   },
+
+  readCaptureTime,
 
   // --- Whole-file orchestration -----------------------------------------
 

@@ -44,13 +44,6 @@ const shareTarget = ref<FileMeta | null>(null);
 const newTextFileName = ref<string | null>(null);
 const view = ref<"list" | "grid">("list");
 const selection = ref<string[]>([]);
-const sortKey = computed<SortKey>({
-  get: () => folders.sortKey,
-  set: (key) => {
-    folders.sortKey = key;
-    folders.sortDir = key === "createdAt" ? "desc" : "asc";
-  },
-});
 const bulkMoving = ref(false);
 const ctxMenu = ref<InstanceType<typeof DfContextMenu> | null>(null);
 const ctxTarget = ref<Entry | null>(null);
@@ -343,7 +336,8 @@ const queueUploads = computed(() =>
             <template #icon><FilePlus class="h-4 w-4" /></template>{{ t("drive.newTextFile") }}
           </DfButton>
           <div class="inline-flex items-stretch rounded-lg border border-border bg-surface text-xs font-semibold text-fg">
-            <select v-model="sortKey" :aria-label="t('drive.sortBy')" class="rounded-s-lg bg-transparent px-2 py-1.5">
+            <select v-model="folders.sortKey" :aria-label="t('drive.sortBy')" class="rounded-s-lg bg-transparent px-2 py-1.5">
+              <option v-if="gallery" value="capturedAt">{{ t("drive.capturedAt") }}</option>
               <option value="createdAt">{{ t("drive.createdAt") }}</option>
               <option value="name">{{ t("drive.fileName") }}</option>
               <option value="size">{{ t("drive.size") }}</option>
@@ -381,9 +375,10 @@ const queueUploads = computed(() =>
           :entries="folders.paginatedView"
           :display-names="files.displayNames"
           :display-created-at="files.displayCreatedAt"
+          :display-captured-at="files.displayCapturedAt"
           :view="gallery ? 'gallery' : view"
           :selection="selection"
-          :sort-key="sortKey"
+          :sort-key="folders.sortKey"
           :sort-dir="folders.sortDir"
           @open-folder="(id) => folders.navigateTo(id)"
           @open-file="openFile"
@@ -396,7 +391,7 @@ const queueUploads = computed(() =>
           @delete-folder="deleteFolder"
           @delete-file="removeFile"
           @update:selection="(s: string[]) => (selection = s)"
-          @update:sort-key="(k: SortKey) => (sortKey = k)"
+          @update:sort-key="(k: SortKey) => (folders.sortKey = k)"
           @update:sort-dir="(d: 'asc' | 'desc') => (folders.sortDir = d)"
           @contextmenu="onCtx"
         />

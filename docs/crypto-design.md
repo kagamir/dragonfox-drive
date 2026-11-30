@@ -107,6 +107,17 @@ Older clients recorded the upload time. Renaming, moving and editing a file
 preserve the recorded timestamp. The API row’s separate `created_at` marks
 when the server created the upload record.
 
+New photo uploads can also include an optional `captured_at` timestamp in the
+encrypted manifest. The client reads the original capture time from EXIF,
+uses the camera's UTC offset when present and otherwise interprets the time
+in the uploader's local time zone. The server receives neither timestamp in
+plaintext from the manifest.
+
+Photo folders sort newest first using `captured_at` when available. For a
+photo without a recorded capture time, including an older upload, the client
+uses the same timestamp as the file creation sort. Choosing the filename sort
+orders the folder alphabetically.
+
 ## Folder tree (P3)
 
 Folders form a zero-knowledge hierarchy that hides **both** folder names and

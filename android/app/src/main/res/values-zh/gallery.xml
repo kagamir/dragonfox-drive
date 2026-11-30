@@ -20,6 +20,8 @@
     <string name="df_camera_dimensions">尺寸</string>
     <string name="df_camera_location">拍摄坐标</string>
     <string name="df_sort_files">文件排序，%1$s</string>
+    <string name="df_sort_capture_newest">拍摄时间（从新到旧）</string>
+    <string name="df_sort_capture_oldest">拍摄时间（从旧到新）</string>
     <string name="df_sort_newest">创建时间（从新到旧）</string>
     <string name="df_sort_oldest">创建时间（从旧到新）</string>
     <string name="df_sort_name_asc">文件名（升序）</string>

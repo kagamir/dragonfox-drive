@@ -33,7 +33,7 @@ internal fun decodeBytes(bytes: ByteArray, edge: Int, maxPixels: Long): Bitmap? 
     return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
 }
 
-internal fun parseExif(read: () -> ExifInterface): ExifInterface? = try {
+internal fun <T> parseExif(read: () -> T): T? = try {
     read()
 } catch (_: IOException) { null } catch (_: RuntimeException) { null }
 

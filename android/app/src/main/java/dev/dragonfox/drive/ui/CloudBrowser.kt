@@ -55,19 +55,20 @@ internal fun CloudBrowser(
 ) {
     var folderId by rememberSaveable { mutableStateOf<String?>(null) }
     var photoId by rememberSaveable { mutableStateOf<String?>(null) }
-    var sort by rememberSaveable { mutableStateOf(HomeSort.NEWEST) }
+    var fileSort by rememberSaveable { mutableStateOf(HomeSort.NEWEST) }
+    var photoSort by rememberSaveable { mutableStateOf(HomeSort.CAPTURE_NEWEST) }
     val folder = folders.find { it.id == folderId }
     val photo = files.find { it.id == photoId }
+    val folderFiles = remember(files, folderId) { files.filter { it.parentId == folderId } }
+    val gallery = folder != null && shouldShowPhotos(folder.type, folderFiles)
+    val sort = if (gallery) photoSort else fileSort
     val children = remember(folders, folderId, sort) {
-        sort.order(folders.filter { it.parentId == folderId }, CloudFolder::name, CloudFolder::createdAt, CloudFolder::id)
+        sort.orderFolders(folders.filter { it.parentId == folderId })
     }
-    val entries = remember(files, folderId, sort) {
-        sort.order(files.filter { it.parentId == folderId }, CloudFile::name, CloudFile::createdAt, CloudFile::id)
-    }
+    val entries = remember(folderFiles, sort) { sort.orderFiles(folderFiles) }
     val itemsHere = remember(children, entries) {
         children.map { HomeItem(it.id, true, it.name) } + entries.map { HomeItem(it.id, false, it.name) }
     }
-    val gallery = folder != null && shouldShowPhotos(folder.type, entries)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val transfers = transferManager?.let { rememberHomeTransfers(it) }
@@ -200,7 +201,7 @@ internal fun CloudBrowser(
             }
         } else {
             HomeHeader(folder?.name ?: label(R.string.df_root), if (canGoBack) ::back else null) {
-                HomeSortMenu(sort) { sort = it }
+                HomeSortMenu(sort, gallery) { if (gallery) photoSort = it else fileSort = it }
                 if (folder != null) Box {
                     IconButton(onClick = { showTypes = true }, enabled = !loading && !saving) {
                         Icon(Icons.Outlined.MoreVert, label(R.string.df_folder_display))
@@ -342,14 +343,14 @@ private val toolFileSaver = listSaver<CloudFile?, Any>(
 )
 
 @Composable
-private fun HomeSortMenu(sort: HomeSort, choose: (HomeSort) -> Unit) {
+private fun HomeSortMenu(sort: HomeSort, gallery: Boolean, choose: (HomeSort) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { expanded = true }) {
             Icon(painterResource(R.drawable.df_sort), label(R.string.df_sort_files, label(sort.label)))
         }
         DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
-            HomeSort.entries.forEach { option ->
+            HomeSort.entries.filter { gallery || !it.byCapture }.forEach { option ->
                 DropdownMenuItem(text = { Text(label(option.label)) },
                     leadingIcon = { RadioButton(selected = sort == option, onClick = null) },
                     modifier = Modifier.semantics { selected = sort == option },

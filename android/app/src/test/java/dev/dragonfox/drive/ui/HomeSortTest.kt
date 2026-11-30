@@ -16,11 +16,32 @@ class HomeSortTest {
         file("i", "Damaged", "unavailable"),
     )
 
-    private fun ids(sort: HomeSort) = sort.order(files, CloudFile::name, CloudFile::createdAt, CloudFile::id).map { it.id }
+    private fun ids(sort: HomeSort) = sort.orderFiles(files).map { it.id }
 
     @Test fun creationSortComparesInstantsAndKeepsUnknownDatesLastInBothDirections() {
         assertEquals(listOf("a", "b", "d", "e", "i", "u"), ids(HomeSort.NEWEST))
         assertEquals(listOf("b", "d", "e", "a", "i", "u"), ids(HomeSort.OLDEST))
+    }
+
+    @Test fun captureSortUsesExifEvenWhenBothFilenameAndCreationDateDisagree() {
+        val recent = file("a", "IMG_19990101_000000.jpg", "2001-01-01T00:00:00Z")
+            .copy(capturedAt = "2026-11-29T12:02:36+08:00")
+        val older = file("b", "IMG_20990101_000000.jpg", "2030-01-01T00:00:00Z")
+            .copy(capturedAt = "2026-11-28T12:12:19+08:00")
+        val renamed = recent.copy(id = "c", name = "Renamed without extension", capturedAt = "2026-11-29T04:02:36.001Z")
+        val rows = listOf(older, recent, renamed)
+        assertEquals(listOf(renamed, recent, older), HomeSort.CAPTURE_NEWEST.orderFiles(rows))
+        assertEquals(listOf(older, recent, renamed), HomeSort.CAPTURE_OLDEST.orderFiles(rows))
+        assertEquals(listOf(older, recent, renamed), HomeSort.NEWEST.orderFiles(rows))
+    }
+
+    @Test fun absentOrInvalidExifFallsBackToCreationAndNeverInfersTimeFromTheName() {
+        val first = file("a", "IMG_19990101_000000.jpg", "2025-11-29T00:00:00Z")
+        val second = file("b", "IMG_20990101_000000.jpg", "2025-11-28T00:00:00Z").copy(capturedAt = "invalid")
+        val undated = file("c", "VID_20991231_235959.mp4", null)
+        val rows = listOf(second, undated, first)
+        assertEquals(listOf(first, second, undated), HomeSort.CAPTURE_NEWEST.orderFiles(rows))
+        assertEquals(listOf(second, first, undated), HomeSort.CAPTURE_OLDEST.orderFiles(rows))
     }
 
     @Test fun filenameSortHandlesBothDirectionsAndUsesStableIdsForIdenticalNames() {

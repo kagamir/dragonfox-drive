@@ -4,7 +4,7 @@ export type Entry =
   | { kind: "folder"; folder: { id: string; name: string; createdAt?: string } }
   | { kind: "file"; file: FileMeta };
 
-export type SortKey = "createdAt" | "name" | "size" | "status";
+export type SortKey = "createdAt" | "capturedAt" | "name" | "size" | "status";
 export type SortDirection = "asc" | "desc";
 
 const STATUS_RANK: Record<FileMeta["status"], number> = { ready: 0, uploading: 1, pending: 2, deleted: 3 };
@@ -22,27 +22,41 @@ export function entryCreatedAt(entry: Entry, fileDates: Record<string, number>):
   return Date.parse(sqliteUtc ? value.replace(" ", "T") + "Z" : value);
 }
 
+interface DisplayMetadata {
+  displayNames: Record<string, string>;
+  displayCreatedAt: Record<string, number>;
+  displayCapturedAt: Record<string, number>;
+}
+
+export function entryTime(entry: Entry, meta: Pick<DisplayMetadata, "displayCreatedAt" | "displayCapturedAt">, sortKey: SortKey) {
+  if (sortKey === "capturedAt" && entry.kind === "file") {
+    const captured = meta.displayCapturedAt[entry.file.id];
+    if (captured !== undefined && Number.isFinite(captured)) return { time: captured, label: "drive.capturedAt" };
+  }
+  return { time: entryCreatedAt(entry, meta.displayCreatedAt), label: "drive.createdAt" };
+}
+
 /** Filter and sort the whole folder before splitting it into pages. */
 export function visibleEntries(
   entries: Entry[],
-  names: Record<string, string>,
-  fileDates: Record<string, number>,
+  meta: DisplayMetadata,
   search: string,
   sortKey: SortKey,
   sortDir: SortDirection,
 ): Entry[] {
   const query = search.trim().toLowerCase();
   const direction = sortDir === "asc" ? 1 : -1;
+  const byDate = sortKey === "createdAt" || sortKey === "capturedAt";
   const rows = entries.map(entry => ({
     entry,
     id: entry.kind === "folder" ? entry.folder.id : entry.file.id,
-    name: entry.kind === "folder" ? entry.folder.name : names[entry.file.id] ?? entry.file.id,
-    date: sortKey === "createdAt" ? entryCreatedAt(entry, fileDates) : NaN,
+    name: entry.kind === "folder" ? entry.folder.name : meta.displayNames[entry.file.id] ?? entry.file.id,
+    date: byDate ? entryTime(entry, meta, sortKey).time : NaN,
   })).filter(row => !query || row.name.toLowerCase().includes(query));
   rows.sort((a, b) => {
     if (a.entry.kind !== b.entry.kind) return a.entry.kind === "folder" ? -1 : 1;
     let order = 0;
-    if (sortKey === "createdAt") {
+    if (byDate) {
       if (Number.isFinite(a.date) !== Number.isFinite(b.date)) return Number.isFinite(a.date) ? -1 : 1;
       order = a.date - b.date;
     } else if (sortKey === "name") {

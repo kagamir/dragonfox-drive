@@ -9,12 +9,13 @@ import DfEmpty from "@/components/ui/DfEmpty.vue";
 import DfDropdown from "@/components/ui/DfDropdown.vue";
 import { MoreHorizontal } from "lucide-vue-next";
 import { keyOf, menuFor, type Entry, type MenuHandlers } from "@/components/fileMenu";
-import { entryCreatedAt, type SortKey } from "@/util/fileOrder";
+import { entryTime, type SortKey } from "@/util/fileOrder";
 
 const props = withDefaults(defineProps<{
   entries: Entry[];
   displayNames: Record<string, string>;
   displayCreatedAt?: Record<string, number>;
+  displayCapturedAt?: Record<string, number>;
   view?: "list" | "grid" | "gallery";
   selection?: string[];
   sortKey?: SortKey;
@@ -23,6 +24,7 @@ const props = withDefaults(defineProps<{
   view: "list",
   selection: () => [],
   displayCreatedAt: () => ({}),
+  displayCapturedAt: () => ({}),
   sortKey: "createdAt",
   sortDir: "desc",
 });
@@ -61,11 +63,16 @@ function fmtSize(n: number): string {
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
-const dateFormat = computed(() => new Intl.DateTimeFormat(locale.value, { dateStyle: "short", timeStyle: "short" }));
-function formatCreatedAt(entry: Entry): string {
-  const time = entryCreatedAt(entry, props.displayCreatedAt);
-  return Number.isFinite(time) ? dateFormat.value.format(time) : "—";
-}
+const dateFormat = computed(() => new Intl.DateTimeFormat(locale.value, { dateStyle: "short", timeStyle: props.view === "gallery" ? "medium" : "short" }));
+const dates = computed(() => {
+  const result: Record<string, { text: string; title: string }> = {};
+  for (const entry of props.entries) {
+    const { time, label } = entryTime(entry, props, props.sortKey);
+    const text = Number.isFinite(time) ? dateFormat.value.format(time) : "—";
+    result[keyOf(entry)] = { text, title: `${t(label)} · ${text}` };
+  }
+  return result;
+});
 
 function statusVariant(s: string) {
   return s === "ready" ? "ok" : s === "uploading" || s === "pending" ? "proc" : "neutral";
@@ -159,6 +166,8 @@ function onContextmenu(ev: MouseEvent, e: Entry) {
           <span class="block w-full min-w-0" :class="view === 'gallery' ? 'px-3 py-2' : 'text-center'">
             <span class="block truncate text-sm font-medium">{{ entryName(e) }}</span>
             <span class="block truncate text-xs text-fg-muted">
+              <span v-if="view === 'gallery' && e.kind === 'file' && e.file.status === 'ready' && (sortKey === 'capturedAt' || sortKey === 'createdAt')"
+                :title="dates[keyOf(e)]!.title">{{ dates[keyOf(e)]!.text }} · </span>
               {{ e.kind === 'folder' ? t('drive.folder') : e.file.status === 'ready' ? fmtSize(e.file.total_size) : statusLabel(e.file.status) }}
             </span>
           </span>
@@ -222,7 +231,7 @@ function onContextmenu(ev: MouseEvent, e: Entry) {
               @click="e.kind === 'folder' ? emit('openFolder', e.folder.id) : emit('openFile', e.file)"
             >{{ e.kind === "folder" ? e.folder.name : fname(e.file) }}</button>
           </div>
-          <span class="hidden text-xs tabular-nums text-fg-muted lg:block">{{ formatCreatedAt(e) }}</span>
+          <span class="hidden text-xs tabular-nums text-fg-muted lg:block">{{ dates[keyOf(e)]!.text }}</span>
           <span v-if="e.kind === 'file'" class="hidden text-xs text-fg-muted sm:block">{{ fmtSize(e.file.total_size) }}</span>
           <span v-else class="hidden text-xs text-fg-muted sm:block"></span>
           <div class="flex items-center justify-end">

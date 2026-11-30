@@ -51,7 +51,7 @@ class GalleryTest {
             for (id in listOf("old", "current")) {
                 val manifest = JSONObject().put("name", "legacy.jpeg").put("size", plain.size)
                     .put("mime", "application/octet-stream").put("iv_base", WireCrypto.b64(iv)).put("content_id", contentId)
-                if (id == "current") manifest.put("plaintext_sha256", "ab".repeat(32))
+                if (id == "current") manifest.put("plaintext_sha256", "ab".repeat(32)).put("captured_at", "2026-11-29T12:02:36+08:00")
                 val enc = WireCrypto.seal(key, WireCrypto.pad(manifest.toString().toByteArray(), 256))
                 val wrap = WireCrypto.seal(key, key)
                 rows.put(JSONObject().put("id", id).put("status", "ready").put("chunk_count", 1)
@@ -65,6 +65,8 @@ class GalleryTest {
             val client = DriveClient(DriveSession(server.url("/").toString(), "u", "test", WireCrypto.b64(key), "at", "rt")) {}
             val files = client.listFiles()
             assertEquals(1, server.requestCount)
+            assertEquals(null, files.first { it.id == "old" }.capturedAt)
+            assertEquals("2026-11-29T04:02:36Z", files.first { it.id == "current" }.capturedAt)
             for (file in files) {
                 assertTrue(file.isImage)
                 client.readFile(file, {}) { assertArrayEquals(plain, it); true }
