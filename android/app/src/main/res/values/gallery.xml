@@ -5,6 +5,7 @@
     <string name="df_folder_normal">Normal folder</string>
     <string name="df_folder_photos">Photo folder</string>
     <string name="df_empty_drive_folder">This folder is empty.</string>
+    <string name="df_loading_photo">Loading image</string>
     <string name="df_no_preview">Image preview unavailable</string>
     <string name="df_no_exif">No camera information available.</string>
     <string name="df_camera_info">Photo information</string>

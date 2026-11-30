@@ -381,6 +381,40 @@ describe("files store", () => {
     expect((cryptoApi.decryptChunk as any)).toHaveBeenCalledTimes(2);
   });
 
+  it("opens the labelled photo viewer before decryption and can cancel before the first chunk", async () => {
+    useAuthStore().masterKey = new Uint8Array(32);
+    const store = useFilesStore();
+    const meta = listingFile("first");
+    store.displayNames.first = "picture.JPG";
+    store.displayMimes.first = "application/octet-stream";
+    const opening = store.openPreview(meta);
+    expect(store.preview).toMatchObject({ kind: "image", name: "picture.JPG", url: "" });
+    expect(store.previewLoading).toBe(true);
+    store.closePreview();
+    await opening;
+    expect(store.preview).toBeNull();
+    expect(store.previewError).toBe("");
+    expect(store.previewLoading).toBe(false);
+  });
+
+  it("leaves the first photo viewer open with an error when fetching its chunks fails", async () => {
+    useAuthStore().masterKey = new Uint8Array(32);
+    const store = useFilesStore();
+    const meta = listingFile("first");
+    store.displayNames.first = "picture.jpg";
+    vi.mocked(cryptoApi.decryptManifestWithKey).mockResolvedValueOnce({
+      version: 1, name: "picture.jpg", mime: "image/jpeg", size: 2, created_at: "",
+      iv_base: "AAAA", content_id: "ab".repeat(16), chunk_size: 4 * 1024 * 1024,
+    });
+    getChunkMock.mockRejectedValueOnce(new Error("Connection lost"));
+    await store.openPreview(meta);
+    expect(store.preview).toMatchObject({ kind: "image", name: "picture.jpg", url: "" });
+    expect(store.previewError).toBe("Connection lost");
+    expect(store.previewLoading).toBe(false);
+    store.closePreview();
+    expect(store.previewError).toBe("");
+  });
+
   it("openPreview decrypts and opens a modal payload for a small text file", async () => {
     const auth = useAuthStore();
     auth.masterKey = new Uint8Array(32) as any;

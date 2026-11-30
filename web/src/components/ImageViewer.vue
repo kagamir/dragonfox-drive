@@ -19,12 +19,21 @@ const infoButton = ref<HTMLButtonElement | null>(null);
 const expanded = ref(false);
 const compact = useMediaQuery("(max-width: 42rem)");
 const dimensions = ref({ width: 0, height: 0 });
+const imageFailed = ref(false);
+const loading = computed(() => props.navigating || (!!props.url && !dimensions.value.width && !imageFailed.value));
+const loadError = computed(() => props.navigationError || (!props.navigating && !props.url ? t("imageDetails.loadFailed") : ""));
 const fullscreenAvailable = ref(false);
 const fullscreen = ref(false);
 const fullscreenError = ref(false);
-const zoomPercent = computed(() => Math.round((canvas.value?.scale ?? 1) * 100));
+const zoomPercent = computed(() => {
+  const percent = (canvas.value?.scale ?? 1) * 100;
+  return percent < 1 ? Number(percent.toPrecision(1)) : Number(percent.toFixed(percent < 10 ? 1 : 0));
+});
 
-watch(() => props.url, () => { dimensions.value = { width: 0, height: 0 }; }, { flush: "sync" });
+watch(() => props.url, () => {
+  dimensions.value = { width: 0, height: 0 };
+  imageFailed.value = false;
+}, { flush: "sync" });
 
 async function showInfo(open: boolean) {
   expanded.value = open;
@@ -34,7 +43,7 @@ async function showInfo(open: boolean) {
 }
 
 function navigate(direction: -1 | 1) {
-  if (props.navigating || canvas.value?.isZoomed || (direction < 0 ? !props.canPrevious : !props.canNext)) return;
+  if (loading.value || canvas.value?.isZoomed || (direction < 0 ? !props.canPrevious : !props.canNext)) return;
   emit("navigate", direction);
 }
 function keydown(e: KeyboardEvent) {
@@ -84,8 +93,7 @@ async function toggleFullscreen() {
           <X aria-hidden="true" />
         </button>
         <span class="photo-name" data-testid="photo-name" :title="name" aria-live="polite">{{ name }}</span>
-        <span v-if="navigating" class="photo-spinner" role="status" :aria-label="t('common.loading')" />
-        <button ref="infoButton" type="button" class="photo-icon info-toggle" data-testid="photo-info-toggle"
+        <button ref="infoButton" type="button" class="photo-icon info-toggle" :disabled="!blob" data-testid="photo-info-toggle"
           :aria-label="t('imageDetails.title')" :title="t('imageDetails.title')"
           :aria-expanded="expanded" aria-controls="photo-info" @click="showInfo(!expanded)">
           <Info aria-hidden="true" />
@@ -96,15 +104,18 @@ async function toggleFullscreen() {
           <component :is="fullscreen ? Minimize : Maximize" aria-hidden="true" />
         </button>
       </header>
-      <PhotoCanvas ref="canvas" :url="url" :name="name" :can-previous="canPrevious && !navigating"
-        :can-next="canNext && !navigating" @navigate="navigate"
+      <PhotoCanvas ref="canvas" :url="url" :name="name" :can-previous="canPrevious && !loading"
+        :can-next="canNext && !loading" @navigate="navigate" @image-error="imageFailed = true"
         @dimensions="(width, height) => { dimensions = { width, height } }" />
 
-      <p v-if="navigationError || fullscreenError" role="status" class="viewer-error">
-        {{ navigationError || t("imageDetails.fullscreenError") }}
+      <div v-if="loading" class="photo-loading" role="status" :aria-label="t('common.loading')">
+        <span class="photo-spinner" aria-hidden="true" />
+      </div>
+      <p v-if="loadError || fullscreenError" role="status" class="viewer-error" :class="{ 'empty-error': !url }">
+        {{ loadError || t("imageDetails.fullscreenError") }}
       </p>
 
-      <div class="zoom-tools" role="group" :aria-label="t('imageDetails.zoom')">
+      <div v-if="dimensions.width && !loading" class="zoom-tools" role="group" :aria-label="t('imageDetails.zoom')">
         <button type="button" class="photo-icon" :disabled="!canvas?.canZoomOut"
           :aria-label="t('imageDetails.zoomOut')" :title="t('imageDetails.zoomOut')" @click="canvas?.zoomOut()">
           <ZoomOut aria-hidden="true" />
@@ -163,7 +174,8 @@ async function toggleFullscreen() {
 .photo-icon:disabled { opacity: .38; cursor: default; }
 .photo-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; text-shadow: 0 1px 4px #000; }
 .info-toggle { margin-inline-start: auto; }
-.photo-spinner { flex: none; width: 1rem; height: 1rem; border: 2px solid #777; border-top-color: white; border-radius: 50%; animation: spin .8s linear infinite; }
+.photo-loading { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; }
+.photo-spinner { width: 2.4rem; height: 2.4rem; border: 3px solid #666; border-top-color: white; border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .zoom-tools {
   position: absolute; bottom: max(1.1rem, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); z-index: 1;
@@ -179,6 +191,7 @@ async function toggleFullscreen() {
 }
 .drawer-scrim { position: absolute; inset: 0; z-index: 3; background: #0008; }
 .viewer-error { position: absolute; z-index: 2; right: 1rem; top: 4.5rem; padding: .45rem .85rem; border-radius: .5rem; background: var(--photo-panel); font-size: .85rem; }
+.viewer-error.empty-error { inset: 50% auto auto 50%; transform: translate(-50%, -50%); max-width: 90%; text-align: center; }
 @media (max-width: 42rem) {
   .photo-viewer { --drawer-width: min(22rem, 90vw); }
   .info-open .photo-pane { inset-inline-end: 0; }

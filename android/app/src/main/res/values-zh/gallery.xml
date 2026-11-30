@@ -5,6 +5,7 @@
     <string name="df_folder_normal">普通文件夹</string>
     <string name="df_folder_photos">图片文件夹</string>
     <string name="df_empty_drive_folder">文件夹为空。</string>
+    <string name="df_loading_photo">正在加载图片</string>
     <string name="df_no_preview">无法预览此图片</string>
     <string name="df_no_exif">没有可显示的拍摄参数。</string>
     <string name="df_camera_info">照片信息</string>

@@ -20,7 +20,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource as label
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
@@ -53,10 +55,11 @@ internal fun PhotoDetail(id: String, revision: String, name: String, load: suspe
     var viewport by remember { mutableStateOf(IntSize.Zero) }
     val bitmap = result?.bitmap
     val opacity by animateFloatAsState(if (bitmap != null) 1f else 0f, tween(160), label = "photo-arrival")
-    fun transform(zoom: Float, pivot: Offset, translation: Offset) {
+    fun transform(requestedScale: Float, pivot: Offset, translation: Offset) {
         if (bitmap == null || !pivot.isSpecified || viewport.width == 0 || viewport.height == 0) return
         val old = scale
-        val next = (old * zoom).coerceIn(1f, 6f)
+        // ContentScale.Fit is the base of this layer, so 1/3 means one third of fit at any resolution.
+        val next = requestedScale.coerceIn(1f / 3f, 6f)
         val focus = pivot - Offset(viewport.width / 2f, viewport.height / 2f)
         val shifted = focus + (pan - focus) * (next / old) + translation
         pan = clampPhotoPan(viewport, IntSize(bitmap.width, bitmap.height), next, shifted)
@@ -82,10 +85,10 @@ internal fun PhotoDetail(id: String, revision: String, name: String, load: suspe
         },
         action = {
             if (bitmap != null) {
-                val reset = scale > 1.01f
+                val reset = scale != 1f
                 val zoomLabel = label(if (reset) R.string.df_fit_photo else R.string.df_enlarge_photo)
                 IconButton(onClick = {
-                    transform(if (reset) 1f / scale else 2f, Offset(viewport.width / 2f, viewport.height / 2f), Offset.Zero)
+                    transform(if (reset) 1f else 2f, Offset(viewport.width / 2f, viewport.height / 2f), Offset.Zero)
                 }) {
                     Icon(androidx.compose.ui.res.painterResource(if (reset) R.drawable.df_fit_photo else R.drawable.df_zoom_photo),
                         zoomLabel, tint = Color.White)
@@ -96,16 +99,16 @@ internal fun PhotoDetail(id: String, revision: String, name: String, load: suspe
             bitmap != null -> {
                 val onToggle by rememberUpdatedState(toggle)
                 val toggleLabel = label(R.string.df_toggle_viewer_tools)
-                Box(Modifier.fillMaxSize().clipToBounds().onSizeChanged { viewport = it }
+                Box(Modifier.fillMaxSize().testTag("viewer-photo-stage").clipToBounds().onSizeChanged { viewport = it }
                     .pointerInput(id, bitmap) {
                         detectTapGestures(onTap = { onToggle() }, onDoubleTap = {
-                            transform(if (scale > 1.01f) 1f / scale else 2f, it, Offset.Zero)
+                            transform(if (scale != 1f) 1f else 2f, it, Offset.Zero)
                         })
                     }.pointerInput(id, bitmap) {
                         awaitEachGesture {
                             awaitFirstDown(requireUnconsumed = false)
                             var travelled = Offset.Zero
-                            var transformed = scale > 1.01f
+                            var transformed = scale != 1f
                             do {
                                 val event = awaitPointerEvent()
                                 val zoom = event.calculateZoom()
@@ -113,7 +116,7 @@ internal fun PhotoDetail(id: String, revision: String, name: String, load: suspe
                                 travelled += drag
                                 if (event.changes.count { it.pressed } > 1) transformed = true
                                 if (event.changes.any { it.pressed } && (transformed || travelled.getDistance() > viewConfiguration.touchSlop)) {
-                                    if (transformed) transform(zoom, event.calculateCentroid(useCurrent = false), drag)
+                                    if (transformed) transform(scale * zoom, event.calculateCentroid(useCurrent = false), drag)
                                     event.changes.forEach { it.consume() }
                                 }
                             } while (event.changes.any { it.pressed })
@@ -132,7 +135,10 @@ internal fun PhotoDetail(id: String, revision: String, name: String, load: suspe
                 FilledTonalButton(onClick = { attempt++ }) { Text(label(R.string.df_retry)) }
             }
             result != null -> Text(label(R.string.df_no_preview), Modifier.align(Alignment.Center), color = Color.White)
-            else -> CircularProgressIndicator(Modifier.align(Alignment.Center), color = Color.White)
+            else -> {
+                val loadingLabel = label(R.string.df_loading_photo)
+                CircularProgressIndicator(Modifier.align(Alignment.Center).semantics { contentDescription = loadingLabel }, color = Color.White)
+            }
         }
     }
 }

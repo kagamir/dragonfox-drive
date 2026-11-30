@@ -1,6 +1,7 @@
 // web/src/locales/en.ts
 export default {
   imageDetails: {
+    loadFailed: "Could not load this image. Close it and try again.",
     previous: "Previous photo", next: "Next photo", zoom: "Zoom", closeInfo: "Close photo details",
     fullscreen: "Enter fullscreen", exitFullscreen: "Exit fullscreen", fullscreenError: "The browser could not change fullscreen mode.",
     title: "Photo details", view: "Image preview", zoomIn: "Zoom in", zoomOut: "Zoom out",
@@ -62,6 +63,7 @@ export default {
     newTextFile: "New text file",
   },
   share: {
+    previewFailed: "Could not load this preview. Close it and try again.",
     share: "Share", shares: "Shares", shareTitle: "Share \"{name}\"",
     passwordProtect: "Password protect", password: "Password",
     expiry: "Expiry", never: "Never", minutes: "minutes", hours: "hours", days: "days",

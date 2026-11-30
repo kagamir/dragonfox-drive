@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref, shallowRef } from "vue";
+import { nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { useRoute } from "vue-router";
 import { useI18n } from "vue-i18n";
 import { sharesApi } from "@/api/shares";
@@ -31,13 +31,14 @@ const preview = shallowRef<{
   player?: { fileKey: Uint8Array; ivBase: Uint8Array; contentId: string; chunkSize: number; totalSize: number; fetchChunk: (i: number) => Promise<Uint8Array> } | null;
 } | null>(null);
 const downloading = ref(false);
+const previewRequest = shallowRef<AbortController | null>(null);
 
 let info: ShareInfo | null = null;
 let encKey = "";
 let encKeyNonce = "";
 
-async function fetchChunk(idx: number): Promise<Uint8Array> {
-  const r = await sharesApi.getChunk(shareId, idx);
+async function fetchChunk(idx: number, signal?: AbortSignal): Promise<Uint8Array> {
+  const r = await sharesApi.getChunk(shareId, idx, signal);
   return new Uint8Array(await r.arrayBuffer());
 }
 
@@ -118,30 +119,44 @@ async function openPreview() {
   const m = manifest.value;
   const mime = displayMime(m.mime, m.name);
   const kind = kindOf(mime);
-  const ivBase = fromBase64(m.iv_base);
   if (kind === "other" || !canPreview(kind, m.size)) {
     message.value = "Preview not supported for this file — use Download.";
     return;
   }
-  if (kind === "video" && ["video/mp4", "video/quicktime", "video/x-m4v"].includes(mime) && typeof MediaSource !== "undefined") {
-    preview.value = {
-      kind, url: "", name: m.name,
-      player: { fileKey: fileKey.value, ivBase, contentId: m.content_id, chunkSize: FILE_CHUNK_SIZE, totalSize: m.size, fetchChunk: fetchChunk },
-    };
-    return;
+  const key = fileKey.value;
+  const request = new AbortController();
+  resetPreview();
+  previewRequest.value = request;
+  message.value = null;
+  try {
+    if (kind === "image") {
+      preview.value = { kind, url: "", name: m.name };
+      await nextTick();
+      if (request.signal.aborted) return;
+    }
+    const ivBase = fromBase64(m.iv_base);
+    if (kind === "video" && ["video/mp4", "video/quicktime", "video/x-m4v"].includes(mime) && typeof MediaSource !== "undefined") {
+      preview.value = {
+        kind, url: "", name: m.name,
+        player: { fileKey: key, ivBase, contentId: m.content_id, chunkSize: FILE_CHUNK_SIZE, totalSize: m.size, fetchChunk },
+      };
+      return;
+    }
+    const n = Math.max(1, Math.ceil(m.size / FILE_CHUNK_SIZE));
+    const parts = new Array<Uint8Array>(n);
+    for (let i = 0; i < n; i++) {
+      const cipher = await fetchChunk(i, request.signal);
+      if (request.signal.aborted) return;
+      parts[i] = await cryptoApi.decryptChunk(key, ivBase, i, cipher, m.content_id);
+      if (request.signal.aborted) return;
+    }
+    const blob = new Blob(parts as BlobPart[], { type: mime });
+    preview.value = { kind, url: URL.createObjectURL(blob), previewBlob: kind === "image" || kind === "text" ? blob : undefined, name: m.name };
+  } catch {
+    if (!request.signal.aborted) message.value = t("share.previewFailed");
+  } finally {
+    if (previewRequest.value === request) previewRequest.value = null;
   }
-  const n = Math.max(1, Math.ceil(m.size / FILE_CHUNK_SIZE));
-  const parts = new Array<Uint8Array>(n);
-  for (let i = 0; i < n; i++) {
-    const cipher = await fetchChunk(i);
-    parts[i] = await cryptoApi.decryptChunk(fileKey.value, ivBase, i, cipher, m.content_id);
-  }
-  const blob = new Blob(parts as BlobPart[], { type: mime });
-  const url = URL.createObjectURL(blob);
-  if (preview.value && !preview.value.player && preview.value.url.startsWith("blob:")) {
-    URL.revokeObjectURL(preview.value.url);
-  }
-  preview.value = { kind, url, previewBlob: kind === "image" || kind === "text" ? blob : undefined, name: m.name, player: null };
 }
 
 async function download() {
@@ -171,12 +186,18 @@ async function download() {
   }
 }
 
-async function closePreview() {
-  const wasPhoto = preview.value?.kind === "image";
-  if (preview.value && !preview.value.player && preview.value.url.startsWith("blob:")) {
+function resetPreview() {
+  previewRequest.value?.abort();
+  previewRequest.value = null;
+  if (preview.value?.url.startsWith("blob:")) {
     URL.revokeObjectURL(preview.value.url);
   }
   preview.value = null;
+}
+
+async function closePreview() {
+  const wasPhoto = preview.value?.kind === "image";
+  resetPreview();
   if (wasPhoto) {
     await nextTick();
     document.getElementById("share-preview")?.focus();
@@ -184,6 +205,7 @@ async function closePreview() {
 }
 
 onMounted(load);
+onBeforeUnmount(resetPreview);
 </script>
 
 <template>
@@ -219,6 +241,7 @@ onMounted(load);
       <FilePreviewModal
         v-if="preview"
         :kind="preview.kind" :url="preview.url" :preview-blob="preview.previewBlob" :name="preview.name" :player="preview.player"
+        :navigating="!!previewRequest" :navigation-error="message ?? undefined"
         @close="closePreview" @error="(m: string) => (message = m)"
       />
     </div>

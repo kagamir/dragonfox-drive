@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { computed, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, ref, shallowRef, watch } from "vue";
 
 import { filesApi } from "@/api/files";
 import { refreshAuthToken, ApiError } from "@/api/client";
@@ -97,6 +97,7 @@ export const useFilesStore = defineStore("files", () => {
     player?: { fileKey: Uint8Array; ivBase: Uint8Array; contentId: string; chunkSize: number; totalSize: number; fetchChunk: (idx: number) => Promise<Uint8Array> } | null;
   } | null>(null);
 
+  const previewError = ref("");
   const previewRequest = shallowRef<AbortController | null>(null);
   const previewLoading = computed(() => previewRequest.value !== null);
 
@@ -624,7 +625,17 @@ export const useFilesStore = defineStore("files", () => {
     previewRequest.value = request;
     const signal = request.signal;
     error.value = null;
+    previewError.value = "";
     try {
+      // A finished photo stays on screen while navigating. A fresh click can
+      // open the viewer using the name and MIME already decrypted for the list.
+      if (preview.value?.kind === "image" && !preview.value.url) preview.value = null;
+      const name = displayNames.value[meta.id];
+      if (!preview.value && kindOf(displayMime(displayMimes.value[meta.id], name)) === "image") {
+        preview.value = { kind: "image", meta, name: name ?? meta.id, url: "" };
+        await nextTick();
+        if (signal.aborted) return;
+      }
       await ensureCryptoReady();
       if (signal.aborted) return;
       const { fileKey, manifest } = await unlockFile(meta);
@@ -632,12 +643,15 @@ export const useFilesStore = defineStore("files", () => {
       const mime = displayMime(manifest.mime, manifest.name);
       const kind = kindOf(mime);
       if (kind === "other") {
-        error.value = "Preview is not supported for this file type — use Download.";
-        return;
+        throw new Error("Preview is not supported for this file type — use Download.");
       }
       if (kind !== "video" && !canPreview(kind, manifest.size)) {
-        error.value = "File too large to preview — use Download.";
-        return;
+        throw new Error("File too large to preview — use Download.");
+      }
+      if (!preview.value && kind === "image") {
+        preview.value = { kind, meta, name: manifest.name, url: "" };
+        await nextTick();
+        if (signal.aborted) return;
       }
       const ivBase = fromBase64(manifest.iv_base);
       if (kind === "video" && ["video/mp4", "video/quicktime", "video/x-m4v"].includes(mime) && typeof MediaSource !== "undefined") {
@@ -654,8 +668,7 @@ export const useFilesStore = defineStore("files", () => {
         return;
       }
       if (kind === "video" && manifest.size > PREVIEW_CAPS.video) {
-        error.value = "This video can't be played in the browser — use Download.";
-        return;
+        throw new Error("This video can't be played in the browser — use Download.");
       }
       const n = meta.chunk_count;
       const parts = new Array<Uint8Array>(n);
@@ -675,6 +688,7 @@ export const useFilesStore = defineStore("files", () => {
     } catch (e) {
       if (!signal.aborted) {
         error.value = (e as Error).message;
+        previewError.value = error.value;
         request.abort();
       }
     } finally {
@@ -685,6 +699,7 @@ export const useFilesStore = defineStore("files", () => {
   function closePreview(): void {
     previewRequest.value?.abort();
     previewRequest.value = null;
+    previewError.value = "";
     replacePreview(null);
   }
 
@@ -720,6 +735,7 @@ export const useFilesStore = defineStore("files", () => {
     createTextFile,
     unlockFile,
     preview,
+    previewError,
     previewLoading,
     openPreview,
     closePreview,

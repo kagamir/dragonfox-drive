@@ -1,6 +1,7 @@
 // web/src/locales/zh.ts
 export default {
   imageDetails: {
+    loadFailed: "图片加载失败，请关闭后重试。",
     previous: "上一张", next: "下一张", zoom: "缩放", closeInfo: "关闭照片信息",
     fullscreen: "进入全屏", exitFullscreen: "退出全屏", fullscreenError: "浏览器无法进入或退出全屏。",
     title: "照片信息", view: "图片预览", zoomIn: "放大", zoomOut: "缩小",
@@ -62,6 +63,7 @@ export default {
     newTextFile: "新建文本文件",
   },
   share: {
+    previewFailed: "预览加载失败，请关闭后重试。",
     share: "分享", shares: "分享", shareTitle: "分享“{name}”",
     passwordProtect: "密码保护", password: "密码",
     expiry: "有效期", never: "永不", minutes: "分钟", hours: "小时", days: "天",

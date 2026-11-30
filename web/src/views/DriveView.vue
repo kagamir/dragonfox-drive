@@ -80,14 +80,11 @@ async function onFileChosen(e: Event) {
   target.value = "";
 }
 
-const photoError = ref("");
 function openFile(f: FileMeta) {
-  photoError.value = "";
   void files.openPreview(f).catch(() => {});
 }
 async function closePreview() {
   const photoId = files.preview?.kind === "image" ? files.preview.meta.id : null;
-  photoError.value = "";
   files.closePreview();
   if (photoId) {
     await nextTick();
@@ -112,13 +109,9 @@ async function navigatePhoto(direction: -1 | 1) {
   if (photoIndex.value < 0 || files.previewLoading) return;
   const target = photos.value[photoIndex.value + direction];
   if (!target) return;
-  const previous = files.preview;
-  photoError.value = "";
   await files.openPreview(target.file);
-  if (files.preview?.meta.id === target.file.id) {
+  if (files.preview?.meta.id === target.file.id && files.preview.url) {
     if (target.page !== folders.page) folders.setPage(target.page);
-  } else if (files.preview === previous && files.error) {
-    photoError.value = files.error;
   }
 }
 function download(f: FileMeta) { void files.download(f).catch(() => {}); }
@@ -437,7 +430,7 @@ const queueUploads = computed(() =>
       :can-previous="photoIndex > 0"
       :can-next="photoIndex >= 0 && photoIndex < photos.length - 1"
       :navigating="files.previewLoading"
-      :navigation-error="photoError"
+      :navigation-error="files.previewError"
       @navigate="navigatePhoto"
       :on-save="files.preview.kind === 'text' ? saveExistingText : null"
       @close="closePreview"

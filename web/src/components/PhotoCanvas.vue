@@ -4,7 +4,7 @@ import { ChevronLeft, ChevronRight } from "lucide-vue-next";
 import { useI18n } from "vue-i18n";
 
 const props = defineProps<{ url: string; name: string; canPrevious?: boolean; canNext?: boolean }>();
-const emit = defineEmits<{ navigate: [direction: -1 | 1]; dimensions: [width: number, height: number] }>();
+const emit = defineEmits<{ navigate: [direction: -1 | 1]; dimensions: [width: number, height: number]; imageError: [] }>();
 const { t } = useI18n();
 
 type Point = { x: number; y: number };
@@ -26,10 +26,11 @@ const fit = computed(() => {
   return width && height && natural.value.width && natural.value.height
     ? Math.min(1, width / natural.value.width, height / natural.value.height) : 1;
 });
+const minScale = computed(() => fit.value / 3);
 const scale = computed(() => zoom.value ?? fit.value);
-const isZoomed = computed(() => scale.value > fit.value);
+const isZoomed = computed(() => zoom.value !== null);
 const canZoomIn = computed(() => natural.value.width > 0 && scale.value < 4);
-const canZoomOut = computed(() => natural.value.width > 0 && isZoomed.value);
+const canZoomOut = computed(() => natural.value.width > 0 && scale.value > minScale.value);
 const style = computed(() => natural.value.width ? {
   width: natural.value.width * scale.value + "px",
   maxWidth: "none", maxHeight: "none",
@@ -48,9 +49,10 @@ function pan(x: number, y: number) {
 // or between two fingers as their distance and midpoint change.
 function zoomAt(value: number, from: Point, to: Point = from) {
   if (!natural.value.width) return;
-  const next = clamp(value, fit.value, 4);
+  const next = clamp(value, minScale.value, 4);
   const ratio = next / scale.value;
-  zoom.value = next > fit.value ? next : null;
+  // Inverse wheel or pinch gestures may land a floating-point step away from fit.
+  zoom.value = Math.abs(next / fit.value - 1) < 1e-10 ? null : next;
   pan(to.x - (from.x - offset.value.x) * ratio, to.y - (from.y - offset.value.y) * ratio);
 }
 function zoomIn() { zoomAt(scale.value * 1.5, { x: 0, y: 0 }); }
@@ -60,14 +62,37 @@ defineExpose({ zoomIn, zoomOut, resetZoom, scale, canZoomIn, canZoomOut, isZoome
 
 function measure() {
   const el = stage.value;
-  if (!el) return;
+  if (!el?.clientWidth || !el.clientHeight) return;
+  const oldFit = fit.value;
   viewport.value = { width: el.clientWidth, height: el.clientHeight };
-  if (zoom.value !== null && zoom.value <= fit.value) resetZoom();
-  else pan(offset.value.x, offset.value.y);
+  if (zoom.value !== null) {
+    // Keep the chosen scale until resizing brings it back to fit or raises the minimum.
+    const manual = zoom.value;
+    const belowFit = manual < oldFit;
+    const next = belowFit ? clamp(manual, minScale.value, fit.value) : Math.max(manual, fit.value);
+    zoom.value = next === fit.value ? null : next;
+  }
+  pan(offset.value.x, offset.value.y);
 }
-function loaded(event: Event) {
+function imageError(el: HTMLImageElement) {
+  if (el !== image.value || broken.value) return;
+  broken.value = true;
+  emit("imageError");
+}
+async function loaded(event: Event) {
   const el = event.currentTarget as HTMLImageElement;
   if (el !== image.value) return;
+  try {
+    if (typeof el.decode === "function") await el.decode();
+  } catch {
+    imageError(el);
+    return;
+  }
+  if (el !== image.value || broken.value) return;
+  if (!el.naturalWidth || !el.naturalHeight) {
+    imageError(el);
+    return;
+  }
   natural.value = { width: el.naturalWidth, height: el.naturalHeight };
   measure();
   emit("dimensions", el.naturalWidth, el.naturalHeight);
@@ -80,7 +105,7 @@ watch(() => props.url, () => {
   suppressClick = true;
   resetZoom();
   emit("dimensions", 0, 0);
-});
+}, { flush: "sync" });
 onMounted(() => {
   measure();
   if (stage.value && typeof ResizeObserver !== "undefined") {
@@ -129,7 +154,7 @@ function pointerMove(event: PointerEvent) {
     const other = pointers.get(otherId)!;
     const oldDistance = distance(other, before);
     if (oldDistance > 0) zoomAt(scale.value * distance(other, now) / oldDistance, midpoint(other, before), midpoint(other, now));
-  } else if (isZoomed.value) {
+  } else if (scale.value > fit.value) {
     pan(offset.value.x + now.x - before.x, offset.value.y + now.y - before.y);
   }
 }
@@ -149,13 +174,14 @@ function clickStage(event: MouseEvent) {
 </script>
 
 <template>
-  <div ref="stage" class="photo-stage" :class="{ enlarged: isZoomed, grabbing }" data-testid="photo-stage"
+  <div ref="stage" class="photo-stage" :class="{ enlarged: scale > fit, grabbing }" data-testid="photo-stage"
     tabindex="0" role="region" :aria-label="t('imageDetails.view')" @wheel.prevent="wheel"
     @pointerdown="pointerDown" @pointermove="pointerMove" @pointerup="pointerUp"
     @pointercancel="pointerUp" @lostpointercapture="pointerUp" @click="clickStage">
     <p v-if="broken" role="status">{{ t("imageDetails.unsupported") }}</p>
     <img v-else-if="url" :key="url" ref="image" data-testid="photo-image" :src="url" :alt="name"
-      :style="style" draggable="false" @load="loaded" @error="broken = true" />
+      :style="style" :class="{ pending: !natural.width }" draggable="false" decoding="async"
+      @load="loaded" @error="imageError($event.currentTarget as HTMLImageElement)" />
     <template v-if="!isZoomed && (canPrevious || canNext)">
       <button type="button" class="photo-step previous" data-testid="photo-previous" :disabled="!canPrevious"
         :aria-label="t('imageDetails.previous')" :title="t('imageDetails.previous')" @pointerdown.stop @click.stop="navigate(-1)">
@@ -178,6 +204,7 @@ function clickStage(event: MouseEvent) {
   position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
   display: block; max-width: 100%; max-height: 100%; height: auto; cursor: grab;
 }
+.photo-stage img.pending { opacity: 0; }
 .photo-stage.enlarged { cursor: grab; }
 .photo-stage.grabbing, .photo-stage.grabbing img { cursor: grabbing; }
 .photo-stage p { padding: 1rem; color: #e4e4e4; text-align: center; }
