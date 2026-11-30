@@ -59,6 +59,8 @@ internal class DriveModel(private val app: Application) : AndroidViewModel(app),
         private set
     var account by mutableStateOf<DriveSession?>(null)
         private set
+    var lastLogin: LoginHint? = null
+        private set
     var restoring by mutableStateOf(true)
         private set
     var busy by mutableStateOf(false)
@@ -79,8 +81,16 @@ internal class DriveModel(private val app: Application) : AndroidViewModel(app),
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 authError = app.getString(R.string.df_unlock_failed)
-            } finally { restoring = false }
-            runtime.current.collect(::bindAccount)
+            }
+            runtime.current.collect { active ->
+                if (active == null) {
+                    lastLogin = withContext(Dispatchers.IO) {
+                        runCatching { SessionVault(app).lastLogin() }.getOrNull()
+                    }
+                }
+                bindAccount(active)
+                restoring = false
+            }
         }
     }
 

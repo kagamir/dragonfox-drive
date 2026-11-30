@@ -11,7 +11,7 @@ use axum::Json;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{issue_token_pair, persist_refresh_token, revoke_refresh_token, verify_access_token, AuthUser, TokenPair};
+use crate::auth::{renew_session, start_session, AuthUser, TokenPair};
 use crate::error::{ApiError, ApiResult};
 use crate::models::User;
 use crate::state::AppState;
@@ -59,6 +59,7 @@ pub struct LoginRequest {
 #[derive(Debug, Deserialize)]
 pub struct RefreshRequest {
     pub refresh_token: String,
+    pub rotation_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -78,18 +79,31 @@ pub struct AuthResponse {
     pub tokens: TokenPair,
 }
 
-async fn create_device(state: &AppState, user_id: &str, headers: &HeaderMap, ip: ClientIp) -> ApiResult<String> {
+async fn create_device_session(
+    state: &AppState,
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &str,
+    headers: &HeaderMap,
+    ip: ClientIp,
+) -> ApiResult<(String, TokenPair)> {
     let device_id = uuid::Uuid::new_v4().to_string();
-    let name = parse_user_agent(headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()));
-    sqlx::query("INSERT INTO devices (id, user_id, name, ip_address, last_seen_at) VALUES (?, ?, ?, ?, ?)")
-        .bind(&device_id)
-        .bind(user_id)
-        .bind(name)
-        .bind(ip.0.map(|address| address.to_string()))
-        .bind(Utc::now().to_rfc3339())
-        .execute(&state.db)
-        .await?;
-    Ok(device_id)
+    let name = parse_user_agent(
+        headers
+            .get(axum::http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok()),
+    );
+    sqlx::query(
+        "INSERT INTO devices (id, user_id, name, ip_address, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(&device_id)
+    .bind(user_id)
+    .bind(name)
+    .bind(ip.0.map(|address| address.to_string()))
+    .bind(Utc::now().to_rfc3339())
+    .execute(&mut *conn)
+    .await?;
+    let pair = start_session(state, conn, user_id, &device_id).await?;
+    Ok((device_id, pair))
 }
 
 pub async fn register(
@@ -113,6 +127,7 @@ pub async fn register(
         .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
     let id = uuid::Uuid::new_v4().to_string();
 
+    let mut tx = state.db.begin().await?;
     let insert = sqlx::query(
         "INSERT INTO users (id, username, kdf_salt, server_salt, verifier_hash, \
          encrypted_master_key, encrypted_master_key_nonce) \
@@ -125,7 +140,7 @@ pub async fn register(
     .bind(&verifier_hash)
     .bind(&req.encrypted_master_key)
     .bind(&req.encrypted_master_key_nonce)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await;
 
     match insert {
@@ -136,10 +151,8 @@ pub async fn register(
         Err(e) => return Err(e.into()),
     }
 
-    let device_id = create_device(&state, &id, &headers, ip).await?;
-
-    let pair = issue_token_pair(&state, &id, &device_id)?;
-    persist_refresh_token(&state, &id, Some(&device_id), &pair.refresh_token).await?;
+    let (device_id, pair) = create_device_session(&state, &mut tx, &id, &headers, ip).await?;
+    tx.commit().await?;
 
     Ok(Json(AuthResponse {
         user_id: id,
@@ -195,10 +208,9 @@ pub async fn login(
         return Err(ApiError::Unauthorized);
     }
 
-    let device_id = create_device(&state, &user.id, &headers, ip).await?;
-
-    let pair = issue_token_pair(&state, &user.id, &device_id)?;
-    persist_refresh_token(&state, &user.id, Some(&device_id), &pair.refresh_token).await?;
+    let mut tx = state.db.begin().await?;
+    let (device_id, pair) = create_device_session(&state, &mut tx, &user.id, &headers, ip).await?;
+    tx.commit().await?;
 
     Ok(Json(AuthResponse {
         user_id: user.id,
@@ -217,26 +229,17 @@ pub async fn refresh(
     ip: ClientIp,
     Json(req): Json<RefreshRequest>,
 ) -> ApiResult<Json<TokenPair>> {
-    let claims = verify_access_token(&state, &req.refresh_token)?;
-    let hash = crate::crypto::hash_refresh_token(&req.refresh_token);
-
-    let active: Option<(String,)> = sqlx::query_as(
-        "SELECT id FROM refresh_tokens \
-         WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
-    )
-    .bind(&hash)
-    .bind(Utc::now().to_rfc3339())
-    .fetch_optional(&state.db)
-    .await?;
-    if active.is_none() {
-        return Err(ApiError::Unauthorized);
-    }
-
-    crate::auth::record_activity(&state, &claims.sub, &claims.dev, &headers, ip).await?;
-    revoke_refresh_token(&state, &hash).await?;
-    let pair = issue_token_pair(&state, &claims.sub, &claims.dev)?;
-    persist_refresh_token(&state, &claims.sub, Some(&claims.dev), &pair.refresh_token).await?;
-    Ok(Json(pair))
+    Ok(Json(
+        renew_session(
+            &state,
+            &req.refresh_token,
+            req.rotation_id.as_deref(),
+            &headers,
+            ip,
+            Utc::now(),
+        )
+        .await?,
+    ))
 }
 
 pub async fn logout(
@@ -437,7 +440,7 @@ mod tests {
         let new_pair = refresh(
             State(state.clone()),
             HeaderMap::new(), ClientIp(None),
-            Json(RefreshRequest { refresh_token: pair.refresh_token.clone() }),
+            Json(RefreshRequest { refresh_token: pair.refresh_token.clone(), rotation_id: None }),
         )
         .await
         .unwrap();
@@ -453,14 +456,14 @@ mod tests {
         refresh(
             State(state.clone()),
             HeaderMap::new(), ClientIp(None),
-            Json(RefreshRequest { refresh_token: old.clone() }),
+            Json(RefreshRequest { refresh_token: old.clone(), rotation_id: None }),
         )
         .await
         .unwrap();
         match refresh(
             State(state.clone()),
             HeaderMap::new(), ClientIp(None),
-            Json(RefreshRequest { refresh_token: old }),
+            Json(RefreshRequest { refresh_token: old, rotation_id: None }),
         )
         .await
         {
@@ -476,7 +479,7 @@ mod tests {
             refresh(
                 State(state.clone()),
                 HeaderMap::new(), ClientIp(None),
-                Json(RefreshRequest { refresh_token: "not.a.jwt".into() }),
+                Json(RefreshRequest { refresh_token: "not.a.jwt".into(), rotation_id: None }),
             )
             .await,
             Err(ApiError::Unauthorized)
@@ -498,7 +501,7 @@ mod tests {
             .await
             .unwrap();
 
-        match refresh(State(state.clone()), HeaderMap::new(), ClientIp(None), Json(RefreshRequest { refresh_token: rt })).await {
+        match refresh(State(state.clone()), HeaderMap::new(), ClientIp(None), Json(RefreshRequest { refresh_token: rt, rotation_id: None })).await {
             Err(ApiError::Unauthorized) => {}
             other => panic!("expected Unauthorized after device delete, got {other:?}"),
         }
@@ -545,7 +548,7 @@ mod tests {
 
         headers.insert(axum::http::header::USER_AGENT, "DragonFoxDrive/0.1.0-preview.7 (Android 15)".parse().unwrap());
         let _ = refresh(State(state.clone()), headers, ClientIp(Some("2001:db8::10".parse().unwrap())),
-            Json(RefreshRequest { refresh_token: res.0.tokens.refresh_token })).await.unwrap();
+            Json(RefreshRequest { refresh_token: res.0.tokens.refresh_token, rotation_id: None })).await.unwrap();
         assert_eq!(read().await.unwrap(), ("DragonFox Drive 0.1.0-preview.7 · Android 15".into(), "2001:db8::10".into()));
     }
 

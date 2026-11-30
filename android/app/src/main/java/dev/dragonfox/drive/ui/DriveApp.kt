@@ -258,8 +258,8 @@ internal fun Header(title: String, onBack: (() -> Unit)? = null, action: @Compos
 @Composable
 private fun Login(model: DriveModel) {
     var register by rememberSaveable { mutableStateOf(false) }
-    var server by rememberSaveable { mutableStateOf("") }
-    var user by rememberSaveable { mutableStateOf("") }
+    var server by rememberSaveable { mutableStateOf(model.lastLogin?.server.orEmpty()) }
+    var user by rememberSaveable { mutableStateOf(model.lastLogin?.username.orEmpty()) }
     var password by remember { mutableStateOf("") }
     var confirmation by remember { mutableStateOf("") }
     var reveal by remember { mutableStateOf(false) }

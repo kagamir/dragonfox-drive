@@ -3,19 +3,24 @@ package dev.dragonfox.drive.background
 import android.content.Context
 import dev.dragonfox.drive.protocol.DriveClient
 import dev.dragonfox.drive.protocol.DriveSession
+import dev.dragonfox.drive.protocol.StatusException
 import dev.dragonfox.drive.sync.SyncEngine
 import dev.dragonfox.drive.transfer.ManualTransfers
 import dev.dragonfox.drive.ui.SessionVault
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -51,6 +56,7 @@ internal class TransferRuntime private constructor(private val app: Context) {
     private var generation = 0L
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val visibleOwners = mutableSetOf<Any>()
+    private val visible = MutableStateFlow(false)
     private val session = MutableStateFlow<AccountTransfers?>(null)
     val current = session.asStateFlow()
     var expired = false
@@ -70,7 +76,8 @@ internal class TransferRuntime private constructor(private val app: Context) {
 
     fun setVisible(owner: Any, visible: Boolean) {
         if (visible) visibleOwners.add(owner) else visibleOwners.remove(owner)
-        session.value?.engine?.setVisible(visibleOwners.isNotEmpty())
+        this.visible.value = visibleOwners.isNotEmpty()
+        session.value?.engine?.setVisible(this.visible.value)
     }
 
     private fun attach(client: DriveClient): AccountTransfers {
@@ -100,7 +107,26 @@ internal class TransferRuntime private constructor(private val app: Context) {
         val binding = AccountTransfers(client, engine, manual, changes, accountScope)
         session.value = binding
         expired = false
-        engine.setVisible(visibleOwners.isNotEmpty())
+        engine.setVisible(visible.value)
+        accountScope.launch {
+            visible.collectLatest { showing ->
+                if (!showing) return@collectLatest
+                while (isActive) {
+                    val next = try {
+                        withContext(Dispatchers.IO) { client.renewIfDue() }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (e is StatusException && e.status == 401) {
+                            signOut(client, expired = true)
+                            return@collectLatest
+                        }
+                        60_000L
+                    }
+                    delay(next)
+                }
+            }
+        }
         accountScope.launch {
             engine.config.collect { cfg ->
                 BackgroundSyncJob.update(app, accountKey, cfg.enabled && cfg.localFolders.isNotEmpty(), cfg.intervalSeconds)

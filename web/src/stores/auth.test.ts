@@ -29,12 +29,13 @@ vi.mock("@/workers/crypto", () => ({ ensureCryptoReady: vi.fn(async () => {}) })
 import { setActivePinia, createPinia } from "pinia";
 import { useAuthStore } from "./auth";
 import { setAuthToken, getRefreshToken } from "@/api/client";
-import { loadDeviceWrap } from "@/crypto/keys";
+import { clearDeviceWrap, loadDeviceId, loadDeviceWrap, unwrapMasterKey } from "@/crypto/keys";
 
 let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   setActivePinia(createPinia());
+  vi.clearAllMocks();
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
   setAuthToken(null);
@@ -101,11 +102,11 @@ describe("login", () => {
 });
 
 describe("ensureSessionRestored (refresh-page race fix)", () => {
-  function mockRefreshSuccess() {
+  function mockRefreshSuccess(accessToken = "AT2") {
     fetchMock.mockImplementation(async (url: string) => {
       if (url.endsWith("/api/auth/refresh")) {
         return new Response(
-          JSON.stringify({ access_token: "AT2", refresh_token: "RT2", expires_in: 900 }),
+          JSON.stringify({ access_token: accessToken, refresh_token: "RT2", expires_in: 900 }),
           { status: 200 },
         );
       }
@@ -150,6 +151,7 @@ describe("ensureSessionRestored (refresh-page race fix)", () => {
     await auth.ensureSessionRestored();
     expect(auth.isAuthenticated).toBe(false);
     expect(getRefreshToken()).toBeNull();
+    expect(clearDeviceWrap).toHaveBeenCalledTimes(1);
   });
 
   it("keeps isRestoring true until the restore promise settles", async () => {
@@ -186,6 +188,64 @@ describe("ensureSessionRestored (refresh-page race fix)", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it.each(["network", "503"])("preserves the vault after a %s error and restores on reconnect", async (failure) => {
+    localStorage.setItem("df_refresh_token", "RT");
+    if (failure === "network") fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+    else fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const auth = useAuthStore();
+    await auth.ensureSessionRestored();
+    expect(auth.isAuthenticated).toBe(false);
+    expect(getRefreshToken()).toBe("RT");
+    expect(localStorage.getItem("df_refresh_token")).toBe("RT");
+    expect(clearDeviceWrap).not.toHaveBeenCalled();
+    mockRefreshSuccess();
+    await auth.renewWhileVisible();
+    expect(auth.isAuthenticated).toBe(true);
+    expect(localStorage.getItem("df_refresh_token")).toBe("RT2");
+  });
+
+  it("discards a saved vault belonging to another device", async () => {
+    localStorage.setItem("df_refresh_token", "RT");
+    localStorage.setItem("df_session_device", "device-a");
+    vi.mocked(loadDeviceId).mockResolvedValueOnce("device-b");
+    mockRefreshSuccess();
+    const auth = useAuthStore();
+    await auth.ensureSessionRestored();
+    expect(auth.isAuthenticated).toBe(false);
+    expect(unwrapMasterKey).not.toHaveBeenCalled();
+    expect(auth.masterKey).toBeNull();
+    expect(localStorage.getItem("df_refresh_token")).toBeNull();
+  });
+
+  it("revokes the server device on explicit sign-out and clears local keys", async () => {
+    localStorage.setItem("df_refresh_token", "RT");
+    mockRefreshSuccess();
+    const auth = useAuthStore();
+    await auth.ensureSessionRestored();
+    fetchMock.mockResolvedValueOnce(new Response("{}"));
+    await auth.logout();
+    expect(fetchMock.mock.lastCall?.[0]).toBe("/api/auth/logout");
+    expect(fetchMock.mock.lastCall?.[1].headers.Authorization).toBe("Bearer AT2");
+    expect(auth.isAuthenticated).toBe(false);
+    expect(localStorage.getItem("df_refresh_token")).toBeNull();
+    expect(clearDeviceWrap).toHaveBeenCalledTimes(1);
+  });
+
+  it("cannot attach a legacy account's vault to a different signed-in account", async () => {
+    localStorage.setItem("df_refresh_token", "old-format");
+    vi.mocked(loadDeviceWrap).mockResolvedValueOnce({
+      userId: "old-user", username: "alice",
+      wrap: { ciphertext: new Uint8Array(8), iv: new Uint8Array(12) },
+    });
+    const claims = btoa(JSON.stringify({ sub: "other-user", dev: "other-device" }));
+    mockRefreshSuccess(`header.${claims}.signature`);
+    const auth = useAuthStore();
+    await auth.ensureSessionRestored();
+    expect(auth.isAuthenticated).toBe(false);
+    expect(unwrapMasterKey).not.toHaveBeenCalled();
+    expect(clearDeviceWrap).toHaveBeenCalledTimes(1);
+  });
+
   it("restores the username from the persisted device wrap", async () => {
     // The /api/auth/refresh response only carries tokens, so the username
     // must come from the device-identity bundle in IndexedDB. Without this,
@@ -196,7 +256,8 @@ describe("ensureSessionRestored (refresh-page race fix)", () => {
       username: "alice",
       wrap: { ciphertext: new Uint8Array(8), iv: new Uint8Array(12) },
     });
-    mockRefreshSuccess();
+    const claims = btoa(JSON.stringify({ sub: "u1", dev: "old-device" }));
+    mockRefreshSuccess(`header.${claims}.signature`);
     const auth = useAuthStore();
     await auth.ensureSessionRestored();
     expect(auth.isAuthenticated).toBe(true);

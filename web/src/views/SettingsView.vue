@@ -5,7 +5,6 @@ import { useI18n } from "vue-i18n";
 import { storeToRefs } from "pinia";
 import { useAuthStore } from "@/stores/auth";
 import { useIntegrityStore } from "@/stores/integrity";
-import { authApi } from "@/api/auth";
 import { devicesApi } from "@/api/devices";
 import type { DeviceItem } from "@/api/types";
 import { relativeTime } from "@/util/time";
@@ -70,7 +69,6 @@ async function onRevokeDevice(id: string): Promise<void> {
 async function onSignOut(): Promise<void> {
   busySignOut.value = true;
   try {
-    try { await authApi.logout(); } catch { /* server may already consider us revoked */ }
     await auth.logout();
     router.push({ name: "login" });
   } finally {

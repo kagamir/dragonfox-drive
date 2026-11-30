@@ -42,7 +42,7 @@ pub fn verify_verifier(auth_verifier_hex: &str, phc: &str) -> Result<bool> {
     Ok(Argon2::default().verify_password(&verifier, &parsed).is_ok())
 }
 
-/// SHA-256 hex of a refresh-token JWT, for the `refresh_tokens.token_hash` column.
+/// SHA-256 hex of a refresh credential, for the `refresh_tokens.token_hash` column.
 pub fn hash_refresh_token(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }

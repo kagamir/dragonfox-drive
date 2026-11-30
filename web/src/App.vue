@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { onMounted, watch } from "vue";
+import { onMounted, onUnmounted, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { storeToRefs } from "pinia";
 import { useAuthStore } from "@/stores/auth";
 import { useConfigStore } from "@/stores/config";
-import { onSessionLost } from "@/api/client";
+import { useRouter } from "vue-router";
+import { didStoredSessionChange } from "@/api/client";
 import { useToast } from "@/composables/useToast";
 import { useIntegrityStore } from "@/stores/integrity";
 import DfToastContainer from "@/components/ui/DfToastContainer.vue";
@@ -23,15 +24,41 @@ watch(firstPin, (v) => {
   if (v) toast.info(t("integrity.pinnedToast"), 8000);
 });
 
+const router = useRouter();
+let renewalTimer: number;
+async function resumeSession() {
+  const wasAuthenticated = auth.isAuthenticated;
+  await auth.renewWhileVisible();
+  const route = router.currentRoute.value;
+  if (!wasAuthenticated && auth.isAuthenticated && route.name === "login") {
+    await router.replace(typeof route.query.redirect === "string" ? route.query.redirect : "/drive");
+  }
+}
+function accountChanged(event: StorageEvent) {
+  if (didStoredSessionChange(event)) window.location.reload();
+}
+
+watch(() => auth.isAuthenticated, (active) => {
+  const route = router.currentRoute.value;
+  if (!active && route.meta.requiresAuth) {
+    void router.replace({ name: "login", query: { redirect: route.fullPath } });
+  }
+});
+
 onMounted(() => {
-  // Register the session-lost handler first, before any auth work, so a
-  // refresh-token failure observed by client.ts (on an authenticated
-  // request) is propagated to the store.
-  onSessionLost(() => auth.logout());
-  // Session restore is kicked off in main.ts (before mount) so the router
-  // guard can await it; nothing to do here.
-  // Pull public runtime flags (e.g. allow_registration) for the pre-auth UI.
+  renewalTimer = window.setInterval(resumeSession, 60_000);
+  document.addEventListener("visibilitychange", resumeSession);
+  window.addEventListener("online", resumeSession);
+  window.addEventListener("pageshow", resumeSession);
+  window.addEventListener("storage", accountChanged);
   void config.load();
+});
+onUnmounted(() => {
+  window.clearInterval(renewalTimer);
+  document.removeEventListener("visibilitychange", resumeSession);
+  window.removeEventListener("online", resumeSession);
+  window.removeEventListener("pageshow", resumeSession);
+  window.removeEventListener("storage", accountChanged);
 });
 </script>
 

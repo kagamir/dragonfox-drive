@@ -3,6 +3,8 @@
  * server's `{ "error": "..." }` envelope into a thrown `ApiError`.
  */
 
+import type { TokenPair } from "./types";
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -31,36 +33,65 @@ export interface RequestOptions {
 const BASE = ""; // Same-origin in production; Vite proxy in development.
 
 const REFRESH_KEY = "df_refresh_token";
-
+const DEVICE_KEY = "df_session_device";
+const ATTEMPT_KEY = "df_refresh_attempt";
 let authToken: string | null = null;
 let refreshToken: string | null = null;
+let sessionDevice: string | null = null;
+let sessionGeneration = 0;
+let refreshAt = 0;
 let inflightRefresh: Promise<boolean> | null = null;
+let localSessionLock = Promise.resolve();
 
-/**
- * Registered by the auth store (via App.vue) so client.ts can signal a
- * session-loss event (refresh-token failure) without importing the store
- * directly (which would create a cycle: stores import client, client must
- * not import stores).
- */
-export type SessionLostCallback = () => void | Promise<void>;
+type SessionLostCallback = () => void | Promise<void>;
 let sessionLostCallback: SessionLostCallback | null = null;
 
-export function onSessionLost(cb: SessionLostCallback): void {
+export function onSessionLost(cb: SessionLostCallback | null): void {
   sessionLostCallback = cb;
 }
 
-export function setAuthToken(token: string | null): void {
+export function setAuthToken(token: string | null, expiresIn = 0): void {
   authToken = token;
+  // Leave one minute for renewal (less for short-lived access tokens).
+  refreshAt = Date.now() + (expiresIn - Math.min(60, expiresIn / 5)) * 1000;
 }
 
 export function getAuthToken(): string | null {
   return authToken;
 }
 
-export function setRefreshToken(token: string | null): void {
+function saveRefreshToken(token: string): void {
+  localStorage.setItem(REFRESH_KEY, token);
   refreshToken = token;
-  if (token) localStorage.setItem(REFRESH_KEY, token);
-  else localStorage.removeItem(REFRESH_KEY);
+}
+
+/** Persist the id before sending so a reload after a lost response can retry the exchange. */
+function rotationIdFor(token: string): string {
+  const saved = localStorage.getItem(ATTEMPT_KEY);
+  if (saved) {
+    try {
+      const attempt = JSON.parse(saved) as { token: string; id: string };
+      if (attempt.token === token && /^[0-9a-f]{32}$/.test(attempt.id)) return attempt.id;
+    } catch { /* An incomplete record can be replaced. */ }
+  }
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const id = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  localStorage.setItem(ATTEMPT_KEY, JSON.stringify({ token, id }));
+  return id;
+}
+
+export function setRefreshToken(token: string | null, device: string | null = null): void {
+  sessionGeneration++;
+  inflightRefresh = null;
+  sessionDevice = device;
+  localStorage.removeItem(ATTEMPT_KEY);
+  if (device) localStorage.setItem(DEVICE_KEY, device);
+  else localStorage.removeItem(DEVICE_KEY);
+  if (token) saveRefreshToken(token);
+  else {
+    localStorage.removeItem(REFRESH_KEY);
+    refreshToken = null;
+  }
 }
 
 export function getRefreshToken(): string | null {
@@ -71,54 +102,96 @@ export function clearRefreshToken(): void {
   setRefreshToken(null);
 }
 
-/** Load a persisted refresh token from localStorage into module state. */
+/** Older installations have a persisted token without a device marker. */
 export function loadStoredRefreshToken(): string | null {
+  sessionGeneration++;
+  inflightRefresh = null;
+  sessionDevice = localStorage.getItem(DEVICE_KEY);
   refreshToken = localStorage.getItem(REFRESH_KEY);
   return refreshToken;
 }
 
-/**
- * Exchange the current refresh token for a new pair. Uses a raw fetch (not
- * `request`) so it bypasses the 401 interceptor. Concurrent callers share one
- * in-flight promise. Returns false if there is no token or the refresh failed.
- */
-async function refreshAndRetry(): Promise<boolean> {
-  if (inflightRefresh) return inflightRefresh;
-  const rt = refreshToken;
-  if (!rt) return false;
-  inflightRefresh = (async () => {
-    try {
-      const res = await fetch(`${BASE}/api/auth/refresh`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh_token: rt }),
-      });
-      if (!res.ok) throw new Error(`refresh failed: ${res.status}`);
-      const pair = (await res.json()) as { access_token: string; refresh_token: string };
-      setAuthToken(pair.access_token);
-      setRefreshToken(pair.refresh_token);
-      return true;
-    } catch {
-      clearRefreshToken();
-      setAuthToken(null);
-      if (sessionLostCallback) {
-        try {
-          await sessionLostCallback();
-        } catch {
-          /* swallow; auth store owns its own failures */
-        }
-      }
-      return false;
-    } finally {
-      inflightRefresh = null;
-    }
-  })();
-  return inflightRefresh;
+function isCurrentSession(generation: number): boolean {
+  return generation === sessionGeneration && sessionDevice === localStorage.getItem(DEVICE_KEY);
 }
 
-/** Refresh the access token once; returns false if there is no refresh token or refresh failed. */
+/** Guard asynchronous work against logout or sign-in as another account. */
+export function trackSession(): () => boolean {
+  const generation = sessionGeneration;
+  return () => isCurrentSession(generation);
+}
+
+/** Bind the local vault to the identity in the access JWT just returned by the server. */
+export function matchesStoredIdentity(userId: string | null, device: string | null): boolean {
+  if (sessionDevice && (!userId || sessionDevice !== device)) return false;
+  if (!userId) return true; // Legacy sessions may have no saved vault.
+  try {
+    const payload = authToken!.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/");
+    const claims = JSON.parse(atob(payload)) as { sub: string; dev: string };
+    return claims.sub === userId && (!device || claims.dev === device);
+  } catch {
+    return false;
+  }
+}
+
+export function withSessionLock<T>(action: () => Promise<T>): Promise<T> {
+  if (navigator.locks) return navigator.locks.request("dragonfox-session", action);
+  const pending = localSessionLock.then(action);
+  localSessionLock = pending.then(() => {}, () => {});
+  return pending;
+}
+
+/** An explicit sign-in or sign-out in another tab also changes the local vault identity. */
+export function didStoredSessionChange(event: StorageEvent): boolean {
+  if (event.key !== DEVICE_KEY && event.key !== REFRESH_KEY && event.key !== null) return false;
+  return sessionDevice !== localStorage.getItem(DEVICE_KEY)
+    || Boolean(refreshToken) !== Boolean(localStorage.getItem(REFRESH_KEY));
+}
+
 export async function refreshAuthToken(): Promise<boolean> {
-  return refreshAndRetry();
+  if (!refreshToken) return false;
+  if (inflightRefresh) return inflightRefresh;
+  const generation = sessionGeneration;
+  const exchange = async (): Promise<boolean> => {
+    // A different tab may have received the annual replacement while we waited.
+    if (!isCurrentSession(generation)) return false;
+    const current = localStorage.getItem(REFRESH_KEY);
+    if (!current) return false;
+    refreshToken = current;
+    const res = await fetch(`${BASE}/api/auth/refresh`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: current, rotation_id: rotationIdFor(current) }),
+      signal: AbortSignal.timeout?.(30_000),
+    });
+    const pair = res.ok ? await res.json() as TokenPair : null;
+    if (!isCurrentSession(generation) || localStorage.getItem(REFRESH_KEY) !== current) return false;
+    if (res.status === 401) {
+      clearRefreshToken();
+      setAuthToken(null);
+      await sessionLostCallback?.();
+      return false;
+    }
+    if (!pair?.access_token || !pair.refresh_token) return false;
+    saveRefreshToken(pair.refresh_token);
+    localStorage.removeItem(ATTEMPT_KEY);
+    setAuthToken(pair.access_token, pair.expires_in);
+    return true;
+  };
+  // Serialize rotations between tabs as well as concurrent requests in this tab.
+  const pending = withSessionLock(exchange).catch(() => false);
+  inflightRefresh = pending;
+  try {
+    return await pending;
+  } finally {
+    if (inflightRefresh === pending) inflightRefresh = null;
+  }
+}
+
+export async function renewSessionIfDue(): Promise<void> {
+  if (document.visibilityState !== "hidden" && refreshToken && Date.now() >= refreshAt) {
+    await refreshAuthToken();
+  }
 }
 
 export async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
@@ -143,6 +216,8 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
     return init;
   };
 
+  const generation = sessionGeneration;
+  const sentToken = authToken;
   let res: Response;
   try {
     res = await fetch(`${BASE}${path}`, buildInit());
@@ -156,10 +231,11 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
     res.status === 401 &&
     !path.startsWith("/api/auth/refresh") &&
     token === undefined &&
-    getRefreshToken()
+    getRefreshToken() &&
+    isCurrentSession(generation)
   ) {
-    const ok = await refreshAndRetry();
-    if (ok) {
+    const ok = (authToken && authToken !== sentToken) || await refreshAuthToken();
+    if (ok && isCurrentSession(generation)) {
       try {
         res = await fetch(`${BASE}${path}`, buildInit());
       } catch (e) {

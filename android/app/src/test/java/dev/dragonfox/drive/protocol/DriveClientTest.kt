@@ -6,6 +6,7 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -29,7 +30,8 @@ import org.junit.Test
 class DriveClientTest {
     private val master = ByteArray(32) { it.toByte() }
 
-    private fun session(base: String) = DriveSession(base, "user", "alice", WireCrypto.b64(master), "old", "refresh")
+    private fun session(base: String, rotation: String? = "a".repeat(32)) =
+        DriveSession(base, "user", "alice", WireCrypto.b64(master), "old", "refresh", rotationId = rotation)
 
     private fun reply(status: Int, json: String) = MockResponse().setResponseCode(status).setBody(json)
 
@@ -60,6 +62,101 @@ class DriveClientTest {
             assertEquals(androidUserAgent(Build.VERSION.RELEASE), request.getHeader("User-Agent"))
             reply(200, """{"files":[]}""")
         }) { base -> DriveClient(session(base)) {}.listFiles() }
+    }
+
+    @Test fun restoredSessionRenewsWhileVisibleAndUsesPersistedReplacementOnNextStart() {
+        val refreshes = AtomicInteger()
+        val saved = AtomicReference<DriveSession>()
+        withServer({ request ->
+            when (request.path) {
+                "/api/auth/refresh" -> {
+                    val count = refreshes.incrementAndGet()
+                    val credential = JSONObject(request.body.readUtf8()).getString("refresh_token")
+                    assertEquals(if (count == 1) "refresh" else "next-year", credential)
+                    reply(200, """{"access_token":"active-$count","refresh_token":"next-year","expires_in":900}""")
+                }
+                "/api/files" -> {
+                    assertEquals("Bearer active-2", request.getHeader("Authorization"))
+                    reply(200, """{"files":[]}""")
+                }
+                else -> error(request.path.orEmpty())
+            }
+        }) { base ->
+            val previous = session(base).withPending(setOf("unfinished"))
+            val client = DriveClient(previous, saved::set)
+            assertTrue(client.renewIfDue() in 1..810_000L)
+            client.renewIfDue()
+            assertEquals(1, refreshes.get())
+            assertEquals("next-year", saved.get().refreshToken)
+            assertEquals(previous.pendingUploads, saved.get().pendingUploads)
+
+            val restarted = DriveClient(saved.get(), saved::set)
+            restarted.renewIfDue()
+            assertTrue(restarted.listFiles().isEmpty())
+            assertEquals(2, refreshes.get())
+        }
+    }
+
+    @Test fun lostRenewalResponseCanBeRecoveredAfterProcessRestart() {
+        val receipt = AtomicReference<String>()
+        val persisted = AtomicReference<DriveSession>()
+        withServer({ request ->
+            assertEquals("/api/auth/refresh", request.path)
+            val body = JSONObject(request.body.readUtf8())
+            val rotation = body.getString("rotation_id")
+            assertTrue(rotation.matches(Regex("[0-9a-f]{32}")))
+            assertEquals("refresh", body.getString("refresh_token"))
+            assertEquals(rotation, persisted.get().rotationId)
+            if (receipt.compareAndSet(null, rotation)) {
+                // Server committed the exchange, but the first process never received the pair.
+                MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+            } else {
+                assertEquals(receipt.get(), rotation)
+                reply(200, """{"access_token":"recovered","refresh_token":"successor","expires_in":900}""")
+            }
+        }) { base ->
+            val legacy = session(base, rotation = null).withPending(setOf("upload-id"))
+            val first = DriveClient(legacy, persisted::set)
+            try {
+                first.renewIfDue()
+                fail("expected the response to be lost")
+            } catch (_: IOException) {
+                assertEquals("refresh", persisted.get().refreshToken)
+            }
+
+            val restarted = DriveClient(persisted.get(), persisted::set)
+            restarted.renewIfDue()
+            val saved = persisted.get()
+            assertEquals("successor", saved.refreshToken)
+            assertEquals("recovered", saved.accessToken)
+            assertEquals(legacy.pendingUploads, saved.pendingUploads)
+            assertTrue(saved.rotationId!!.matches(Regex("[0-9a-f]{32}")))
+            assertTrue(saved.rotationId != receipt.get())
+        }
+    }
+
+    @Test fun failedForegroundRenewalCanRetryWithoutLosingCredentials() {
+        val refreshes = AtomicInteger()
+        val saves = AtomicInteger()
+        withServer({ request ->
+            assertEquals("/api/auth/refresh", request.path)
+            assertEquals("refresh", JSONObject(request.body.readUtf8()).getString("refresh_token"))
+            if (refreshes.incrementAndGet() == 1) reply(503, "{}")
+            else reply(200, """{"access_token":"fresh","refresh_token":"replacement","expires_in":900}""")
+        }) { base ->
+            val client = DriveClient(session(base)) { saves.incrementAndGet() }
+            try {
+                client.renewIfDue()
+                fail("expected temporary server error")
+            } catch (e: StatusException) {
+                assertEquals(503, e.status)
+            }
+            assertEquals("refresh", client.session.refreshToken)
+            assertEquals(0, saves.get())
+            client.renewIfDue()
+            assertEquals("replacement", client.session.refreshToken)
+            assertEquals(1, saves.get())
+        }
     }
 
     @Test fun concurrentExpiredRequestsShareOneRefresh() {

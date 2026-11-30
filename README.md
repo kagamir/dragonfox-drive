@@ -110,8 +110,9 @@ cd server && cargo build --release
 
 Then run the binary - it serves both the API and the SPA on the same port.
 
-Configuration: edit `server/config.toml` or set `DRAGONFOX__*` environment
-variables (e.g. `DRAGONFOX__JWT__SECRET=...`).
+Configure the server in `server/config.toml` or with `DRAGONFOX__*`
+environment variables. For example, `DRAGONFOX__JWT__REFRESH_TTL_SECONDS=2592000`
+allows a device to go 30 days between successful session renewals.
 
 ## Deploy with Docker
 

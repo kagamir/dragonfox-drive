@@ -10,6 +10,10 @@ The installable APK is at `app/build/outputs/apk/preview/app-preview.apk`. To ru
 
 Set `DRAGONFOX_TEST_BINARY` to the absolute path of a compiled DragonFox server to include the live-server interoperability test. To include the on-device sync and gallery tests, install the debug app, grant it All files access, and start an isolated local server with registration enabled. Run `adb reverse tcp:18080 tcp:18080`, and pass `-Pandroid.testInstrumentationRunnerArguments.syncServer=http://127.0.0.1:18080` to the device test task.
 
+After you sign in or register, the app remembers the server address and
+username on this device. The next sign-in form fills in both, including after
+sign-out or session expiry. You enter the password each time the form is needed.
+
 In **Home**, open the destination folder and tap **+** to create a folder or text file, upload files, or upload an entire directory. Android’s system picker lets you upload without configuring automatic sync. Directory uploads preserve nested folders, including empty ones. Uploading again merges matching folders, skips identical files and gives different content with the same name a numbered suffix. The transfer panel shows progress and lets you cancel or retry.
 
 Use an item’s **⋮** menu to rename, move or delete it. Long-press an item to select several files and folders, then move or delete them together. Deleting a folder also deletes its contents. Files can be downloaded or shared with a link. For text files, open the editor to change and save their content. Update the server along with the app to enable conflict checks when another device changes the same file or directory tree.

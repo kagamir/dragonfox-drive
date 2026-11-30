@@ -7,6 +7,9 @@ import {
   setRefreshToken,
   getRefreshToken,
   clearRefreshToken,
+  refreshAuthToken,
+  renewSessionIfDue,
+  loadStoredRefreshToken,
   ApiError,
   http as httpApi,
 } from "./client";
@@ -233,5 +236,99 @@ describe("401 auto-refresh", () => {
     });
     await Promise.all([request("/api/x"), request("/api/y")]);
     expect(refreshCalls).toBe(1);
+  });
+});
+
+
+describe("session renewal", () => {
+  const tokenResponse = () => new Response(JSON.stringify({
+    access_token: "next-access", refresh_token: "next-refresh", expires_in: 900,
+  }));
+
+  it("renews before access expiry and uses the replacement already saved by another tab", async () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      setRefreshToken("previous", "device-1");
+      setAuthToken("access", 900);
+      localStorage.setItem("df_refresh_token", "annual-replacement");
+      fetchMock.mockResolvedValueOnce(tokenResponse());
+      await renewSessionIfDue();
+      expect(fetchMock).not.toHaveBeenCalled();
+      clock.mockReturnValue(now + 840_000);
+      await renewSessionIfDue();
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body).refresh_token).toBe("annual-replacement");
+      expect(localStorage.getItem("df_refresh_token")).toBe("next-refresh");
+      await renewSessionIfDue();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("retries a lost rotation response with the same id across reload, then starts a fresh exchange", async () => {
+    setRefreshToken("original", "device");
+    fetchMock.mockRejectedValueOnce(new TypeError("response lost"));
+    expect(await refreshAuthToken()).toBe(false);
+    const first = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(first.rotation_id).toMatch(/^[0-9a-f]{32}$/);
+    loadStoredRefreshToken();
+    fetchMock.mockResolvedValueOnce(tokenResponse());
+    expect(await refreshAuthToken()).toBe(true);
+    const retry = JSON.parse(fetchMock.mock.calls[1][1].body);
+    expect(retry).toEqual(first);
+    fetchMock.mockResolvedValueOnce(tokenResponse());
+    expect(await refreshAuthToken()).toBe(true);
+    const next = JSON.parse(fetchMock.mock.calls[2][1].body);
+    expect(next.refresh_token).toBe("next-refresh");
+    expect(next.rotation_id).not.toBe(first.rotation_id);
+  });
+
+  it("does not renew an inactive background page", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      setRefreshToken("refresh");
+      await renewSessionIfDue();
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
+  it("does not restore a session from a late success after logout", async () => {
+    setRefreshToken("old", "old-device");
+    let finish!: (response: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+    const renewal = refreshAuthToken();
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    clearRefreshToken();
+    finish(tokenResponse());
+    expect(await renewal).toBe(false);
+    expect(localStorage.getItem("df_refresh_token")).toBeNull();
+    expect(getAuthToken()).toBeNull();
+  });
+
+  it("does not erase a more recent credential on a stale unauthorized response", async () => {
+    setRefreshToken("old", "device-1");
+    fetchMock.mockImplementationOnce(() => {
+      localStorage.setItem("df_refresh_token", "replacement");
+      return new Response("{}", { status: 401 });
+    });
+    expect(await refreshAuthToken()).toBe(false);
+    expect(localStorage.getItem("df_refresh_token")).toBe("replacement");
+    fetchMock.mockResolvedValueOnce(tokenResponse());
+    expect(await refreshAuthToken()).toBe(true);
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body).refresh_token).toBe("replacement");
+  });
+
+  it("never replays a request under another sign-in", async () => {
+    setRefreshToken("old", "old-device");
+    fetchMock.mockImplementationOnce(() => {
+      setRefreshToken("new", "another-device");
+      setAuthToken("another-access");
+      return new Response("{}", { status: 401 });
+    });
+    await expect(httpApi.delete("/api/file")).rejects.toMatchObject({ status: 401 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

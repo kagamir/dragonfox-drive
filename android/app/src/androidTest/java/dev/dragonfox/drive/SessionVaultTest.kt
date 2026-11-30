@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.dragonfox.drive.protocol.DriveSession
+import dev.dragonfox.drive.ui.LoginHint
 import dev.dragonfox.drive.ui.SessionVault
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -16,22 +17,40 @@ class SessionVaultTest {
     @Test
     fun sessionSurvivesReopenAndIsRemovedOnLogout() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val preferences = context.getSharedPreferences("drive_auth", Context.MODE_PRIVATE)
+        val previousHint = preferences.getString("last_login", null)
+        val previousSession = preferences.getString("session", null)
         val vault = SessionVault(context)
         val session = DriveSession("https://drive.example.org", "test-id", "test-user",
-            "example-master-key", "example-access-token", "example-refresh-token")
+            "example-master-key", "example-access-token", "example-refresh-token", rotationId = "a".repeat(32))
         try {
             vault.save(session)
-            val record = context.getSharedPreferences("drive_auth", Context.MODE_PRIVATE).getString("session", null)!!
+            val record = preferences.getString("session", null)!!
             listOf(session.masterKey, session.accessToken, session.refreshToken).forEach {
                 assertFalse(record.contains(it))
             }
+            // Simulate an installation that predates remembering the login fields.
+            preferences.edit().remove("last_login").commit()
             val restored = SessionVault(context).read()!!
             assertEquals(session.masterKey, restored.masterKey)
             assertEquals(session.refreshToken, restored.refreshToken)
+            assertEquals(session.rotationId, restored.rotationId)
             assertEquals(session.server, restored.server)
-        } finally {
             vault.clear()
+            assertNull(SessionVault(context).read())
+            assertEquals(LoginHint(session.server, session.username), SessionVault(context).lastLogin())
+            val hint = preferences.getString("last_login", null)!!
+            listOf(session.server, session.username, session.masterKey, session.accessToken, session.refreshToken).forEach {
+                assertFalse(hint.contains(it))
+            }
+
+            val next = DriveSession("https://second.example.org", "second-id", "second-user",
+                "second-key", "second-access", "second-refresh")
+            vault.save(next)
+            vault.clear()
+            assertEquals(LoginHint(next.server, next.username), SessionVault(context).lastLogin())
+        } finally {
+            preferences.edit().putString("last_login", previousHint).putString("session", previousSession).commit()
         }
-        assertNull(SessionVault(context).read())
     }
 }

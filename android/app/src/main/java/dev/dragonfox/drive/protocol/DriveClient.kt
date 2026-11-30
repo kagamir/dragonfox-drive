@@ -10,9 +10,12 @@ import java.security.MessageDigest
 import java.time.Instant
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 private const val CHUNK_SIZE = 4 * 1024 * 1024
+
+private fun newRotationId() = WireCrypto.hex(WireCrypto.random(16))
 
 private fun JSONObject.putEncrypted(field: String, sealed: SealedBytes): JSONObject =
     put(field, WireCrypto.b64(sealed.bytes)).put(field + "_nonce", WireCrypto.b64(sealed.iv))
@@ -34,6 +37,8 @@ class DriveClient(session: DriveSession, private val onSession: (DriveSession) -
     private val http = DriveHttp(session.server)
     private val master = WireCrypto.unb64(session.masterKey)
     private val tokenLock = Any()
+    // Restored sessions check once on foreground entry. Fresh responses supply the next deadline.
+    private var nextRenewalNanos: Long? = null
     private val activeUploads = mutableSetOf<String>() // guarded by tokenLock
     // Protect the local tree/key snapshot and serialize metadata changes with upload slot creation.
     // Chunk transfers can still run in parallel.
@@ -84,10 +89,41 @@ class DriveClient(session: DriveSession, private val onSession: (DriveSession) -
             require(master.size == 32) { "无效的账户密钥" }
             val tokens = res.getJSONObject("tokens")
             val session = DriveSession(http.base, res.getString("user_id"), res.getString("username"), WireCrypto.b64(master),
-                tokens.getString("access_token"), tokens.getString("refresh_token"))
+                tokens.getString("access_token"), tokens.getString("refresh_token"), rotationId = newRotationId())
             save(session)
-            return DriveClient(session, save)
+            return DriveClient(session, save).also { it.scheduleRenewal(tokens) }
         }
+    }
+
+    private fun scheduleRenewal(tokens: JSONObject) {
+        // Renew before access expires, and at least daily when a server issues long-lived access tokens.
+        val lifetime = tokens.optLong("expires_in", 900L).coerceIn(1L, 86_400L)
+        nextRenewalNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(lifetime * 900L)
+    }
+
+    private fun renewLocked() {
+        val current = session
+        val rotation = current.rotationId ?: newRotationId().also { id ->
+            // An upgraded installation must be able to repeat this exchange after process death.
+            val prepared = current.withTokens(current.accessToken, current.refreshToken, id)
+            onSession(prepared)
+            session = prepared
+        }
+        val tokens = http.post("/api/auth/refresh", JSONObject()
+            .put("refresh_token", current.refreshToken).put("rotation_id", rotation))
+        val refresh = tokens.getString("refresh_token")
+        val renewed = current.withTokens(tokens.getString("access_token"), refresh,
+            if (refresh == current.refreshToken) rotation else newRotationId())
+        onSession(renewed)
+        session = renewed
+        scheduleRenewal(tokens)
+    }
+
+    /** Called only while the app is visible. Requests and transfers share the same renewal lock. */
+    internal fun renewIfDue(): Long = synchronized(tokenLock) {
+        val remaining = nextRenewalNanos?.minus(System.nanoTime())
+        if (remaining == null || remaining <= 0) renewLocked()
+        TimeUnit.NANOSECONDS.toMillis(nextRenewalNanos!! - System.nanoTime()).coerceAtLeast(1L)
     }
 
     private fun request(
@@ -101,10 +137,7 @@ class DriveClient(session: DriveSession, private val onSession: (DriveSession) -
         }
         synchronized(tokenLock) {
             if (session.accessToken == stale.accessToken && session.refreshToken == stale.refreshToken) {
-                val tokens = http.post("/api/auth/refresh", JSONObject().put("refresh_token", stale.refreshToken))
-                session = DriveSession(stale.server, stale.userId, stale.username, stale.masterKey,
-                    tokens.getString("access_token"), tokens.getString("refresh_token"), session.pendingUploads)
-                onSession(session)
+                renewLocked()
             }
         }
         return http.request(method, path, session.accessToken, body, binary, expectedBytes, checkRead, onSent)

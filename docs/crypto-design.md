@@ -60,10 +60,10 @@ keeps a local-only `device_wrap` in IndexedDB.
   server never sees it and never stores a copy of `device_wrap`.
 - A new device logs in with password (which creates a fresh `device_wrap` in
   that browser's IndexedDB and a new row in the server's `devices` table).
-- Revoking a device: `DELETE /api/devices/:id` hard-deletes the `devices` row
-  (cascading to its `refresh_tokens` via the foreign key). The browser's
-  IndexedDB `device_wrap` becomes useless as soon as the access token expires
-  (or immediately, since the per-request check rejects the next API call).
+- Revoking a device deletes its server-side device and refresh-token records.
+  The server rejects the device's next authenticated request or token exchange.
+  The device wrap only unlocks local key material. Access to the server also
+  requires a valid device session.
 
 ## File encryption (per-chunk AES-GCM)
 

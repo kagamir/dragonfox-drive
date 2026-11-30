@@ -142,8 +142,8 @@ impl Default for SecuritySettings {
 }
 
 /// Generate a 256-bit JWT signing secret as hex. The secret is not configurable
-/// — it is regenerated on every startup, which invalidates all previously issued
-/// access/refresh tokens (every user must sign in again after a restart).
+/// — restarting invalidates existing access JWTs. Refresh credentials are
+/// checked against the database and can issue a new access JWT after restart.
 fn generate_jwt_secret() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 32];

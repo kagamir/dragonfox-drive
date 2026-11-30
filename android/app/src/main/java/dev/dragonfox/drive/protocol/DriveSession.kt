@@ -8,9 +8,13 @@ class DriveSession(
     val masterKey: String,
     val accessToken: String,
     val refreshToken: String,
-    val pendingUploads: Set<String> = emptySet()
+    val pendingUploads: Set<String> = emptySet(),
+    val rotationId: String? = null
 ) {
-    internal fun withPending(ids: Set<String>) = DriveSession(server, userId, username, masterKey, accessToken, refreshToken, ids)
+    internal fun withPending(ids: Set<String>) = DriveSession(server, userId, username, masterKey, accessToken, refreshToken, ids, rotationId)
+
+    internal fun withTokens(access: String, refresh: String, rotation: String) =
+        DriveSession(server, userId, username, masterKey, access, refresh, pendingUploads, rotation)
 }
 
 enum class FolderType(val wire: String?) { AUTO(null), NORMAL("normal"), PHOTOS("photos") }

@@ -13,8 +13,14 @@ import {
   clearRefreshToken,
   loadStoredRefreshToken,
   getRefreshToken,
+  refreshAuthToken,
+  renewSessionIfDue,
+  onSessionLost,
+  trackSession,
+  matchesStoredIdentity,
+  withSessionLock,
 } from "@/api/client";
-import type { TokenPair } from "@/api/types";
+import type { AuthResponse } from "@/api/types";
 import {
   deriveAuthVerifier,
   derivePasswordKey,
@@ -51,60 +57,61 @@ export const useAuthStore = defineStore("auth", () => {
   // and incorrectly bounces the user to /login.
   let restoringPromise: Promise<void> | null = null;
 
-  function setSession(
-    info: { user_id: string; username: string },
-    key: RawKey,
-    tokens: TokenPair,
-  ) {
-    userId.value = info.user_id;
-    username.value = info.username;
-    masterKey.value = key;
-    setAuthToken(tokens.access_token);
-    setRefreshToken(tokens.refresh_token);
-    isAuthenticated.value = true;
+  async function saveSession(info: AuthResponse, key: RawKey): Promise<void> {
+    await withSessionLock(async () => {
+      const wrap = await wrapMasterKey(key, await getOrCreateDeviceKey());
+      await persistDeviceWrap(info.user_id, info.username, wrap);
+      await persistDeviceId(info.user_id, info.device_id);
+      userId.value = info.user_id;
+      username.value = info.username;
+      deviceId.value = info.device_id;
+      masterKey.value = key;
+      setAuthToken(info.tokens.access_token, info.tokens.expires_in);
+      setRefreshToken(info.tokens.refresh_token, info.device_id);
+      isAuthenticated.value = true;
+    });
   }
 
   async function tryRestoreSession(): Promise<void> {
     try {
-      await ensureCryptoReady();
-      loadStoredRefreshToken();
-
-      // Restore master_key from device wrap (if present).
-      const stored = await loadDeviceWrap();
-      if (stored) {
-        const deviceKey = await getOrCreateDeviceKey();
-        masterKey.value = await unwrapMasterKey(stored.wrap, deviceKey);
-        userId.value = stored.userId;
-        username.value = stored.username;
-        deviceId.value = await loadDeviceId();
-      }
-
-      // Obtain a fresh access token via the refresh endpoint.
-      const rt = getRefreshToken();
-      if (rt) {
-        const pair = await authApi.refresh(rt);
-        setAuthToken(pair.access_token);
-        setRefreshToken(pair.refresh_token);
+      if (!loadStoredRefreshToken()) return;
+      const current = trackSession();
+      if (!await refreshAuthToken()) return;
+      await withSessionLock(async () => {
+        if (!current()) return;
+        await ensureCryptoReady();
+        const stored = await loadDeviceWrap();
+        const device = await loadDeviceId();
+        if (!matchesStoredIdentity(stored?.userId ?? null, device)) {
+          clearRefreshToken();
+          setAuthToken(null);
+          await forgetSession();
+          return;
+        }
+        if (stored) {
+          const key = await unwrapMasterKey(stored.wrap, await getOrCreateDeviceKey());
+          if (!current()) return;
+          masterKey.value = key;
+          userId.value = stored.userId;
+          username.value = stored.username;
+          deviceId.value = device;
+        }
         isAuthenticated.value = true;
-      }
+      });
     } catch (e) {
       console.warn("Failed to restore session:", e);
-      clearRefreshToken();
-      setAuthToken(null);
     } finally {
       isRestoring.value = false;
     }
   }
 
-  /**
-   * Idempotent wrapper around {@link tryRestoreSession} that returns a shared
-   * promise. The router's `beforeEach` guard awaits this so the auth state is
-   * settled before any redirect decision — fixing the refresh-page logout
-   * caused by reading `isAuthenticated` before the async restore completes.
-   */
-  function ensureSessionRestored(): Promise<void> {
-    if (!restoringPromise) restoringPromise = tryRestoreSession();
+  function restoreOnce(): Promise<void> {
+    restoringPromise ??= tryRestoreSession().finally(() => { restoringPromise = null; });
     return restoringPromise;
+  }
+
+  function ensureSessionRestored(): Promise<void> {
+    return isRestoring.value ? restoreOnce() : Promise.resolve();
   }
 
   async function register(p: { username: string; password: string }): Promise<void> {
@@ -122,11 +129,6 @@ export const useAuthStore = defineStore("auth", () => {
     const master = generateMasterKey();
     const { ciphertext, iv } = await wrapMasterKey(master, passwordKey);
 
-    // Pre-create a device wrap so the user is immediately logged-in on
-    // this device without re-entering the password.
-    const deviceKey = await getOrCreateDeviceKey();
-    const deviceWrap = await wrapMasterKey(master, deviceKey);
-
     const res = await authApi.register({
       username: normalised,
       auth_verifier: toHex(authVerifier),
@@ -136,10 +138,7 @@ export const useAuthStore = defineStore("auth", () => {
       encrypted_master_key_nonce: toBase64(iv),
     });
 
-    await persistDeviceWrap(res.user_id, res.username, deviceWrap);
-    await persistDeviceId(res.user_id, res.device_id);
-    deviceId.value = res.device_id;
-    setSession(res, master, res.tokens);
+    await saveSession(res, master);
   }
 
   async function login(p: { username: string; password: string }): Promise<void> {
@@ -163,24 +162,44 @@ export const useAuthStore = defineStore("auth", () => {
       passwordKey,
     );
 
-    const deviceKey = await getOrCreateDeviceKey();
-    const deviceWrap = await wrapMasterKey(master, deviceKey);
-    await persistDeviceWrap(res.user_id, res.username, deviceWrap);
-    await persistDeviceId(res.user_id, res.device_id);
-    deviceId.value = res.device_id;
-
-    setSession(res, master, res.tokens);
+    await saveSession(res, master);
   }
 
-  async function logout(): Promise<void> {
-    setAuthToken(null);
-    clearRefreshToken();
+  async function renewWhileVisible(): Promise<void> {
+    if (document.visibilityState === "hidden" || isRestoring.value || !getRefreshToken()) return;
+    if (isAuthenticated.value) {
+      await renewSessionIfDue();
+    } else {
+      // Reconnect in the background without unmounting the current page.
+      await restoreOnce();
+    }
+  }
+
+  async function forgetSession(): Promise<void> {
     isAuthenticated.value = false;
     userId.value = null;
     username.value = null;
     masterKey.value = null;
-    await clearDeviceWrap();
     deviceId.value = null;
+    await clearDeviceWrap();
+  }
+
+  // Register before the first refresh, including startup before App mounts.
+  onSessionLost(forgetSession);
+
+  async function logout(): Promise<void> {
+    const current = trackSession();
+    try {
+      await authApi.logout();
+    } catch {
+      // Always complete local sign-out, including when offline or already revoked.
+    }
+    await withSessionLock(async () => {
+      if (!current()) return;
+      setAuthToken(null);
+      clearRefreshToken();
+      await forgetSession();
+    });
   }
 
   return {
@@ -192,6 +211,7 @@ export const useAuthStore = defineStore("auth", () => {
     isRestoring,
     tryRestoreSession,
     ensureSessionRestored,
+    renewWhileVisible,
     register,
     login,
     logout,

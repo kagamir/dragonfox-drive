@@ -148,7 +148,7 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
-    use crate::auth::issue_token_pair;
+    use crate::auth::start_session;
 
     /// Build a router backed by an in-memory DB. Returns the router and the
     /// cloned `AppState` so tests can mint JWTs signed with the same secret.
@@ -183,7 +183,10 @@ mod tests {
             .execute(&state.db)
             .await
             .unwrap();
-        let pair = issue_token_pair(state, user_id, "test-device").unwrap();
+        let mut conn = state.db.acquire().await.unwrap();
+        let pair = start_session(state, &mut conn, user_id, "test-device")
+            .await
+            .unwrap();
         format!("Bearer {}", pair.access_token)
     }
 

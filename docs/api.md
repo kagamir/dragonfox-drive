@@ -33,7 +33,7 @@ Response `200`:
   "kdf_salt": "<hex>",
   "tokens": {
     "access_token": "<jwt>",
-    "refresh_token": "<jwt>",
+    "refresh_token": "<refresh credential>",
     "expires_in": 900
   }
 }
@@ -67,18 +67,40 @@ derive `auth_verifier` before calling `/login`.
 ### `POST /api/auth/refresh`
 
 ```json
-{ "refresh_token": "<jwt>" }
+{
+  "refresh_token": "<refresh credential>",
+  "rotation_id": "<32 lowercase hex digits>"
+}
 ```
 
-Returns a new `TokenPair`.
+Returns a new `TokenPair` with the same fields as login. Store the replacement
+refresh token before issuing another refresh. Each successful exchange consumes
+the previous token. Clients should serialize refreshes for a device session.
+
+To recover a lost response, generate a random 16-byte `rotation_id` and save it
+with the current refresh token before sending the request. Retrying the same
+pair returns the same successor refresh token while it is still unused and the
+original renewal window is open. A retry leaves the idle deadline unchanged.
+Use a fresh rotation ID for the successor. Older clients may omit
+`rotation_id` and exchange each refresh token once.
+
+By default, an access token lasts 15 minutes. A login or successful refresh
+starts a 30-day window to renew the session. After 30 days without a successful
+refresh the server returns `401` and the user must sign in again. For a session
+that stays active, the first successful refresh at or after its 365-day
+anniversary starts a new credential generation on the same device. The client
+receives it through the usual token exchange, without a password prompt.
+Restarting the server invalidates its access tokens. An unexpired refresh
+credential can still restore the session.
 
 ### `POST /api/auth/logout`
 
 Hard-deletes the device row associated with the request's access token
 (`DELETE FROM devices`), cascading to that device's `refresh_tokens` via the
-`refresh_tokens.device_id` foreign key (`ON DELETE CASCADE`). The access token
-itself remains valid until its natural `exp` (≤15 min), so the client should
-also discard tokens locally on success. The current device disappears from
+`refresh_tokens.device_id` foreign key (`ON DELETE CASCADE`). The client
+discards both tokens locally. Subsequent
+authenticated requests fail the device check, including requests made with an
+unexpired access token. The current device disappears from
 `GET /api/devices` immediately; a new login creates a new device row. No audit
 record is retained.
 
@@ -87,9 +109,8 @@ record is retained.
 Every authenticated endpoint (`/api/files*`, `/api/folders*`, `/api/shares*`
 auth scopes, `/api/devices*`, `/api/auth/logout`) verifies the JWT signature
 **and** that the `dev` claim references a `devices` row that still exists and
-is owned by the `sub` user. A deleted device is rejected with `401` on its
-very next request — there is no grace window beyond the access-token TTL
-(which is already past, since deletion also cascades to `refresh_tokens`).
+is owned by the `sub` user. A deleted device receives `401` on its next
+authenticated request or refresh.
 
 ## Public configuration
 
