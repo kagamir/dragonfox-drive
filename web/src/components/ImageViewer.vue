@@ -43,7 +43,7 @@ async function showInfo(open: boolean) {
 }
 
 function navigate(direction: -1 | 1) {
-  if (loading.value || canvas.value?.isZoomed || (direction < 0 ? !props.canPrevious : !props.canNext)) return;
+  if (loading.value || canvas.value?.isEnlarged || (direction < 0 ? !props.canPrevious : !props.canNext)) return;
   emit("navigate", direction);
 }
 function keydown(e: KeyboardEvent) {

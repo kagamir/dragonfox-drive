@@ -29,6 +29,7 @@ const fit = computed(() => {
 const minScale = computed(() => fit.value / 3);
 const scale = computed(() => zoom.value ?? fit.value);
 const isZoomed = computed(() => zoom.value !== null);
+const isEnlarged = computed(() => scale.value > fit.value);
 const canZoomIn = computed(() => natural.value.width > 0 && scale.value < 4);
 const canZoomOut = computed(() => natural.value.width > 0 && scale.value > minScale.value);
 const style = computed(() => natural.value.width ? {
@@ -58,7 +59,7 @@ function zoomAt(value: number, from: Point, to: Point = from) {
 function zoomIn() { zoomAt(scale.value * 1.5, { x: 0, y: 0 }); }
 function zoomOut() { zoomAt(scale.value / 1.5, { x: 0, y: 0 }); }
 function resetZoom() { zoom.value = null; offset.value = { x: 0, y: 0 }; }
-defineExpose({ zoomIn, zoomOut, resetZoom, scale, canZoomIn, canZoomOut, isZoomed });
+defineExpose({ zoomIn, zoomOut, resetZoom, scale, canZoomIn, canZoomOut, isZoomed, isEnlarged });
 
 function measure() {
   const el = stage.value;
@@ -133,7 +134,7 @@ function pointerDown(event: PointerEvent) {
   const point = position(event);
   if (!pointers.size) {
     firstPress = point;
-    suppressClick = isZoomed.value;
+    suppressClick = isEnlarged.value;
   } else suppressClick = true;
   pointers.set(event.pointerId, point);
   grabbing.value = true;
@@ -154,7 +155,7 @@ function pointerMove(event: PointerEvent) {
     const other = pointers.get(otherId)!;
     const oldDistance = distance(other, before);
     if (oldDistance > 0) zoomAt(scale.value * distance(other, now) / oldDistance, midpoint(other, before), midpoint(other, now));
-  } else if (scale.value > fit.value) {
+  } else if (isEnlarged.value) {
     pan(offset.value.x + now.x - before.x, offset.value.y + now.y - before.y);
   }
 }
@@ -165,7 +166,7 @@ function pointerUp(event: PointerEvent) {
   grabbing.value = pointers.size > 0;
 }
 function navigate(direction: -1 | 1) {
-  if (!isZoomed.value && (direction < 0 ? props.canPrevious : props.canNext)) emit("navigate", direction);
+  if (!isEnlarged.value && (direction < 0 ? props.canPrevious : props.canNext)) emit("navigate", direction);
 }
 function clickStage(event: MouseEvent) {
   if (event.button !== 0 || suppressClick) return;
@@ -174,7 +175,7 @@ function clickStage(event: MouseEvent) {
 </script>
 
 <template>
-  <div ref="stage" class="photo-stage" :class="{ enlarged: scale > fit, grabbing }" data-testid="photo-stage"
+  <div ref="stage" class="photo-stage" :class="{ enlarged: isEnlarged, grabbing }" data-testid="photo-stage"
     tabindex="0" role="region" :aria-label="t('imageDetails.view')" @wheel.prevent="wheel"
     @pointerdown="pointerDown" @pointermove="pointerMove" @pointerup="pointerUp"
     @pointercancel="pointerUp" @lostpointercapture="pointerUp" @click="clickStage">
@@ -182,7 +183,7 @@ function clickStage(event: MouseEvent) {
     <img v-else-if="url" :key="url" ref="image" data-testid="photo-image" :src="url" :alt="name"
       :style="style" :class="{ pending: !natural.width }" draggable="false" decoding="async"
       @load="loaded" @error="imageError($event.currentTarget as HTMLImageElement)" />
-    <template v-if="!isZoomed && (canPrevious || canNext)">
+    <template v-if="!isEnlarged && (canPrevious || canNext)">
       <button type="button" class="photo-step previous" data-testid="photo-previous" :disabled="!canPrevious"
         :aria-label="t('imageDetails.previous')" :title="t('imageDetails.previous')" @pointerdown.stop @click.stop="navigate(-1)">
         <ChevronLeft aria-hidden="true" :size="24" />

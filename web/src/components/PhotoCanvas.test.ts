@@ -50,7 +50,7 @@ describe("photo canvas", () => {
     wrapper.unmount();
   });
 
-  it("only navigates on stationary clicks at fit, respecting the ends of the gallery", async () => {
+  it("navigates on stationary clicks at fit and respects the ends of the gallery", async () => {
     const { wrapper, point } = await setup(false, true);
     expect(wrapper.get('[data-testid="photo-previous"]').attributes("disabled")).toBeDefined();
     await point("click", 10, 20);
@@ -101,13 +101,23 @@ describe("photo canvas", () => {
     expect(wrapper.vm.scale).toBeCloseTo(.01 / 3, 10);
     expect(wrapper.vm.isZoomed).toBe(true);
     expect(wrapper.vm.canZoomOut).toBe(false);
-    expect(wrapper.find('[data-testid="photo-next"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="photo-next"]').trigger("click");
+    await point("pointerdown", 100, 300);
+    await point("pointerup", 100, 300);
+    await point("click", 100, 300);
+    expect(wrapper.emitted("navigate")).toEqual([[1], [-1]]);
     await point("pointerdown", 700, 300);
     await point("pointermove", 740, 290);
     await point("pointerup", 740, 290);
     await point("click", 740, 290);
     expect(offset()).toEqual([0, 0]);
-    expect(wrapper.emitted("navigate")).toBeUndefined();
+    expect(wrapper.emitted("navigate")).toEqual([[1], [-1]]);
+    await wrapper.setProps({ canNext: false });
+    expect(wrapper.get('[data-testid="photo-next"]').attributes("disabled")).toBeDefined();
+    await point("pointerdown", 700, 300);
+    await point("pointerup", 700, 300);
+    await point("click", 700, 300);
+    expect(wrapper.emitted("navigate")).toHaveLength(2);
     wrapper.vm.resetZoom();
     await point("pointerdown", 200, 300, 1);
     await point("pointerdown", 600, 300, 2);

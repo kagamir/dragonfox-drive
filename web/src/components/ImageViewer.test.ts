@@ -120,13 +120,40 @@ describe("local photo preview", () => {
     for (let i = 0; i < 4; i++) await stage.trigger("keydown", { key: "-" });
     expect(percent.text()).toBe(minimum);
     await stage.trigger("keydown", { key: "ArrowLeft" });
-    expect(wrapper.emitted("navigate")).toBeUndefined();
-    await wrapper.get('[data-testid="photo-fit"]').trigger("click");
+    expect(wrapper.emitted("navigate")).toEqual([[-1]]);
+    const reset = wrapper.get('[data-testid="photo-fit"]');
+    expect(reset.attributes("disabled")).toBeUndefined();
+    await reset.trigger("click");
     expect(percent.text()).toBe(fit);
     wrapper.unmount();
   });
 
-  it("allows keyboard navigation at fit, locks it while zoomed or loading, and restores it with 0", async () => {
+  it("checks the actual scale even when wheel zoom still displays the fit percentage", async () => {
+    const wrapper = setup();
+    const stage = wrapper.get('[data-testid="photo-stage"]');
+    Object.defineProperties(stage.element, { clientWidth: { value: 500 }, clientHeight: { value: 500 } });
+    const img = wrapper.get("img");
+    Object.defineProperties(img.element, { naturalWidth: { value: 1000 }, naturalHeight: { value: 1000 } });
+    await img.trigger("load");
+    const wheel = async (deltaY: number) => {
+      const event = Object.assign(new WheelEvent("wheel", { deltaY, cancelable: true }), { clientX: 250, clientY: 250 });
+      stage.element.dispatchEvent(event);
+      await wrapper.vm.$nextTick();
+    };
+    // These small deltas cross fit without changing the displayed whole percent.
+    await wheel(-1);
+    expect(wrapper.get('[data-testid="photo-zoom"]').text()).toBe("50%");
+    expect(wrapper.find('[data-testid="photo-next"]').exists()).toBe(false);
+    await stage.trigger("keydown", { key: "ArrowRight" });
+    expect(wrapper.emitted("navigate")).toBeUndefined();
+    await wheel(2);
+    expect(wrapper.get('[data-testid="photo-zoom"]').text()).toBe("50%");
+    await wrapper.get('[data-testid="photo-next"]').trigger("click");
+    expect(wrapper.emitted("navigate")).toEqual([[1]]);
+    wrapper.unmount();
+  });
+
+  it("allows keyboard navigation at fit, locks it above fit or while loading, and restores it with 0", async () => {
     const wrapper = setup();
     const stage = wrapper.get('[data-testid="photo-stage"]');
     Object.defineProperties(stage.element, { clientWidth: { value: 500 }, clientHeight: { value: 400 } });
