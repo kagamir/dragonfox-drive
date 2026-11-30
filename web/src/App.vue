@@ -5,7 +5,7 @@ import { storeToRefs } from "pinia";
 import { useAuthStore } from "@/stores/auth";
 import { useConfigStore } from "@/stores/config";
 import { useRouter } from "vue-router";
-import { didStoredSessionChange } from "@/api/client";
+import { didStoredSessionChange, nextRenewalDelay } from "@/api/client";
 import { useToast } from "@/composables/useToast";
 import { useIntegrityStore } from "@/stores/integrity";
 import DfToastContainer from "@/components/ui/DfToastContainer.vue";
@@ -25,10 +25,18 @@ watch(firstPin, (v) => {
 });
 
 const router = useRouter();
-let renewalTimer: number;
+let renewalTimer: number | undefined;
+
+function scheduleRenewal() {
+  window.clearTimeout(renewalTimer);
+  const delay = nextRenewalDelay();
+  if (delay !== null) renewalTimer = window.setTimeout(resumeSession, delay);
+}
+
 async function resumeSession() {
   const wasAuthenticated = auth.isAuthenticated;
   await auth.renewWhileVisible();
+  scheduleRenewal();
   const route = router.currentRoute.value;
   if (!wasAuthenticated && auth.isAuthenticated && route.name === "login") {
     await router.replace(typeof route.query.redirect === "string" ? route.query.redirect : "/drive");
@@ -45,8 +53,10 @@ watch(() => auth.isAuthenticated, (active) => {
   }
 });
 
+watch(() => [auth.isRestoring, auth.isAuthenticated], scheduleRenewal);
+
 onMounted(() => {
-  renewalTimer = window.setInterval(resumeSession, 60_000);
+  scheduleRenewal();
   document.addEventListener("visibilitychange", resumeSession);
   window.addEventListener("online", resumeSession);
   window.addEventListener("pageshow", resumeSession);
@@ -54,7 +64,7 @@ onMounted(() => {
   void config.load();
 });
 onUnmounted(() => {
-  window.clearInterval(renewalTimer);
+  window.clearTimeout(renewalTimer);
   document.removeEventListener("visibilitychange", resumeSession);
   window.removeEventListener("online", resumeSession);
   window.removeEventListener("pageshow", resumeSession);

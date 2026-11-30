@@ -127,7 +127,7 @@ impl Default for JwtSettings {
             // Overwritten by `Settings::load()` with a freshly generated random
             // value; `Default` only seeds tests, which set their own secret.
             secret: String::new(),
-            access_ttl_seconds: 900,
+            access_ttl_seconds: 28_800,
             refresh_ttl_seconds: 2_592_000,
         }
     }
@@ -211,7 +211,7 @@ mod tests {
         assert!(s.server.trusted_proxies.is_empty());
         assert_eq!(s.storage.data_dir, std::path::PathBuf::from("./data"));
         assert_eq!(s.database.url, "sqlite://./data/dragonfox.db?mode=rwc");
-        assert_eq!(s.jwt.access_ttl_seconds, 900);
+        assert_eq!(s.jwt.access_ttl_seconds, 28_800);
         assert_eq!(s.jwt.refresh_ttl_seconds, 2_592_000);
         assert_eq!(s.limits.max_file_bytes, 100 * 1024 * 1024 * 1024);
         assert_eq!(s.limits.max_chunk_bytes, 8 * 1024 * 1024);

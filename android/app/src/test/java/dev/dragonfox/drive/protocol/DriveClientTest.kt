@@ -12,6 +12,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.attribute.BasicFileAttributes
 import java.time.Instant
+import java.util.Base64
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -72,8 +73,8 @@ class DriveClientTest {
                 "/api/auth/refresh" -> {
                     val count = refreshes.incrementAndGet()
                     val credential = JSONObject(request.body.readUtf8()).getString("refresh_token")
-                    assertEquals(if (count == 1) "refresh" else "next-year", credential)
-                    reply(200, """{"access_token":"active-$count","refresh_token":"next-year","expires_in":900}""")
+                    assertEquals(if (count == 1) "refresh" else "successor", credential)
+                    reply(200, """{"access_token":"active-$count","refresh_token":"successor","expires_in":900}""")
                 }
                 "/api/files" -> {
                     assertEquals("Bearer active-2", request.getHeader("Authorization"))
@@ -87,13 +88,75 @@ class DriveClientTest {
             assertTrue(client.renewIfDue() in 1..810_000L)
             client.renewIfDue()
             assertEquals(1, refreshes.get())
-            assertEquals("next-year", saved.get().refreshToken)
+            assertEquals("successor", saved.get().refreshToken)
             assertEquals(previous.pendingUploads, saved.get().pendingUploads)
 
             val restarted = DriveClient(saved.get(), saved::set)
             restarted.renewIfDue()
             assertTrue(restarted.listFiles().isEmpty())
             assertEquals(2, refreshes.get())
+        }
+    }
+
+    @Test fun finalAccessWaitsUntilTheFixedDeadlineAndOfflineExpirySurvivesRestart() {
+        val day = 86_400L
+        val login = 1_800_000_000L
+        var elapsed = 0L
+        var wall = 500_000L // Intentionally unrelated to server time.
+        val clock = SessionClock(12, { elapsed }, { wall })
+        val calls = AtomicInteger()
+        val saved = AtomicReference<DriveSession>()
+        withServer({ request ->
+            assertEquals("/api/auth/refresh", request.path)
+            val now = login + elapsed / 1000
+            val ttl = minOf(8 * 3600L, login + 30 * day - now)
+            val payload = Base64.getUrlEncoder().withoutPadding().encodeToString("""{"exp":${now + ttl}}""".toByteArray())
+            val count = calls.incrementAndGet()
+            reply(200, """{"access_token":"head.$payload.signature","refresh_token":"rt$count","expires_in":$ttl,"session_expires_at":${login + 30 * day}}""")
+        }) { base ->
+            val client = DriveClient(session(base), clock, saved::set)
+            assertEquals(8 * 3600 * 900L, client.renewIfDue())
+            assertEquals(30 * day * 1000, client.sessionRemainingMillis())
+            elapsed = (30 * day - 3600) * 1000
+            wall += 90 * day * 1000 // Clock changes cannot expire a session on the same boot.
+            assertEquals(3600_000L, client.renewIfDue())
+            elapsed += 3599_000L
+            assertEquals(1000L, client.renewIfDue())
+            elapsed += 1000
+            val restarted = DriveClient(saved.get(), clock, saved::set)
+            assertTrue(restarted.expired)
+            for (operation in listOf<() -> Unit>({ restarted.renewIfDue() }, { restarted.listFiles() })) {
+                try {
+                    operation()
+                    fail("past-deadline requests must stop locally, including offline")
+                } catch (e: StatusException) {
+                    assertEquals(401, e.status)
+                }
+            }
+            val rebooted = DriveClient(saved.get(), SessionClock(13, { 0L }, { saved.get().deadline!!.wallMillis })) {}
+            assertTrue(rebooted.expired)
+            assertEquals(2, calls.get())
+        }
+    }
+
+    @Test fun rejectedRefreshStopsForegroundAndBackgroundRequestsOnLegacySessions() {
+        val calls = AtomicInteger()
+        withServer({ request ->
+            assertEquals("/api/auth/refresh", request.path)
+            calls.incrementAndGet()
+            reply(401, "{}")
+        }) { base ->
+            val client = DriveClient(session(base)) {}
+            for (operation in listOf<() -> Unit>({ client.renewIfDue() }, { client.listFiles() }, { client.renewIfDue() })) {
+                try {
+                    operation()
+                    fail("expired session should require sign-in")
+                } catch (e: StatusException) {
+                    assertEquals(401, e.status)
+                }
+            }
+            assertTrue(client.expired)
+            assertEquals(1, calls.get())
         }
     }
 
@@ -152,6 +215,7 @@ class DriveClientTest {
                 assertEquals(503, e.status)
             }
             assertEquals("refresh", client.session.refreshToken)
+            assertTrue(!client.expired)
             assertEquals(0, saves.get())
             client.renewIfDue()
             assertEquals("replacement", client.session.refreshToken)

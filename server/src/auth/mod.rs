@@ -10,7 +10,7 @@ use axum::{
     extract::{FromRequestParts, State},
     http::{header::USER_AGENT, request::Parts, HeaderMap},
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use rand::{rngs::OsRng, RngCore};
@@ -42,6 +42,7 @@ pub struct TokenPair {
     pub access_token: String,
     pub refresh_token: String,
     pub expires_in: i64,
+    pub session_expires_at: i64,
 }
 
 pub type AuthResult<T> = Result<T, ApiError>;
@@ -50,12 +51,12 @@ fn issue_access_token(
     state: &AppState,
     user_id: &str,
     device_id: &str,
-    now: DateTime<Utc>,
+    expires_at: i64,
 ) -> AuthResult<String> {
     let claims = AccessClaims {
         sub: user_id.to_owned(),
         dev: device_id.to_owned(),
-        exp: (now + Duration::seconds(state.settings.jwt.access_ttl_seconds)).timestamp(),
+        exp: expires_at,
         token_use: TokenUse::Access,
         jti: uuid::Uuid::new_v4().to_string(),
     };
@@ -66,25 +67,20 @@ fn issue_access_token(
 
 pub fn verify_access_token(state: &AppState, token: &str) -> AuthResult<AccessClaims> {
     let decoding = DecodingKey::from_secret(state.settings.jwt.secret.as_bytes());
-    let data = decode::<AccessClaims>(token, &decoding, &Validation::default())
+    let mut validation = Validation::default();
+    validation.leeway = 0;
+    let data = decode::<AccessClaims>(token, &decoding, &validation)
         .map_err(|_| ApiError::Unauthorized)?;
+    if data.claims.exp <= Utc::now().timestamp() {
+        return Err(ApiError::Unauthorized);
+    }
     Ok(data.claims)
 }
 
-const GENERATION_LIFETIME: Duration = Duration::days(365);
-
-struct RefreshGeneration {
+struct RefreshGrant {
     id: String,
     started_at: i64,
-}
-
-impl RefreshGeneration {
-    fn new(now: DateTime<Utc>) -> Self {
-        Self {
-            id: uuid::Uuid::new_v4().to_string(),
-            started_at: now.timestamp(),
-        }
-    }
+    expires_at: i64,
 }
 
 struct RefreshExchange {
@@ -123,14 +119,23 @@ fn issue_pair(
     state: &AppState,
     user_id: &str,
     device_id: &str,
-    generation_id: &str,
+    grant_id: &str,
     secret: &str,
+    session_expires_at: i64,
     now: DateTime<Utc>,
 ) -> AuthResult<TokenPair> {
+    let expires_at = session_expires_at.min(
+        now.timestamp()
+            .saturating_add(state.settings.jwt.access_ttl_seconds),
+    );
+    if expires_at <= now.timestamp() {
+        return Err(ApiError::Unauthorized);
+    }
     Ok(TokenPair {
-        access_token: issue_access_token(state, user_id, device_id, now)?,
-        refresh_token: format!("{generation_id}.{secret}"),
-        expires_in: state.settings.jwt.access_ttl_seconds,
+        access_token: issue_access_token(state, user_id, device_id, expires_at)?,
+        refresh_token: format!("{grant_id}.{secret}"),
+        expires_in: expires_at - now.timestamp(),
+        session_expires_at,
     })
 }
 
@@ -139,7 +144,7 @@ async fn store_grant(
     conn: &mut SqliteConnection,
     user_id: &str,
     device_id: &str,
-    generation: RefreshGeneration,
+    grant: RefreshGrant,
     previous: Option<(&RefreshExchange, i64)>,
     now: DateTime<Utc>,
 ) -> AuthResult<TokenPair> {
@@ -155,18 +160,25 @@ async fn store_grant(
             (hex::encode(bytes), None, None)
         }
     };
-    let pair = issue_pair(state, user_id, device_id, &generation.id, &secret, now)?;
-    let expires_at = now + Duration::seconds(state.settings.jwt.refresh_ttl_seconds);
+    let pair = issue_pair(
+        state,
+        user_id,
+        device_id,
+        &grant.id,
+        &secret,
+        grant.expires_at,
+        now,
+    )?;
     sqlx::query(
         "INSERT INTO refresh_tokens (id, user_id, device_id, token_hash, expires_at, created_at, \
-         previous_exchange_hash, previous_expires_at) VALUES (?, ?, ?, ?, ?, datetime(?, 'unixepoch'), ?, ?)",
+         previous_exchange_hash, previous_expires_at) VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', ?, 'unixepoch'), datetime(?, 'unixepoch'), ?, ?)",
     )
-    .bind(generation.id)
+    .bind(grant.id)
     .bind(user_id)
     .bind(device_id)
     .bind(crate::crypto::hash_refresh_token(&pair.refresh_token))
-    .bind(expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-    .bind(generation.started_at)
+    .bind(grant.expires_at)
+    .bind(grant.started_at)
     .bind(previous_hash)
     .bind(previous_expiry)
     .execute(conn)
@@ -180,17 +192,21 @@ pub async fn start_session(
     user_id: &str,
     device_id: &str,
 ) -> AuthResult<TokenPair> {
-    let now = Utc::now();
-    store_grant(
-        state,
-        conn,
-        user_id,
-        device_id,
-        RefreshGeneration::new(now),
-        None,
-        now,
+    let (started_at, expires_at): (i64, i64) = sqlx::query_as(
+        "UPDATE devices SET session_expires_at = COALESCE(session_expires_at, unixepoch(created_at) + ?) \
+         WHERE id = ? AND user_id = ? RETURNING unixepoch(created_at), session_expires_at",
     )
-    .await
+    .bind(state.settings.jwt.refresh_ttl_seconds)
+    .bind(device_id)
+    .bind(user_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let grant = RefreshGrant {
+        id: uuid::Uuid::new_v4().to_string(),
+        started_at,
+        expires_at,
+    };
+    store_grant(state, conn, user_id, device_id, grant, None, Utc::now()).await
 }
 
 pub async fn renew_session(
@@ -218,26 +234,27 @@ pub async fn renew_session(
     .await?;
 
     let pair = if let Some((id, started_at, user_id, device_id, expiry)) = active {
-        record_activity(&mut tx, &user_id, &device_id, headers, ip).await?;
-        let generation = if now.timestamp() - started_at >= GENERATION_LIFETIME.num_seconds() {
-            RefreshGeneration::new(now)
-        } else {
-            RefreshGeneration { id, started_at }
+        let deadline = record_activity(&mut tx, &user_id, &device_id, headers, ip, now).await?;
+        // Preserve a shorter expiry already imposed by an older server.
+        let grant = RefreshGrant {
+            id,
+            started_at,
+            expires_at: expiry.min(deadline),
         };
         store_grant(
             state,
             &mut tx,
             &user_id,
             &device_id,
-            generation,
+            grant,
             exchange.as_ref().map(|request| (request, expiry)),
             now,
         )
         .await?
     } else {
         let exchange = exchange.ok_or(ApiError::Unauthorized)?;
-        let (id, user_id, device_id): (String, String, String) = sqlx::query_as(
-            "SELECT id, user_id, device_id FROM refresh_tokens \
+        let (id, user_id, device_id, expiry): (String, String, String, i64) = sqlx::query_as(
+            "SELECT id, user_id, device_id, unixepoch(expires_at) FROM refresh_tokens \
              WHERE previous_exchange_hash = ? AND previous_expires_at > ? \
              AND unixepoch(expires_at) > ? AND revoked_at IS NULL AND device_id IS NOT NULL",
         )
@@ -247,7 +264,7 @@ pub async fn renew_session(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(ApiError::Unauthorized)?;
-        record_activity(&mut tx, &user_id, &device_id, headers, ip).await?;
+        let deadline = record_activity(&mut tx, &user_id, &device_id, headers, ip, now).await?;
         // Return the same successor without resetting its issuance or expiry.
         issue_pair(
             state,
@@ -255,6 +272,7 @@ pub async fn renew_session(
             &device_id,
             &id,
             &exchange.successor_secret,
+            expiry.min(deadline),
             now,
         )?
     };
@@ -270,18 +288,20 @@ async fn record_activity(
     device_id: &str,
     headers: &HeaderMap,
     ip: ClientIp,
-) -> AuthResult<()> {
+    now: DateTime<Utc>,
+) -> AuthResult<i64> {
     let observed_ip = ip.0.map(|address| address.to_string());
     let app_name = headers
         .get(USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .and_then(native_android_name);
-    let (name, stored_ip, due): (String, Option<String>, bool) = sqlx::query_as(
-        "SELECT name, ip_address, COALESCE(unixepoch(last_seen_at) <= unixepoch('now') - 60, 1) \
-         FROM devices WHERE id = ? AND user_id = ?",
+    let (name, stored_ip, due, deadline): (String, Option<String>, bool, i64) = sqlx::query_as(
+        "SELECT name, ip_address, COALESCE(unixepoch(last_seen_at) <= unixepoch('now') - 60, 1), session_expires_at \
+         FROM devices WHERE id = ? AND user_id = ? AND session_expires_at > ?",
     )
     .bind(device_id)
     .bind(user_id)
+    .bind(now.timestamp())
     .fetch_optional(&mut *conn)
     .await?
     .ok_or(ApiError::Unauthorized)?;
@@ -302,7 +322,7 @@ async fn record_activity(
         .execute(conn)
         .await;
     }
-    Ok(())
+    Ok(deadline)
 }
 
 /// Extractor that authenticates a request via `Authorization: Bearer <jwt>`.
@@ -341,6 +361,7 @@ impl FromRequestParts<AppState> for AuthUser {
             &device_id,
             &parts.headers,
             ClientIp::from_parts(parts, state),
+            Utc::now(),
         )
         .await?;
         Ok(AuthUser {
@@ -357,6 +378,7 @@ fn _state_used(_: State<AppState>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration;
     use crate::config::Settings;
     use crate::db;
     use crate::state::AppState;
@@ -374,7 +396,7 @@ mod tests {
     #[tokio::test]
     async fn issue_and_verify_round_trip() {
         let state = test_state().await;
-        let access_token = issue_access_token(&state, "user-1", "dev-1", Utc::now()).unwrap();
+        let access_token = issue_access_token(&state, "user-1", "dev-1", Utc::now().timestamp() + 300).unwrap();
         let claims = verify_access_token(&state, &access_token).unwrap();
         assert_eq!(claims.sub, "user-1");
         assert_eq!(claims.dev, "dev-1");
@@ -383,7 +405,7 @@ mod tests {
     #[tokio::test]
     async fn verify_rejects_token_signed_with_a_different_secret() {
         let state = test_state().await;
-        let access_token = issue_access_token(&state, "u", "dev", Utc::now()).unwrap();
+        let access_token = issue_access_token(&state, "u", "dev", Utc::now().timestamp() + 300).unwrap();
         let mut other_state = test_state().await;
         Arc::get_mut(&mut other_state.settings)
             .unwrap()
@@ -407,19 +429,13 @@ mod tests {
     #[tokio::test]
     async fn verify_rejects_expired_token() {
         let state = test_state().await;
-        let expired = AccessClaims {
-            sub: "u".into(),
-            dev: "dev".into(),
-            exp: (Utc::now() - Duration::seconds(300)).timestamp(),
-            token_use: TokenUse::Access,
-            jti: "expired-jti".into(),
-        };
-        let encoding = EncodingKey::from_secret(b"test-secret");
-        let token = encode(&Header::default(), &expired, &encoding).unwrap();
-        assert!(matches!(
-            verify_access_token(&state, &token),
-            Err(ApiError::Unauthorized)
-        ));
+        for expiry in [Utc::now().timestamp() - 1, Utc::now().timestamp()] {
+            let token = issue_access_token(&state, "u", "dev", expiry).unwrap();
+            assert!(matches!(
+                verify_access_token(&state, &token),
+                Err(ApiError::Unauthorized)
+            ));
+        }
     }
 
     #[tokio::test]
@@ -479,7 +495,8 @@ mod tests {
         seed_user(&state, "owner").await;
         sqlx::query("INSERT INTO devices (id, user_id, name) VALUES ('phone','owner','Unknown browser · Android')")
             .execute(&state.db).await.unwrap();
-        let access_token = issue_access_token(&state, "owner", "phone", Utc::now()).unwrap();
+        db::initialize_session_deadlines(&state.db, state.settings.jwt.refresh_ttl_seconds).await.unwrap();
+        let access_token = issue_access_token(&state, "owner", "phone", Utc::now().timestamp() + 300).unwrap();
         for remote in ["192.0.2.2:1234", "[2001:db8::42]:1234"] {
             let req = Request::builder()
                 .extension(ConnectInfo(remote.parse::<SocketAddr>().unwrap()))
@@ -529,9 +546,10 @@ mod tests {
 
     /// Insert a device row.
     async fn seed_device(state: &AppState, device_id: &str, user_id: &str) {
-        sqlx::query("INSERT INTO devices (id, user_id, name) VALUES (?, ?, 'Test')")
+        sqlx::query("INSERT INTO devices (id, user_id, name, session_expires_at) VALUES (?, ?, 'Test', unixepoch() + ?)")
             .bind(device_id)
             .bind(user_id)
+            .bind(state.settings.jwt.refresh_ttl_seconds)
             .execute(&state.db)
             .await
             .unwrap();
@@ -551,7 +569,7 @@ mod tests {
         let (state, _dir) = test_state_with_db().await;
         seed_user(&state, "u1").await;
         seed_device(&state, "dev-1", "u1").await;
-        let access_token = issue_access_token(&state, "u1", "dev-1", Utc::now()).unwrap();
+        let access_token = issue_access_token(&state, "u1", "dev-1", Utc::now().timestamp() + 300).unwrap();
         delete_device(&state, "dev-1").await;
 
         let req = Request::builder()
@@ -570,7 +588,7 @@ mod tests {
         let (state, _dir) = test_state_with_db().await;
         seed_user(&state, "u1").await;
         // No device row for "ghost-device".
-        let access_token = issue_access_token(&state, "u1", "ghost-device", Utc::now()).unwrap();
+        let access_token = issue_access_token(&state, "u1", "ghost-device", Utc::now().timestamp() + 300).unwrap();
         let req = Request::builder()
             .header("authorization", format!("Bearer {}", access_token))
             .body::<String>(String::new())
@@ -587,7 +605,7 @@ mod tests {
         let (state, _dir) = test_state_with_db().await;
         seed_user(&state, "u1").await;
         seed_device(&state, "dev-1", "u1").await;
-        let access_token = issue_access_token(&state, "u1", "dev-1", Utc::now()).unwrap();
+        let access_token = issue_access_token(&state, "u1", "dev-1", Utc::now().timestamp() + 300).unwrap();
 
         let req = Request::builder()
             .header("authorization", format!("Bearer {}", access_token))
@@ -601,19 +619,12 @@ mod tests {
 
     async fn seed_grant(state: &AppState, start: DateTime<Utc>) -> TokenPair {
         seed_user(state, "owner").await;
-        seed_device(state, "phone", "owner").await;
+        sqlx::query("INSERT INTO devices (id, user_id, name, created_at) VALUES ('phone', 'owner', 'Test', datetime(?, 'unixepoch'))")
+            .bind(start.timestamp()).execute(&state.db).await.unwrap();
         let mut conn = state.db.acquire().await.unwrap();
-        store_grant(
-            state,
-            &mut conn,
-            "owner",
-            "phone",
-            RefreshGeneration::new(start),
-            None,
-            start,
-        )
-        .await
-        .unwrap()
+        start_session(state, &mut conn, "owner", "phone")
+            .await
+            .unwrap()
     }
 
     async fn exchange(state: &AppState, token: &str, now: DateTime<Utc>) -> AuthResult<TokenPair> {
@@ -621,48 +632,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_session_extends_idle_deadline_and_rolls_over_at_one_year() {
+    async fn refresh_keeps_the_login_deadline_and_caps_the_final_access_token() {
         let (state, _dir) = test_state_with_db().await;
         let start = Utc::now();
         let mut pair = seed_grant(&state, start).await;
-        let first_generation = pair.refresh_token.split_once('.').unwrap().0.to_owned();
-        for days in (28..365).step_by(28).chain([365, 393]) {
-            let now = start + Duration::days(days);
+        let deadline = start + Duration::days(30);
+        assert_eq!(pair.expires_in, 8 * 3600);
+        assert_eq!(pair.session_expires_at, deadline.timestamp());
+        for when in [
+            start + Duration::days(1),
+            start + Duration::days(29),
+            deadline - Duration::seconds(1),
+        ] {
             let previous = pair.refresh_token;
-            pair = exchange(&state, &previous, now).await.unwrap();
+            pair = exchange(&state, &previous, when).await.unwrap();
+            let expected_ttl = (8 * 3600).min((deadline - when).num_seconds());
+            assert_eq!(pair.expires_in, expected_ttl);
+            assert_eq!(pair.session_expires_at, deadline.timestamp());
+            let claims = verify_access_token(&state, &pair.access_token).unwrap();
+            assert_eq!(claims.exp, when.timestamp() + expected_ttl);
             assert!(matches!(
-                exchange(&state, &previous, now).await,
+                exchange(&state, &previous, when).await,
                 Err(ApiError::Unauthorized)
             ));
-            let (generation, issued, expires): (String, i64, i64) = sqlx::query_as(
-                "SELECT id, unixepoch(created_at), unixepoch(expires_at) FROM refresh_tokens",
-            )
+        }
+        let expiry: i64 = sqlx::query_scalar("SELECT unixepoch(expires_at) FROM refresh_tokens")
             .fetch_one(&state.db)
             .await
             .unwrap();
-            assert_eq!(pair.refresh_token.split_once('.').unwrap().0, generation);
-            assert_eq!(generation == first_generation, days < 365);
-            let anniversary = if days < 365 {
-                start
-            } else {
-                start + Duration::days(365)
-            };
-            assert_eq!(issued, anniversary.timestamp());
-            assert_eq!(expires, (now + Duration::days(30)).timestamp());
-        }
+        assert_eq!(expiry, deadline.timestamp());
+        assert!(matches!(
+            exchange(&state, &pair.refresh_token, deadline).await,
+            Err(ApiError::Unauthorized)
+        ));
     }
 
     #[tokio::test]
-    async fn idle_deadline_expires_even_at_a_generation_boundary() {
+    async fn previous_rolling_session_cannot_outlive_the_device_login_on_upgrade() {
         let (state, _dir) = test_state_with_db().await;
-        let start = Utc::now();
-        let pair = seed_grant(&state, start).await;
-        for days in [30, 365] {
-            assert!(matches!(
-                exchange(&state, &pair.refresh_token, start + Duration::days(days)).await,
-                Err(ApiError::Unauthorized)
-            ));
-        }
+        let now = Utc::now();
+        let old = seed_grant(&state, now).await;
+        let current = exchange_with_id(&state, &old.refresh_token, ROTATION_ID, now)
+            .await
+            .unwrap();
+        // Simulate an old device whose renewable grant and retry receipt are both recent.
+        sqlx::query(
+            "UPDATE devices SET created_at = datetime(?, 'unixepoch'), session_expires_at = NULL",
+        )
+        .bind((now - Duration::days(31)).timestamp())
+        .execute(&state.db)
+        .await
+        .unwrap();
+        db::initialize_session_deadlines(&state.db, Duration::days(30).num_seconds())
+            .await
+            .unwrap();
+        db::initialize_session_deadlines(&state.db, Duration::days(60).num_seconds())
+            .await
+            .unwrap();
+        assert!(matches!(
+            exchange(&state, &current.refresh_token, now).await,
+            Err(ApiError::Unauthorized)
+        ));
+        assert!(matches!(
+            exchange_with_id(&state, &old.refresh_token, ROTATION_ID, now).await,
+            Err(ApiError::Unauthorized)
+        ));
+        let req = Request::builder()
+            .header("authorization", format!("Bearer {}", current.access_token))
+            .body(())
+            .unwrap();
+        let (mut parts, _) = req.into_parts();
+        assert!(matches!(
+            AuthUser::from_request_parts(&mut parts, &state).await,
+            Err(ApiError::Unauthorized)
+        ));
     }
 
     #[tokio::test]
@@ -709,15 +752,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lost_anniversary_response_recovers_exact_successor_without_extending_expiry() {
+    async fn lost_response_recovers_exact_successor_without_extending_expiry() {
         let (mut state, _dir) = test_state_with_db().await;
         let now = Utc::now();
         let original = seed_grant(&state, now).await;
-        sqlx::query("UPDATE refresh_tokens SET created_at = datetime(?, 'unixepoch')")
-            .bind((now - Duration::days(365)).timestamp())
-            .execute(&state.db)
-            .await
-            .unwrap();
         let old = &original.refresh_token;
         let (first, duplicate) = tokio::join!(
             exchange_with_id(&state, old, ROTATION_ID, now),
@@ -725,10 +763,7 @@ mod tests {
         );
         let current = first.unwrap().refresh_token;
         assert_eq!(duplicate.unwrap().refresh_token, current);
-        assert_ne!(
-            old.split_once('.').unwrap().0,
-            current.split_once('.').unwrap().0
-        );
+        assert_ne!(old, &current);
 
         Arc::get_mut(&mut state.settings).unwrap().jwt.secret = "restarted".into();
         let later = now + Duration::days(2);
@@ -768,7 +803,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_stops_at_the_original_idle_deadline() {
+    async fn recovery_and_successor_expire_at_the_same_fixed_deadline() {
         let (state, _dir) = test_state_with_db().await;
         let now = Utc::now();
         let original = seed_grant(&state, now).await;
@@ -787,13 +822,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(current.refresh_token, recovered.refresh_token);
+        assert_eq!(recovered.expires_in, 1);
+        assert_eq!(
+            verify_access_token(&state, &recovered.access_token)
+                .unwrap()
+                .exp,
+            deadline.timestamp()
+        );
         assert!(matches!(
             exchange_with_id(&state, old, ROTATION_ID, deadline).await,
             Err(ApiError::Unauthorized)
         ));
-        exchange(&state, &current.refresh_token, deadline)
-            .await
-            .unwrap();
+        assert!(matches!(
+            exchange(&state, &current.refresh_token, deadline).await,
+            Err(ApiError::Unauthorized)
+        ));
         assert!(matches!(
             exchange_with_id(&state, &current.refresh_token, DIFFERENT_ID, deadline).await,
             Err(ApiError::Unauthorized)

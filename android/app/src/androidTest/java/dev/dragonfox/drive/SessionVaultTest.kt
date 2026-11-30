@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.dragonfox.drive.protocol.DriveSession
+import dev.dragonfox.drive.protocol.SessionDeadline
 import dev.dragonfox.drive.ui.LoginHint
 import dev.dragonfox.drive.ui.SessionVault
 import org.junit.Assert.assertEquals
@@ -35,6 +36,7 @@ class SessionVaultTest {
             assertEquals(session.masterKey, restored.masterKey)
             assertEquals(session.refreshToken, restored.refreshToken)
             assertEquals(session.rotationId, restored.rotationId)
+            assertNull(restored.deadline)
             assertEquals(session.server, restored.server)
             vault.clear()
             assertNull(SessionVault(context).read())
@@ -45,8 +47,10 @@ class SessionVaultTest {
             }
 
             val next = DriveSession("https://second.example.org", "second-id", "second-user",
-                "second-key", "second-access", "second-refresh")
+                "second-key", "second-access", "second-refresh",
+                deadline = SessionDeadline(wallMillis = 1_800_000_000_000L, elapsedMillis = 850_000L, bootCount = 3))
             vault.save(next)
+            assertEquals(next.deadline, SessionVault(context).read()!!.deadline)
             vault.clear()
             assertEquals(LoginHint(next.server, next.username), SessionVault(context).lastLogin())
         } finally {

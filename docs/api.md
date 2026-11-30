@@ -34,7 +34,8 @@ Response `200`:
   "tokens": {
     "access_token": "<jwt>",
     "refresh_token": "<refresh credential>",
-    "expires_in": 900
+    "expires_in": 28800,
+    "session_expires_at": 1800000000
   }
 }
 ```
@@ -80,18 +81,22 @@ the previous token. Clients should serialize refreshes for a device session.
 To recover a lost response, generate a random 16-byte `rotation_id` and save it
 with the current refresh token before sending the request. Retrying the same
 pair returns the same successor refresh token while it is still unused and the
-original renewal window is open. A retry leaves the idle deadline unchanged.
-Use a fresh rotation ID for the successor. Older clients may omit
-`rotation_id` and exchange each refresh token once.
+session remains valid. Use a fresh rotation ID for the successor. Older clients
+may omit `rotation_id` and exchange each refresh token once.
 
-By default, an access token lasts 15 minutes. A login or successful refresh
-starts a 30-day window to renew the session. After 30 days without a successful
-refresh the server returns `401` and the user must sign in again. For a session
-that stays active, the first successful refresh at or after its 365-day
-anniversary starts a new credential generation on the same device. The client
-receives it through the usual token exchange, without a password prompt.
-Restarting the server invalidates its access tokens. An unexpired refresh
-credential can still restore the session.
+A password login or registration starts a device session with a fixed deadline
+of **30 days** by default. An access token is valid for up to **8 hours**.
+Refreshing issues a new access token and rotates the refresh token, both with
+the original session deadline as their upper bound. For example, refreshing
+two hours before that deadline gives the device two hours of access.
+`expires_in` is the access token's remaining lifetime in seconds.
+`session_expires_at` is the device session's absolute deadline in Unix seconds.
+
+At the deadline both authenticated requests and refresh attempts return `401`,
+even for a device that has stayed active. On upgrade, existing sessions keep
+their original sign-in date, so a device last signed in more than 30 days ago
+may immediately require a password. Signing in starts a new 30-day period. Restarting the server invalidates its access tokens. A
+refresh credential can restore the session until its original deadline.
 
 ### `POST /api/auth/logout`
 
@@ -133,8 +138,8 @@ All `/api/devices*` endpoints require `Authorization: Bearer <access_token>`.
 
 ### `GET /api/devices`
 
-Lists every device owned by the caller, ordered by `created_at DESC` (active
-devices only — revoked devices are hard-deleted and never appear). The client
+Lists the caller's active device sessions in descending order of creation time.
+A session disappears from the list when it expires or the device is revoked. The client
 identifies the "current" device by comparing `id` to the `device_id` returned
 from its last login/register (persisted in IndexedDB).
 

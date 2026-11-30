@@ -1,8 +1,11 @@
 package dev.dragonfox.drive.background
 
 import android.content.Context
+import android.os.SystemClock
+import android.provider.Settings
 import dev.dragonfox.drive.protocol.DriveClient
 import dev.dragonfox.drive.protocol.DriveSession
+import dev.dragonfox.drive.protocol.SessionClock
 import dev.dragonfox.drive.protocol.StatusException
 import dev.dragonfox.drive.sync.SyncEngine
 import dev.dragonfox.drive.transfer.ManualTransfers
@@ -18,7 +21,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -51,6 +53,8 @@ internal class TransferRuntime private constructor(private val app: Context) {
     }
 
     private val vault = SessionVault(app)
+    private val clock = SessionClock(Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, -1),
+        SystemClock::elapsedRealtime)
     private val sessionLock = Any()
     private val lifecycle = Mutex()
     private var generation = 0L
@@ -77,7 +81,10 @@ internal class TransferRuntime private constructor(private val app: Context) {
     fun setVisible(owner: Any, visible: Boolean) {
         if (visible) visibleOwners.add(owner) else visibleOwners.remove(owner)
         this.visible.value = visibleOwners.isNotEmpty()
-        session.value?.engine?.setVisible(this.visible.value)
+        session.value?.let { active ->
+            if (active.client.expired) signOut(active.client, expired = true)
+            else active.engine.setVisible(this.visible.value)
+        }
     }
 
     private fun attach(client: DriveClient): AccountTransfers {
@@ -121,7 +128,7 @@ internal class TransferRuntime private constructor(private val app: Context) {
                             signOut(client, expired = true)
                             return@collectLatest
                         }
-                        60_000L
+                        (client.sessionRemainingMillis() ?: 60_000L).coerceIn(1L, 60_000L)
                     }
                     delay(next)
                 }
@@ -133,7 +140,7 @@ internal class TransferRuntime private constructor(private val app: Context) {
             }
         }
         accountScope.launch {
-            engine.status.first { it.sessionExpired }
+            client.awaitExpiry()
             signOut(client, expired = true)
         }
         return binding
@@ -142,16 +149,26 @@ internal class TransferRuntime private constructor(private val app: Context) {
     suspend fun restore(forUi: Boolean = false): AccountTransfers? = withContext(Dispatchers.Main.immediate) {
         lifecycle.withLock {
             val active = session.value
-            if (active != null && !forUi) return@withLock active
+            if (active != null && !forUi && !active.client.expired) return@withLock active
             val saved = withContext(Dispatchers.IO) { synchronized(sessionLock) { vault.read() } }
-            if (saved != null && active?.client?.session?.let {
-                    it.server == saved.server && it.userId == saved.userId && it.masterKey == saved.masterKey
-                } == true) return@withLock active
+            val matchingClient = active?.client?.takeIf { client ->
+                val s = client.session
+                saved != null && s.server == saved.server && s.userId == saved.userId && s.masterKey == saved.masterKey
+            }
+            val previouslyExpired = matchingClient?.expired == true
+            if (matchingClient != null && !previouslyExpired) return@withLock active
             retire()
             if (saved == null) {
                 BackgroundSyncJob.cancel(app)
                 null
-            } else attach(DriveClient(saved, writer(generation)))
+            } else {
+                val client = DriveClient(saved, clock, writer(generation))
+                if (!previouslyExpired && !client.expired) return@withLock attach(client)
+                expired = true
+                BackgroundSyncJob.cancel(app)
+                withContext(Dispatchers.IO) { synchronized(sessionLock) { vault.clear() } }
+                null
+            }
         }
     }
 
@@ -161,8 +178,8 @@ internal class TransferRuntime private constructor(private val app: Context) {
                 check(session.value == null)
                 val save = writer(generation)
                 val client = withContext(Dispatchers.IO) {
-                    if (register) DriveClient.register(server, username, password, save)
-                    else DriveClient.login(server, username, password, save)
+                    if (register) DriveClient.register(server, username, password, clock, save)
+                    else DriveClient.login(server, username, password, clock, save)
                 }
                 attach(client)
             }

@@ -8,14 +8,31 @@ import java.io.InputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.time.Instant
+import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val CHUNK_SIZE = 4 * 1024 * 1024
 
 private fun newRotationId() = WireCrypto.hex(WireCrypto.random(16))
+
+private fun readDeadline(tokens: JSONObject, clock: SessionClock): SessionDeadline? {
+    val deadline = tokens.optLong("session_expires_at")
+    val accessLifetime = tokens.optLong("expires_in", -1)
+    if (deadline <= 0 || accessLifetime < 0) return null
+    val payload = tokens.getString("access_token").split('.', limit = 3).getOrNull(1) ?: return null
+    // exp and the remaining access lifetime give the server time independently of the phone's clock.
+    val accessExpiry = runCatching {
+        JSONObject(Base64.getUrlDecoder().decode(payload).decodeToString()).getLong("exp")
+    }.getOrNull() ?: return null
+    val remaining = (deadline - accessExpiry + accessLifetime).coerceAtLeast(0L) * 1000L
+    return SessionDeadline(clock.wallMillis() + remaining, clock.elapsedMillis() + remaining, clock.bootCount)
+}
 
 private fun JSONObject.putEncrypted(field: String, sealed: SealedBytes): JSONObject =
     put(field, WireCrypto.b64(sealed.bytes)).put(field + "_nonce", WireCrypto.b64(sealed.iv))
@@ -30,7 +47,9 @@ private fun digestHex(bytes: ByteArray): String = WireCrypto.hex(MessageDigest.g
 internal data class FileMaterial(val key: ByteArray, val row: JSONObject, val manifest: JSONObject)
 
 /** All I/O is blocking. Use a single client per signed-in account on worker threads. */
-class DriveClient(session: DriveSession, private val onSession: (DriveSession) -> Unit) {
+class DriveClient internal constructor(session: DriveSession, private val clock: SessionClock, private val onSession: (DriveSession) -> Unit) {
+    constructor(session: DriveSession, onSession: (DriveSession) -> Unit) : this(session, SessionClock(), onSession)
+
     @Volatile var session: DriveSession = session
         private set
 
@@ -38,7 +57,9 @@ class DriveClient(session: DriveSession, private val onSession: (DriveSession) -
     private val master = WireCrypto.unb64(session.masterKey)
     private val tokenLock = Any()
     // Restored sessions check once on foreground entry. Fresh responses supply the next deadline.
-    private var nextRenewalNanos: Long? = null
+    private var nextRenewalMillis: Long? = null
+    private data class Validity(val deadline: SessionDeadline?, val rejection: StatusException? = null)
+    private val validity = MutableStateFlow(Validity(session.deadline))
     private val activeUploads = mutableSetOf<String>() // guarded by tokenLock
     // Protect the local tree/key snapshot and serialize metadata changes with upload slot creation.
     // Chunk transfers can still run in parallel.
@@ -51,7 +72,10 @@ class DriveClient(session: DriveSession, private val onSession: (DriveSession) -
     @Volatile private var sources = ConcurrentHashMap<String, ChunkSource>()
 
     companion object {
-        fun login(server: String, username: String, password: String, onSession: (DriveSession) -> Unit): DriveClient {
+        fun login(server: String, username: String, password: String, onSession: (DriveSession) -> Unit): DriveClient =
+            login(server, username, password, SessionClock(), onSession)
+
+        internal fun login(server: String, username: String, password: String, clock: SessionClock, onSession: (DriveSession) -> Unit): DriveClient {
             val http = DriveHttp(server)
             val body = JSONObject().put("username", username.trim().lowercase(Locale.ROOT))
             val salts = http.post("/api/auth/prelogin", body)
@@ -59,13 +83,16 @@ class DriveClient(session: DriveSession, private val onSession: (DriveSession) -
             try {
                 val verifier = WireCrypto.verifier(key, WireCrypto.unhex(salts.getString("server_salt")))
                 val res = http.post("/api/auth/login", body.put("auth_verifier", WireCrypto.hex(verifier)).put("device_name", "DragonFox Android"))
-                return authenticated(http, res, res.decryptField("encrypted_master_key", key), onSession)
+                return authenticated(http, res, res.decryptField("encrypted_master_key", key), clock, onSession)
             } finally {
                 key.fill(0)
             }
         }
 
-        fun register(server: String, username: String, password: String, onSession: (DriveSession) -> Unit): DriveClient {
+        fun register(server: String, username: String, password: String, onSession: (DriveSession) -> Unit): DriveClient =
+            register(server, username, password, SessionClock(), onSession)
+
+        internal fun register(server: String, username: String, password: String, clock: SessionClock, onSession: (DriveSession) -> Unit): DriveClient {
             val http = DriveHttp(server)
             val salt = WireCrypto.random(16)
             val serverSalt = WireCrypto.random(16)
@@ -78,30 +105,57 @@ class DriveClient(session: DriveSession, private val onSession: (DriveSession) -
                     .put("server_salt", WireCrypto.hex(serverSalt))
                     .put("auth_verifier", WireCrypto.hex(WireCrypto.verifier(key, serverSalt)))
                     .putEncrypted("encrypted_master_key", WireCrypto.seal(key, master))
-                return authenticated(http, http.post("/api/auth/register", request), master, onSession)
+                return authenticated(http, http.post("/api/auth/register", request), master, clock, onSession)
             } finally {
                 key.fill(0)
                 master.fill(0)
             }
         }
 
-        private fun authenticated(http: DriveHttp, res: JSONObject, master: ByteArray, save: (DriveSession) -> Unit): DriveClient {
+        private fun authenticated(http: DriveHttp, res: JSONObject, master: ByteArray, clock: SessionClock, save: (DriveSession) -> Unit): DriveClient {
             require(master.size == 32) { "无效的账户密钥" }
             val tokens = res.getJSONObject("tokens")
             val session = DriveSession(http.base, res.getString("user_id"), res.getString("username"), WireCrypto.b64(master),
-                tokens.getString("access_token"), tokens.getString("refresh_token"), rotationId = newRotationId())
+                tokens.getString("access_token"), tokens.getString("refresh_token"), rotationId = newRotationId(),
+                deadline = readDeadline(tokens, clock))
             save(session)
-            return DriveClient(session, save).also { it.scheduleRenewal(tokens) }
+            return DriveClient(session, clock, save).also { it.scheduleRenewal(tokens) }
         }
     }
 
     private fun scheduleRenewal(tokens: JSONObject) {
-        // Renew before access expires, and at least daily when a server issues long-lived access tokens.
-        val lifetime = tokens.optLong("expires_in", 900L).coerceIn(1L, 86_400L)
-        nextRenewalNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(lifetime * 900L)
+        val lifetime = tokens.optLong("expires_in", 8 * 3600L).coerceIn(1L, 86_400L)
+        val lifetimeMillis = lifetime * 1000L
+        val remaining = sessionRemainingMillis()
+        // On the last access token, wait for the hard deadline instead of rotating in a shrinking loop.
+        val delay = if (remaining != null && remaining <= lifetimeMillis || lifetime <= 60) lifetimeMillis else lifetime * 900L
+        nextRenewalMillis = clock.elapsedMillis() + delay
+    }
+
+    internal fun sessionRemainingMillis(): Long? = validity.value.deadline?.let(clock::remaining)
+
+    internal val expired: Boolean get() = validity.value.rejection != null || (sessionRemainingMillis() ?: Long.MAX_VALUE) <= 0
+
+    /** A running transfer holds the process awake even after the Activity stops. */
+    internal suspend fun awaitExpiry() {
+        while (true) {
+            val state = validity.value
+            val remaining = state.deadline?.let(clock::remaining)
+            if (state.rejection != null || remaining != null && remaining <= 0) return
+            if (remaining == null) validity.first { it != state }
+            else withTimeoutOrNull(remaining) { validity.first { it != state } }
+        }
+    }
+
+    private fun reject(error: StatusException) { validity.update { it.copy(rejection = error) } }
+
+    private fun requireActive() {
+        validity.value.rejection?.let { throw it }
+        if (expired) throw StatusException(401, "Session expired").also(::reject)
     }
 
     private fun renewLocked() {
+        requireActive()
         val current = session
         val rotation = current.rotationId ?: newRotationId().also { id ->
             // An upgraded installation must be able to repeat this exchange after process death.
@@ -109,26 +163,42 @@ class DriveClient(session: DriveSession, private val onSession: (DriveSession) -
             onSession(prepared)
             session = prepared
         }
-        val tokens = http.post("/api/auth/refresh", JSONObject()
-            .put("refresh_token", current.refreshToken).put("rotation_id", rotation))
+        val tokens = try {
+            http.post("/api/auth/refresh", JSONObject()
+                .put("refresh_token", current.refreshToken).put("rotation_id", rotation))
+        } catch (e: StatusException) {
+            if (e.status == 401) reject(e)
+            throw e
+        }
+        requireActive()
         val refresh = tokens.getString("refresh_token")
+        val observed = readDeadline(tokens, clock)
+        val prior = current.deadline
+        val deadline = when {
+            observed == null -> prior
+            prior == null || prior.bootCount != clock.bootCount -> observed
+            clock.remaining(prior) <= clock.remaining(observed) -> prior
+            else -> observed
+        }
         val renewed = current.withTokens(tokens.getString("access_token"), refresh,
-            if (refresh == current.refreshToken) rotation else newRotationId())
+            if (refresh == current.refreshToken) rotation else newRotationId(), deadline)
         onSession(renewed)
         session = renewed
+        validity.update { it.copy(deadline = deadline) }
         scheduleRenewal(tokens)
     }
 
     /** Called only while the app is visible. Requests and transfers share the same renewal lock. */
     internal fun renewIfDue(): Long = synchronized(tokenLock) {
-        val remaining = nextRenewalNanos?.minus(System.nanoTime())
-        if (remaining == null || remaining <= 0) renewLocked()
-        TimeUnit.NANOSECONDS.toMillis(nextRenewalNanos!! - System.nanoTime()).coerceAtLeast(1L)
+        requireActive()
+        if ((nextRenewalMillis ?: Long.MIN_VALUE) <= clock.elapsedMillis()) renewLocked()
+        minOf(requireNotNull(nextRenewalMillis) - clock.elapsedMillis(), sessionRemainingMillis() ?: Long.MAX_VALUE).coerceAtLeast(1L)
     }
 
     private fun request(
         method: String, path: String, body: ByteArray? = null, binary: Boolean = false, expectedBytes: Int? = null, checkRead: (() -> Unit)? = null, onSent: ((Int) -> Unit)? = null
     ): ByteArray {
+        requireActive()
         val stale = session
         try {
             return http.request(method, path, stale.accessToken, body, binary, expectedBytes, checkRead, onSent)
@@ -140,7 +210,13 @@ class DriveClient(session: DriveSession, private val onSession: (DriveSession) -
                 renewLocked()
             }
         }
-        return http.request(method, path, session.accessToken, body, binary, expectedBytes, checkRead, onSent)
+        requireActive()
+        return try {
+            http.request(method, path, session.accessToken, body, binary, expectedBytes, checkRead, onSent)
+        } catch (e: StatusException) {
+            if (e.status == 401) reject(e)
+            throw e
+        }
     }
 
     internal fun json(method: String, path: String, payload: JSONObject? = null): JSONObject {

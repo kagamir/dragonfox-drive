@@ -34,12 +34,14 @@ const BASE = ""; // Same-origin in production; Vite proxy in development.
 
 const REFRESH_KEY = "df_refresh_token";
 const DEVICE_KEY = "df_session_device";
+const DEADLINE_KEY = "df_session_deadline";
 const ATTEMPT_KEY = "df_refresh_attempt";
 let authToken: string | null = null;
 let refreshToken: string | null = null;
 let sessionDevice: string | null = null;
 let sessionGeneration = 0;
 let refreshAt = 0;
+let sessionDeadline = Infinity;
 let inflightRefresh: Promise<boolean> | null = null;
 let localSessionLock = Promise.resolve();
 
@@ -50,10 +52,39 @@ export function onSessionLost(cb: SessionLostCallback | null): void {
   sessionLostCallback = cb;
 }
 
-export function setAuthToken(token: string | null, expiresIn = 0): void {
+function accessClaims(token: string | null): { sub: string; dev: string; exp: number } | null {
+  try {
+    const payload = token!.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/");
+    return JSON.parse(atob(payload));
+  } catch {
+    return null;
+  }
+}
+
+export function setAuthToken(token: string | null, expiresIn = 0, sessionExpiresAt?: number): void {
   authToken = token;
-  // Leave one minute for renewal (less for short-lived access tokens).
-  refreshAt = Date.now() + (expiresIn - Math.min(60, expiresIn / 5)) * 1000;
+  const now = Date.now();
+  const expiry = sessionExpiresAt === undefined ? undefined : accessClaims(token)?.exp;
+  const accessEndsAt = now + expiresIn * 1000;
+  // Both absolute timestamps come from the server. Their difference also works
+  // on clients whose clocks are several hours ahead or behind.
+  sessionDeadline = sessionExpiresAt !== undefined && typeof expiry === "number"
+    ? accessEndsAt + (sessionExpiresAt - expiry) * 1000
+    : Infinity;
+  if (Number.isFinite(sessionDeadline)) localStorage.setItem(DEADLINE_KEY, String(sessionDeadline));
+  else localStorage.removeItem(DEADLINE_KEY);
+  const finalAccess = expiry !== undefined && expiry === sessionExpiresAt;
+  const lead = finalAccess ? 0 : Math.min(60, expiresIn / 5) * 1000;
+  refreshAt = Math.min(accessEndsAt - lead, sessionDeadline);
+}
+
+export function nextRenewalDelay(): number | null {
+  if (!refreshToken || document.visibilityState === "hidden") return null;
+  const remaining = refreshAt - Date.now();
+  // Bound the timer for long custom lifetimes and back off after a network error.
+  if (remaining > 0) return Math.min(remaining, 2_147_483_647);
+  const untilDeadline = sessionDeadline - Date.now();
+  return untilDeadline > 0 ? Math.min(60_000, untilDeadline) : 60_000;
 }
 
 export function getAuthToken(): string | null {
@@ -84,6 +115,8 @@ export function setRefreshToken(token: string | null, device: string | null = nu
   sessionGeneration++;
   inflightRefresh = null;
   sessionDevice = device;
+  sessionDeadline = Infinity;
+  localStorage.removeItem(DEADLINE_KEY);
   localStorage.removeItem(ATTEMPT_KEY);
   if (device) localStorage.setItem(DEVICE_KEY, device);
   else localStorage.removeItem(DEVICE_KEY);
@@ -107,6 +140,8 @@ export function loadStoredRefreshToken(): string | null {
   sessionGeneration++;
   inflightRefresh = null;
   sessionDevice = localStorage.getItem(DEVICE_KEY);
+  const deadline = Number(localStorage.getItem(DEADLINE_KEY));
+  sessionDeadline = deadline > 0 ? deadline : Infinity;
   refreshToken = localStorage.getItem(REFRESH_KEY);
   return refreshToken;
 }
@@ -125,13 +160,8 @@ export function trackSession(): () => boolean {
 export function matchesStoredIdentity(userId: string | null, device: string | null): boolean {
   if (sessionDevice && (!userId || sessionDevice !== device)) return false;
   if (!userId) return true; // Legacy sessions may have no saved vault.
-  try {
-    const payload = authToken!.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/");
-    const claims = JSON.parse(atob(payload)) as { sub: string; dev: string };
-    return claims.sub === userId && (!device || claims.dev === device);
-  } catch {
-    return false;
-  }
+  const claims = accessClaims(authToken);
+  return claims?.sub === userId && (!device || claims.dev === device);
 }
 
 export function withSessionLock<T>(action: () => Promise<T>): Promise<T> {
@@ -153,29 +183,32 @@ export async function refreshAuthToken(): Promise<boolean> {
   if (inflightRefresh) return inflightRefresh;
   const generation = sessionGeneration;
   const exchange = async (): Promise<boolean> => {
-    // A different tab may have received the annual replacement while we waited.
+    // A different tab may have rotated the refresh token while we waited.
     if (!isCurrentSession(generation)) return false;
     const current = localStorage.getItem(REFRESH_KEY);
     if (!current) return false;
     refreshToken = current;
-    const res = await fetch(`${BASE}/api/auth/refresh`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refresh_token: current, rotation_id: rotationIdFor(current) }),
-      signal: AbortSignal.timeout?.(30_000),
-    });
-    const pair = res.ok ? await res.json() as TokenPair : null;
+    const res = !navigator.onLine && Date.now() >= sessionDeadline
+      ? null
+      : await fetch(`${BASE}/api/auth/refresh`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token: current, rotation_id: rotationIdFor(current) }),
+          signal: AbortSignal.timeout?.(30_000),
+        }).catch(() => null);
+    const pair = res?.ok ? await res.json().catch(() => null) as TokenPair | null : null;
     if (!isCurrentSession(generation) || localStorage.getItem(REFRESH_KEY) !== current) return false;
-    if (res.status === 401) {
-      clearRefreshToken();
-      setAuthToken(null);
-      await sessionLostCallback?.();
+    if (!pair?.access_token || !pair.refresh_token) {
+      if (res?.status === 401 || Date.now() >= sessionDeadline) {
+        clearRefreshToken();
+        setAuthToken(null);
+        await sessionLostCallback?.();
+      }
       return false;
     }
-    if (!pair?.access_token || !pair.refresh_token) return false;
     saveRefreshToken(pair.refresh_token);
     localStorage.removeItem(ATTEMPT_KEY);
-    setAuthToken(pair.access_token, pair.expires_in);
+    setAuthToken(pair.access_token, pair.expires_in, pair.session_expires_at);
     return true;
   };
   // Serialize rotations between tabs as well as concurrent requests in this tab.

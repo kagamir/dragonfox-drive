@@ -112,7 +112,10 @@ Then run the binary - it serves both the API and the SPA on the same port.
 
 Configure the server in `server/config.toml` or with `DRAGONFOX__*`
 environment variables. For example, `DRAGONFOX__JWT__REFRESH_TTL_SECONDS=2592000`
-allows a device to go 30 days between successful session renewals.
+sets a fixed 30-day sign-in period. Devices automatically renew their 8-hour
+access tokens within that period and ask for the password again when it ends.
+If you deploy with a copy of an older config file, update
+`[jwt] access_ttl_seconds` from `900` to `28800` to use the new 8-hour default.
 
 ## Deploy with Docker
 

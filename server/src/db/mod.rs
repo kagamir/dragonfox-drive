@@ -32,6 +32,19 @@ pub async fn migrate(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+/// Older servers tracked a rolling refresh expiry. The device creation time
+/// remains the original password login even after many rotations.
+pub async fn initialize_session_deadlines(pool: &SqlitePool, lifetime: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE devices SET session_expires_at = unixepoch(created_at) + ? \
+         WHERE session_expires_at IS NULL",
+    )
+    .bind(lifetime)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

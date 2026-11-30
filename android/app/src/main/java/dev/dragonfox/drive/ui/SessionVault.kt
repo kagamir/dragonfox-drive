@@ -6,12 +6,14 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import dev.dragonfox.drive.protocol.DriveSession
+import dev.dragonfox.drive.protocol.SessionDeadline
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import org.json.JSONArray
+import org.json.JSONObject
 
 internal data class LoginHint(val server: String, val username: String)
 
@@ -46,7 +48,10 @@ internal class SessionVault(context: Context) {
             masterKey = fields.getString(3), accessToken = fields.getString(4), refreshToken = fields.getString(5),
             pendingUploads = fields.optJSONArray(6)?.let { pending ->
                 (0 until pending.length()).map { pending.getString(it) }.toSet()
-            } ?: emptySet(), rotationId = if (fields.isNull(7)) null else fields.getString(7))
+            } ?: emptySet(), rotationId = if (fields.isNull(7)) null else fields.getString(7),
+            deadline = if (fields.isNull(8)) null else fields.getJSONObject(8).let {
+                SessionDeadline(it.getLong("wall_ms"), it.getLong("elapsed_ms"), it.getInt("boot_count"))
+            })
         // Older installations stored the login fields only inside the active session.
         val hint = LoginHint(session.server, session.username)
         if (!preferences.contains("last_login")) {
@@ -70,6 +75,10 @@ internal class SessionVault(context: Context) {
     fun save(session: DriveSession) {
         val fields = JSONArray(listOf(session.server, session.userId, session.username, session.masterKey,
             session.accessToken, session.refreshToken, JSONArray(session.pendingUploads.toList()), session.rotationId))
+        session.deadline?.let {
+            fields.put(JSONObject().put("wall_ms", it.wallMillis)
+                .put("elapsed_ms", it.elapsedMillis).put("boot_count", it.bootCount))
+        }
         val edit = preferences.edit().putString("session", encrypt(fields))
         val hint = LoginHint(session.server, session.username)
         if (hint != savedLogin) edit.putLogin(hint)

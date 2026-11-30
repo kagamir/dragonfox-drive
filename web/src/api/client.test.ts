@@ -9,6 +9,7 @@ import {
   clearRefreshToken,
   refreshAuthToken,
   renewSessionIfDue,
+  nextRenewalDelay,
   loadStoredRefreshToken,
   ApiError,
   http as httpApi,
@@ -250,17 +251,37 @@ describe("session renewal", () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
     try {
       setRefreshToken("previous", "device-1");
-      setAuthToken("access", 900);
-      localStorage.setItem("df_refresh_token", "annual-replacement");
+      setAuthToken("access", 8 * 3600);
+      localStorage.setItem("df_refresh_token", "other-tab-replacement");
       fetchMock.mockResolvedValueOnce(tokenResponse());
       await renewSessionIfDue();
       expect(fetchMock).not.toHaveBeenCalled();
-      clock.mockReturnValue(now + 840_000);
+      clock.mockReturnValue(now + (8 * 3600 - 60) * 1000);
       await renewSessionIfDue();
-      expect(JSON.parse(fetchMock.mock.calls[0][1].body).refresh_token).toBe("annual-replacement");
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body).refresh_token).toBe("other-tab-replacement");
       expect(localStorage.getItem("df_refresh_token")).toBe("next-refresh");
       await renewSessionIfDue();
       expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("keeps the server-confirmed session after the browser clock jumps forward", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(100_000);
+    try {
+      const claims = btoa(JSON.stringify({ sub: "user", dev: "device", exp: 200 }));
+      const token = `header.${claims}.sig`;
+      setRefreshToken("refresh", "device");
+      setAuthToken(token, 100, 300);
+      clock.mockReturnValue(500_000);
+      fetchMock.mockResolvedValueOnce(Response.json({
+        access_token: token, refresh_token: "replacement", expires_in: 90, session_expires_at: 300,
+      }));
+      expect(await refreshAuthToken()).toBe(true);
+      expect(getRefreshToken()).toBe("replacement");
+      expect(nextRenewalDelay()).toBe(72_000);
+      expect(localStorage.getItem("df_session_deadline")).toBe("690000");
     } finally {
       clock.mockRestore();
     }

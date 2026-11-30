@@ -12,7 +12,9 @@ Set `DRAGONFOX_TEST_BINARY` to the absolute path of a compiled DragonFox server 
 
 After you sign in or register, the app remembers the server address and
 username on this device. The next sign-in form fills in both, including after
-sign-out or session expiry. You enter the password each time the form is needed.
+sign-out or session expiry. By default, the app renews its 8-hour access token
+automatically for up to 30 days from sign-in. At that point the app asks for
+your password again.
 
 In **Home**, open the destination folder and tap **+** to create a folder or text file, upload files, or upload an entire directory. Android’s system picker lets you upload without configuring automatic sync. Directory uploads preserve nested folders, including empty ones. Uploading again merges matching folders, skips identical files and gives different content with the same name a numbered suffix. The transfer panel shows progress and lets you cancel or retry.
 

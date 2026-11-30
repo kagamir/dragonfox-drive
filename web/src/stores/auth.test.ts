@@ -28,7 +28,7 @@ vi.mock("@/workers/crypto", () => ({ ensureCryptoReady: vi.fn(async () => {}) })
 
 import { setActivePinia, createPinia } from "pinia";
 import { useAuthStore } from "./auth";
-import { setAuthToken, getRefreshToken } from "@/api/client";
+import { setAuthToken, getAuthToken, getRefreshToken, nextRenewalDelay } from "@/api/client";
 import { clearDeviceWrap, loadDeviceId, loadDeviceWrap, unwrapMasterKey } from "@/crypto/keys";
 
 let fetchMock: ReturnType<typeof vi.fn>;
@@ -202,6 +202,58 @@ describe("ensureSessionRestored (refresh-page race fix)", () => {
     await auth.renewWhileVisible();
     expect(auth.isAuthenticated).toBe(true);
     expect(localStorage.getItem("df_refresh_token")).toBe("RT2");
+  });
+
+  it.each(["401", "offline"])("expires an active 30-day session at its fixed deadline (%s)", async (result) => {
+    const day = 86_400;
+    const serverStart = 1_700_000_000;
+    const deadline = serverStart + 30 * day;
+    const localStart = 1_900_000_000_000; // A different local clock must not change the session age.
+    let now = localStart;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      localStorage.setItem("df_refresh_token", "RT");
+      fetchMock.mockImplementation(async () => {
+        const elapsed = (now - localStart) / 1000;
+        const ttl = Math.min(8 * 3600, 30 * day - elapsed);
+        if (ttl <= 0) {
+          if (result === "offline") throw new TypeError("connection lost");
+          return new Response("{}", { status: 401 });
+        }
+        const exp = serverStart + elapsed + ttl;
+        const claims = btoa(JSON.stringify({ sub: "alice", dev: "phone", exp }));
+        return Response.json({
+          access_token: `header.${claims}.sig`, refresh_token: `r-${elapsed}`,
+          expires_in: ttl, session_expires_at: deadline,
+        });
+      });
+      const auth = useAuthStore();
+      await auth.ensureSessionRestored();
+      expect(auth.isAuthenticated).toBe(true);
+      expect(nextRenewalDelay()).toBe((8 * 3600 - 60) * 1000);
+      for (let days = 1; days < 30; days++) {
+        now = localStart + days * day * 1000;
+        await auth.renewWhileVisible();
+        expect(auth.isAuthenticated).toBe(true);
+      }
+      now = localStart + (30 * day - 90) * 1000;
+      await auth.renewWhileVisible();
+      expect(nextRenewalDelay()).toBe(90_000);
+      const rotations = fetchMock.mock.calls.length;
+      now += 89_999;
+      await auth.renewWhileVisible();
+      expect(fetchMock).toHaveBeenCalledTimes(rotations);
+      expect(auth.isAuthenticated).toBe(true);
+      now++;
+      await auth.renewWhileVisible();
+      expect(auth.isAuthenticated).toBe(false);
+      expect(getAuthToken()).toBeNull();
+      expect(getRefreshToken()).toBeNull();
+      expect(localStorage.getItem("df_session_deadline")).toBeNull();
+      expect(clearDeviceWrap).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("discards a saved vault belonging to another device", async () => {

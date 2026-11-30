@@ -1,6 +1,7 @@
 package dev.dragonfox.drive
 
 import android.content.Context
+import android.provider.Settings
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
@@ -16,11 +17,11 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import dev.dragonfox.drive.background.TransferRuntime
 import dev.dragonfox.drive.protocol.DriveSession
+import dev.dragonfox.drive.protocol.SessionDeadline
 import dev.dragonfox.drive.protocol.WireCrypto
 import dev.dragonfox.drive.ui.SessionVault
-import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -31,23 +32,21 @@ class AccountScreenTest {
     val screen = createEmptyComposeRule()
 
     @Test
-    fun signedOutUserCanEditLastLoginAndSwitchBetweenLoginAndRegistration() {
+    fun expiredSessionPromptsForPasswordOfflineAndRemembersOnlyTheSuccessfulLogin() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val preferences = context.getSharedPreferences("drive_auth", Context.MODE_PRIVATE)
         val previousHint = preferences.getString("last_login", null)
         val previousSession = preferences.getString("session", null)
         val vault = SessionVault(context)
-        val session = DriveSession("https://drive.example.org", "test-id", "android-user",
-            WireCrypto.b64(ByteArray(32)), "example-access", "example-refresh")
+        val bootCount = Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+        val session = DriveSession("https://127.0.0.1:1", "test-id", "android-user",
+            WireCrypto.b64(ByteArray(32)), "example-access", "example-refresh",
+            deadline = SessionDeadline(wallMillis = 1L, elapsedMillis = 1L, bootCount = bootCount))
         try {
             vault.save(session)
-            val runtime = TransferRuntime.get(context)
-            runBlocking {
-                val active = requireNotNull(runtime.restore(forUi = true))
-                runtime.logout(active.client, expired = true)
-            }
             ActivityScenario.launch(MainActivity::class.java).use {
                 assertLastLogin(session)
+                assertNull(SessionVault(context).read())
                 screen.onNodeWithTag("auth-server").performTextReplacement("https://other.example.org")
                 screen.onNodeWithTag("auth-username").performTextReplacement("other-user")
                 screen.onNodeWithTag("auth-switch").performScrollTo().performClick()

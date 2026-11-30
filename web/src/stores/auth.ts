@@ -66,8 +66,8 @@ export const useAuthStore = defineStore("auth", () => {
       username.value = info.username;
       deviceId.value = info.device_id;
       masterKey.value = key;
-      setAuthToken(info.tokens.access_token, info.tokens.expires_in);
       setRefreshToken(info.tokens.refresh_token, info.device_id);
+      setAuthToken(info.tokens.access_token, info.tokens.expires_in, info.tokens.session_expires_at);
       isAuthenticated.value = true;
     });
   }

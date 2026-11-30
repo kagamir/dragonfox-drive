@@ -31,7 +31,7 @@ pub async fn list(
 ) -> ApiResult<Json<ListDevicesResponse>> {
     let devices = sqlx::query_as::<_, DeviceItem>(
         "SELECT id, name, ip_address, last_seen_at, created_at \
-         FROM devices WHERE user_id = ? ORDER BY created_at DESC",
+         FROM devices WHERE user_id = ? AND session_expires_at > unixepoch() ORDER BY created_at DESC",
     )
     .bind(&user.user_id)
     .fetch_all(&state.db)
@@ -97,22 +97,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_returns_all_devices_for_user_ordered_by_created_desc() {
+    async fn list_returns_only_active_devices_ordered_by_created_desc() {
         let (state, _dir) = test_state().await;
         let uid = "u1";
         sqlx::query("INSERT INTO users (id, username, kdf_salt, server_salt, verifier_hash, encrypted_master_key, encrypted_master_key_nonce) VALUES (?, ?, 's','s','h','k','n')")
             .bind(uid).bind(uid).execute(&state.db).await.unwrap();
-        // Explicit, distinct created_at so DESC ordering is deterministic.
-        sqlx::query("INSERT INTO devices (id, user_id, name, created_at) VALUES ('dev-old', ?, 'Older', '2026-06-01T00:00:00Z')")
-            .bind(uid).execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO devices (id, user_id, name, created_at) VALUES ('dev-new', ?, 'Newer', '2026-06-25T00:00:00Z')")
-            .bind(uid).execute(&state.db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO devices (id, user_id, name, created_at) VALUES \
+             ('dev-expired', ?, 'Expired', datetime('now', '-30 days')), \
+             ('dev-old', ?, 'Older', datetime('now', '-3 days')), \
+             ('dev-new', ?, 'Newer', datetime('now', '-1 day'))",
+        )
+        .bind(uid).bind(uid).bind(uid).execute(&state.db).await.unwrap();
+        db::initialize_session_deadlines(&state.db, state.settings.jwt.refresh_ttl_seconds).await.unwrap();
 
         let res = list(State(state.clone()), auth(uid, "dev-new")).await.unwrap();
         assert_eq!(res.0.devices.len(), 2);
         assert_eq!(res.0.devices[0].id, "dev-new", "newest device must come first");
         assert_eq!(res.0.devices[1].id, "dev-old");
         assert!(res.0.devices[1].ip_address.is_none());
+        let retained: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE id = 'dev-expired'")
+            .fetch_one(&state.db).await.unwrap();
+        assert_eq!(retained, 1);
     }
 
     #[tokio::test]

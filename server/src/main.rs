@@ -48,6 +48,9 @@ async fn main() -> Result<()> {
     db::migrate(&pool)
         .await
         .context("failed to run database migrations")?;
+    db::initialize_session_deadlines(&pool, settings.jwt.refresh_ttl_seconds)
+        .await
+        .context("failed to initialize session deadlines")?;
 
     tracing::info!(
         data_dir = %settings.storage.data_dir.display(),

@@ -22,8 +22,8 @@ url = "sqlite://./data/dragonfox.db?mode=rwc"
 # Access tokens use a new signing key on each server startup. Clients can
 # exchange a valid refresh credential from the database after a restart.
 [jwt]
-access_ttl_seconds = 900         # 15 minutes
-refresh_ttl_seconds = 2592000    # 30 days since the last successful refresh
+access_ttl_seconds = 28800       # 8 hours, capped at the session deadline
+refresh_ttl_seconds = 2592000    # 30 days from password login or registration
 
 # Access policy.
 [security]

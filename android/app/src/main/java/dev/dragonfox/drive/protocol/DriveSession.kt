@@ -1,5 +1,18 @@
 package dev.dragonfox.drive.protocol
 
+/** The server's fixed deadline, anchored to the device clocks when the response arrived. */
+data class SessionDeadline(val wallMillis: Long, val elapsedMillis: Long, val bootCount: Int)
+
+internal class SessionClock(
+    val bootCount: Int = -1,
+    val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000 },
+    val wallMillis: () -> Long = System::currentTimeMillis,
+) {
+    fun remaining(deadline: SessionDeadline): Long =
+        if (bootCount >= 0 && bootCount == deadline.bootCount) deadline.elapsedMillis - elapsedMillis()
+        else deadline.wallMillis - wallMillis()
+}
+
 /** Store this entire record encrypted using the Android Keystore. */
 class DriveSession(
     val server: String,
@@ -9,12 +22,13 @@ class DriveSession(
     val accessToken: String,
     val refreshToken: String,
     val pendingUploads: Set<String> = emptySet(),
-    val rotationId: String? = null
+    val rotationId: String? = null,
+    val deadline: SessionDeadline? = null
 ) {
-    internal fun withPending(ids: Set<String>) = DriveSession(server, userId, username, masterKey, accessToken, refreshToken, ids, rotationId)
+    internal fun withPending(ids: Set<String>) = DriveSession(server, userId, username, masterKey, accessToken, refreshToken, ids, rotationId, deadline)
 
-    internal fun withTokens(access: String, refresh: String, rotation: String) =
-        DriveSession(server, userId, username, masterKey, access, refresh, pendingUploads, rotation)
+    internal fun withTokens(access: String, refresh: String, rotation: String, deadline: SessionDeadline? = this.deadline) =
+        DriveSession(server, userId, username, masterKey, access, refresh, pendingUploads, rotation, deadline)
 }
 
 enum class FolderType(val wire: String?) { AUTO(null), NORMAL("normal"), PHOTOS("photos") }
