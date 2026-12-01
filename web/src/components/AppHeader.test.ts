@@ -10,6 +10,7 @@ vi.mock("@/stores/auth", () => ({
 
 const router = createRouter({ history: createMemoryHistory(), routes: [
   { path: "/", name: "drive", component: { template: "<div/>" } },
+  { path: "/external", name: "external", component: { template: "<div/>" } },
   { path: "/shares", name: "shares", component: { template: "<div/>" } },
   { path: "/set", name: "settings", component: { template: "<div/>" } },
 ]});
@@ -20,6 +21,7 @@ describe("AppHeader", () => {
   it("renders brand and nav links", () => {
     const w = mount(AppHeader, { props: { active: "drive", username: "alice" }, global: plugins });
     expect(w.text()).toMatch(/DragonFox/);
+    expect(w.find('a[href="/external"]').exists()).toBe(true);
     expect(w.text()).toMatch(/My files/);
   });
   it("shows upload button and emits upload when showUpload set", async () => {

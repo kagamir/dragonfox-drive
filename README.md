@@ -40,6 +40,26 @@ A self-hosted, end-to-end encrypted cloud drive. Organize files, share links, an
 - Stream large videos with seek support via HTTP Range + Media Source Extensions.
 - Backend written in Rust; frontend is Vue 3 + TypeScript.
 
+## External libraries
+
+In the web app, open **Settings → External libraries**. On Android, open
+**Account → External libraries**. Add an existing HTTPS WebDAV collection or
+an S3-compatible endpoint, bucket, region and optional object prefix. S3 uses
+path-style addressing and Signature Version 4. Open the library from the file
+browser to upload, download or delete files. Signing in on another device
+unlocks the same connections and file list.
+
+| Transfer mode | File data path | Setup |
+| --- | --- | --- |
+| Client direct | Device ↔ storage provider | For web access, allow the DragonFox web origin in the provider's CORS policy. Respond to OPTIONS preflight requests and allow GET, PUT, DELETE and the request headers Authorization and Content-Type. For S3 also allow x-amz-date and x-amz-content-sha256. |
+| Server relay | Device ↔ DragonFox ↔ storage provider | The DragonFox host needs HTTPS access to the public storage endpoint. The relay receives the WebDAV Basic credentials or a per-request S3 signature. |
+
+The storage provider receives encrypted chunks with generated names. DragonFox
+keeps an encrypted catalog containing the connection settings, filenames and
+file keys. Include the DragonFox database as well as the provider's objects in
+backups. Each library lists files uploaded through DragonFox. Existing ordinary
+files in the bucket or WebDAV collection stay outside its catalog.
+
 ## Architecture in one paragraph
 
 The user's password is run through Argon2id in the browser to derive a

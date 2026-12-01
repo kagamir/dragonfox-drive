@@ -51,6 +51,7 @@ internal fun CloudBrowser(
     onExit: (() -> Unit)? = null,
     management: HomeManagement? = null,
     transferManager: ManualTransfers? = null,
+    openExternal: (() -> Unit)? = null,
     itemTool: (@Composable (HomeTool, CloudFile, () -> Unit) -> Unit)? = null,
 ) {
     var folderId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -201,6 +202,11 @@ internal fun CloudBrowser(
             }
         } else {
             HomeHeader(folder?.name ?: label(R.string.df_root), if (canGoBack) ::back else null) {
+                if (folderId == null && openExternal != null) {
+                    IconButton(onClick = openExternal, modifier = Modifier.testTag("home-external-libraries")) {
+                        Icon(painterResource(R.drawable.df_cloud), label(R.string.ext_libraries))
+                    }
+                }
                 HomeSortMenu(sort, gallery) { if (gallery) photoSort = it else fileSort = it }
                 if (folder != null) Box {
                     IconButton(onClick = { showTypes = true }, enabled = !loading && !saving) {

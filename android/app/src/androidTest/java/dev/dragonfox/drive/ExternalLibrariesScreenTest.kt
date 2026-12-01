@@ -1,0 +1,76 @@
+package dev.dragonfox.drive
+
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import dev.dragonfox.drive.protocol.DriveClient
+import dev.dragonfox.drive.protocol.ExternalLibraries
+import dev.dragonfox.drive.ui.SessionVault
+import java.util.UUID
+import org.junit.Assert.assertEquals
+import org.junit.Assume.assumeNotNull
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class ExternalLibrariesScreenTest {
+    @get:Rule val screen = createEmptyComposeRule()
+
+    @Test fun settingsSaveAndRootBrowserSeeTheSameAccountLibrary() {
+        val server = InstrumentationRegistry.getArguments().getString("syncServer")
+        assumeNotNull(server)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val client = DriveClient.register(requireNotNull(server), "ext_" + UUID.randomUUID().toString().take(12),
+            UUID.randomUUID().toString()) {}
+        val vault = SessionVault(context)
+        val original = vault.read()
+        try {
+            vault.save(client.session)
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                screen.waitUntil(30_000) { screen.onAllNodesWithTag("tab-account").fetchSemanticsNodes().isNotEmpty() }
+                screen.onNodeWithTag("tab-account").performClick()
+                screen.onNode(hasScrollAction()).performScrollToNode(hasTestTag("account-external-libraries"))
+                screen.onNodeWithTag("account-external-libraries").performClick()
+                val add = context.getString(R.string.ext_add)
+                screen.waitUntil(30_000) { screen.onAllNodesWithText(add).fetchSemanticsNodes().isNotEmpty() }
+                screen.onNodeWithText(add).performClick()
+                fun field(label: Int, value: String) {
+                    screen.onNodeWithTag("external-field-$label")
+                        .performScrollTo().performTextReplacement(value)
+                }
+                screen.onNodeWithText("S3").performScrollTo().performClick()
+                screen.onNodeWithTag("external-field-${R.string.ext_bucket}").assertExists()
+                screen.onNodeWithTag("external-field-${R.string.ext_secret}").assertExists()
+                screen.onNodeWithText("WebDAV").performScrollTo().performClick()
+                screen.onNodeWithTag("external-field-${R.string.ext_secret}").assertDoesNotExist()
+                field(R.string.df_home_name, "Archive")
+                field(R.string.ext_dav_endpoint, "https://storage.example.org/dav/")
+                screen.onNodeWithText(context.getString(R.string.ext_relay)).performScrollTo().performClick()
+                screen.onNodeWithText(context.getString(R.string.ext_dav_relay_hint)).performScrollTo().assertIsDisplayed()
+                screen.onNodeWithText(context.getString(R.string.ext_save)).performScrollTo().performClick()
+                screen.waitUntil(30_000) { screen.onAllNodesWithText("Archive").fetchSemanticsNodes().isNotEmpty() &&
+                    screen.onAllNodesWithText(context.getString(R.string.ext_save)).fetchSemanticsNodes().isEmpty() }
+                val stored = ExternalLibraries(client).snapshot().keys.single()
+                assertEquals("relay", stored.mode)
+                assertEquals("webdav", stored.protocol)
+
+                screen.onNodeWithContentDescription(context.getString(R.string.df_back)).performClick()
+                screen.onNodeWithTag("tab-home").performClick()
+                screen.onNodeWithTag("home-external-libraries").performClick()
+                screen.waitUntil(30_000) { screen.onAllNodesWithText("Archive").fetchSemanticsNodes().isNotEmpty() }
+                screen.onNodeWithText("Archive").performClick()
+                val empty = context.getString(R.string.ext_no_files)
+                screen.waitUntil(30_000) { screen.onAllNodesWithText(empty).fetchSemanticsNodes().isNotEmpty() }
+                scenario.recreate()
+                screen.waitUntil(30_000) { screen.onAllNodesWithText(empty).fetchSemanticsNodes().isNotEmpty() }
+                screen.onNodeWithText("Archive").assertIsDisplayed()
+            }
+        } finally {
+            if (original == null) vault.clear() else vault.save(original)
+            client.logout()
+        }
+    }
+}

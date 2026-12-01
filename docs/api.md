@@ -558,3 +558,30 @@ immediately (public endpoints then 404).
 | 409  | Conflict (e.g. username already taken)|
 | 413  | Chunk exceeds `max_chunk_bytes`         |
 | 500  | Internal server error (logged)          |
+
+
+## External libraries
+
+All routes require a device bearer token and scope records to its account.
+Library IDs are client-generated lowercase UUIDv4 strings. Catalog nonces and
+ciphertexts use standard padded Base64.
+
+| Method | Path | Request | Response |
+| --- | --- | --- | --- |
+| GET | `/api/external-libraries` | — | Array of `{id,revision,nonce,ciphertext}` |
+| PUT | `/api/external-libraries/:id` | `{expected_revision,nonce,ciphertext}` | `{revision}` |
+| DELETE | `/api/external-libraries/:id?revision=N` | — | 204 |
+| GET / PUT / DELETE | `/api/external-libraries/:id/object` | Relay headers, with binary ciphertext on PUT | Binary ciphertext on GET, 204 on successful PUT or DELETE |
+
+Use expected revision 0 to create a library. Each successful write advances
+its revision. A stale write or removal returns 409. Removed library IDs
+remain retired. The server accepts up to 4 MiB of decoded ciphertext per
+catalog and 256 active catalogs totaling up to 32 MiB of Base64 ciphertext per
+account. Clients allow disconnecting an empty library.
+
+The relay takes an HTTPS object URL in `X-DF-Target` and the provider's Basic
+or SigV4 header in `X-DF-Authorization`. For S3 it also forwards
+`x-amz-date` and `x-amz-content-sha256`. It connects to a validated public
+address and rejects redirects. Missing upstream objects return 404. Other
+upstream failures return 502. A 401 from DragonFox concerns the device
+session. Direct mode sends provider headers straight to the configured endpoint.

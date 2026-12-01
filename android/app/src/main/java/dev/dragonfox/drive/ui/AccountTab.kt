@@ -40,7 +40,7 @@ private enum class Preference { THEME, INTERVAL, DEPTH, ABOUT, SIGN_OUT }
 @Composable
 internal fun AccountTab(username: String, server: String, theme: ThemeChoice,
     selectTheme: (ThemeChoice) -> Unit, config: SyncConfig, setInterval: (Int) -> Unit,
-    setDepth: (Int) -> Unit, signOut: () -> Unit) {
+    setDepth: (Int) -> Unit, openExternal: () -> Unit, signOut: () -> Unit) {
     val version = BuildConfig.VERSION_NAME
     var dialog by rememberSaveable { mutableStateOf<Preference?>(null) }
     val colors = MaterialTheme.colorScheme
@@ -79,6 +79,12 @@ internal fun AccountTab(username: String, server: String, theme: ThemeChoice,
                     PreferenceRow(R.string.df_media_depth, label(R.string.df_levels, config.maxDepth), "preference-depth") {
                         dialog = Preference.DEPTH
                     }
+                }
+            }
+            item {
+                SettingsGroup {
+                    PreferenceRow(R.string.ext_libraries, label(R.string.ext_manage_connections),
+                        "account-external-libraries", openExternal)
                 }
             }
             item {

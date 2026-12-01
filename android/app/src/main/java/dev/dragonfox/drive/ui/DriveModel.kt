@@ -50,6 +50,8 @@ internal class DriveModel(private val app: Application) : AndroidViewModel(app),
     val homeShareDraft = HomeShareDraft()
     override val submissions = HomeSubmissions(viewModelScope)
     override var newTextBody by mutableStateOf("")
+    var externalLibraries by mutableStateOf<ExternalLibraryState?>(null)
+        private set
     var manualTransfers by mutableStateOf<ManualTransfers?>(null)
         private set
     var homeRefreshNotice by mutableStateOf<String?>(null)
@@ -104,6 +106,9 @@ internal class DriveModel(private val app: Application) : AndroidViewModel(app),
             if (active != null) {
                 val scope = CoroutineScope(viewModelScope.coroutineContext + SupervisorJob(viewModelScope.coroutineContext.job))
                 homeScope = scope
+                externalLibraries = ExternalLibraryState(app, scope, active.client) {
+                    if (client === active.client) signOut(expired = true)
+                }
                 photoLoader = PhotoLoader(app, active.client)
                 scope.launch {
                     active.cloudChanges.drop(1).collect {
@@ -252,6 +257,7 @@ internal class DriveModel(private val app: Application) : AndroidViewModel(app),
         homeRefreshNotice = null
         homeScope?.cancel()
         homeScope = null
+        externalLibraries = null
         photoLoader?.clear()
         photoLoader = null
         cloudFiles = emptyList()

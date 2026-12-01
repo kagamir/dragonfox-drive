@@ -1,0 +1,31 @@
+<resources>
+    <string name="ext_libraries">外部连接库</string>
+    <string name="ext_manage_connections">管理 WebDAV 和 S3 连接</string>
+    <string name="ext_add">添加外部库</string>
+    <string name="ext_edit">编辑外部库</string>
+    <string name="ext_protocol">存储协议</string>
+    <string name="ext_s3_endpoint">HTTPS 服务地址</string>
+    <string name="ext_dav_endpoint">WebDAV 目录地址（HTTPS）</string>
+    <string name="ext_bucket">存储桶</string>
+    <string name="ext_prefix">对象前缀（选填）</string>
+    <string name="ext_region">区域</string>
+    <string name="ext_key">访问密钥 ID</string>
+    <string name="ext_secret">访问密钥 Secret</string>
+    <string name="ext_route">连接方式</string>
+    <string name="ext_direct">客户端直连</string>
+    <string name="ext_relay">服务端中继</string>
+    <string name="ext_direct_hint">此设备直接与存储服务传输已加密的文件。</string>
+    <string name="ext_s3_relay_hint">DragonFox 服务端向 S3 转发已加密的文件及签名请求。</string>
+    <string name="ext_dav_relay_hint">DragonFox 服务端转发已加密的文件，并能读取每次请求使用的 WebDAV 凭据。</string>
+    <string name="ext_save">保存外部库</string>
+    <string name="ext_disconnect">移除连接</string>
+    <string name="ext_disconnect_name">从账号移除“%1$s”的连接？</string>
+    <string name="ext_no_libraries">还没有连接外部库。</string>
+    <string name="ext_no_files">此外部库为空。</string>
+    <string name="ext_upload">上传</string>
+    <string name="ext_deleting">待完成删除</string>
+    <string name="ext_retry_delete">重试删除</string>
+    <string name="ext_transferring">正在传输文件…</string>
+    <string name="ext_pick_again">请打开外部库并重新选择文件。</string>
+    <string name="ext_reload_settings">放弃编辑并加载最新设置</string>
+</resources>

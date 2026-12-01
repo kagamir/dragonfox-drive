@@ -260,3 +260,31 @@ via Comlink so the UI thread never blocks.
 Tuning notes: 64 MiB Argon2id costs ~300-800 ms on a modern desktop browser.
 This is paid on register/login; subsequent visits use `device_wrap` and skip
 Argon2 entirely.
+
+
+## External library encryption
+
+Each library has a random UUID and a revisioned catalog. The web and Android
+clients encrypt the UTF-8 JSON catalog with AES-256-GCM under the account
+master key, a fresh random 96-bit nonce and the UTF-8 additional authenticated
+data `dragonfox.external.v1:<library UUID>`. Version 1 stores the provider
+configuration and a list of file records. Each record contains an independent
+random 256-bit file key, a random 96-bit IV base, a random 128-bit file ID,
+name, MIME type, creation time and byte size. A pending deletion is also
+recorded here so another device can resume it.
+
+Clients divide plaintext into 4 MiB chunks. Each uses the existing chunk IV
+derivation and additional authenticated data `<lowercase hex file ID>:<decimal index>`.
+An empty file still has one authenticated empty chunk. The storage object name
+is `dfx-<file ID>-<index>`. The receiver verifies the expected length and
+GCM tag for each chunk. The provider can observe object sizes, counts, timing
+and which chunks belong to the same file. The encrypted catalog and account
+key material are required to recover names and decrypt the objects.
+
+Direct requests authenticate only to the provider. Relay requests reveal the
+target and provider authorization to DragonFox while keeping file plaintext
+and encryption keys on the device. With WebDAV Basic authentication the relay
+can read the reusable credential. With S3 the client sends a SigV4 signature
+bound to the individual request and retains the secret access key. A malicious
+provider can still delete or withhold data. Catalog revision checks handle
+concurrent clients but do not prove freshness against a malicious DragonFox host.

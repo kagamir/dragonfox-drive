@@ -84,12 +84,37 @@ fn serve_asset(path: &str, asset: EmbeddedFile) -> Response {
         header::CACHE_CONTROL,
         HeaderValue::from_static(cache_control_for(path)),
     );
+    // Only the isolated storage worker makes cross-origin requests. Keep the
+    // authenticated SPA, crypto worker and service worker on the default CSP.
+    if direct_transfer_worker(path) {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; connect-src https:; frame-ancestors 'none'"),
+        );
+    }
     response
+}
+
+#[cfg(any(test, not(debug_assertions)))]
+fn direct_transfer_worker(path: &str) -> bool {
+    path.strip_prefix("assets/external-transfer.worker-")
+        .and_then(|rest| rest.strip_suffix(".js"))
+        .is_some_and(|hash| {
+            !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::cache_control_for;
+    use super::{cache_control_for, direct_transfer_worker};
+
+    #[test]
+    fn only_the_external_transfer_worker_gets_https_egress() {
+        assert!(direct_transfer_worker("assets/external-transfer.worker-a_B-9.js"));
+        for path in ["sw.js", "index.html", "assets/app-19.js", "assets/external-transfer.worker-a.js.map"] {
+            assert!(!direct_transfer_worker(path));
+        }
+    }
 
     #[test]
     fn dynamic_files_are_not_immutably_cached() {

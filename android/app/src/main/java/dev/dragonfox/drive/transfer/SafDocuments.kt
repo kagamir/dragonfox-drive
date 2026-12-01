@@ -1,6 +1,8 @@
 package dev.dragonfox.drive.transfer
 
+import android.content.ClipData
 import android.content.ContentResolver
+import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
 import android.provider.DocumentsContract
@@ -11,6 +13,16 @@ import dev.dragonfox.drive.protocol.filesystemCreatedAt
 import java.io.IOException
 import java.nio.file.Paths
 import java.time.Instant
+
+/** Give the foreground service the same temporary document access as the transfer that started it. */
+internal fun transferUriGrants(uris: List<Uri>, additionalFlags: Int = 0): Intent {
+    val clip = ClipData.newRawUri(null, uris.first())
+    for (index in 1 until uris.size) clip.addItem(ClipData.Item(uris[index]))
+    return Intent().apply {
+        clipData = clip
+        flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or additionalFlags
+    }
+}
 
 internal data class SafFile(val uri: Uri, val name: String, val mime: String, val size: Long?, val modified: Instant?) {
     val directory: Boolean get() = mime == Document.MIME_TYPE_DIR

@@ -1,0 +1,31 @@
+<resources>
+    <string name="ext_libraries">External libraries</string>
+    <string name="ext_manage_connections">Manage WebDAV and S3 connections</string>
+    <string name="ext_add">Add library</string>
+    <string name="ext_edit">Edit library</string>
+    <string name="ext_protocol">Storage protocol</string>
+    <string name="ext_s3_endpoint">HTTPS endpoint</string>
+    <string name="ext_dav_endpoint">WebDAV collection URL (HTTPS)</string>
+    <string name="ext_bucket">Bucket</string>
+    <string name="ext_prefix">Key prefix (optional)</string>
+    <string name="ext_region">Region</string>
+    <string name="ext_key">Access key ID</string>
+    <string name="ext_secret">Secret access key</string>
+    <string name="ext_route">Connection</string>
+    <string name="ext_direct">Client direct</string>
+    <string name="ext_relay">Server relay</string>
+    <string name="ext_direct_hint">This device transfers encrypted files directly to the storage provider.</string>
+    <string name="ext_s3_relay_hint">The DragonFox server forwards encrypted files and signed requests to S3.</string>
+    <string name="ext_dav_relay_hint">The DragonFox server forwards encrypted files and can read the WebDAV credentials used for each request.</string>
+    <string name="ext_save">Save library</string>
+    <string name="ext_disconnect">Remove connection</string>
+    <string name="ext_disconnect_name">Remove “%1$s” from this account?</string>
+    <string name="ext_no_libraries">No external libraries connected.</string>
+    <string name="ext_no_files">This library is empty.</string>
+    <string name="ext_upload">Upload</string>
+    <string name="ext_deleting">Deletion pending</string>
+    <string name="ext_retry_delete">Retry deletion</string>
+    <string name="ext_transferring">Transferring files…</string>
+    <string name="ext_pick_again">Open the library and select the file again.</string>
+    <string name="ext_reload_settings">Discard edits and load latest settings</string>
+</resources>

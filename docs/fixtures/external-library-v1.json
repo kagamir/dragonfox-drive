@@ -1,0 +1,13 @@
+{
+  "masterKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "row": {
+    "id": "afa0d231-2046-43ff-9f6b-2c16ec4610a2",
+    "revision": 1,
+    "nonce": "ICEiIyQlJicoKSor",
+    "ciphertext": "qRjQFR7rc2F0Xnj/7TqXlr4vhfuluhjMApcBd2uwfOHCJg2qMMCRXTbRTOIqZmungUWArKAeWgSsBh5rbp4osLdCqCmstZfz5wuQBZd/XA+x51xt2Y+kJO0ntl5qb6TzLTFWN6U08pbn6MF019mrehz0/GC9/Np+NYBpbpjioBIeghTmT5tx1EejgBpvTG/RuLhPF+m6qetdeNFKqK7977+cUEqv0U3XmpWg2IQQOZ2fhYmyf/X4C1P215KHDLGcgJUSIBGwomhlKoSJ3eSY7uEHm3+rujGlI1me2a/1xyNIbBqpsU0SlT4B+avLgvVpvlDC5VJjaxGSHXIccRFazOuyZwPpdAh1gidxOMrQoOPI8fAvDWW13BoaZxh+k3aFuBvLF6/L5B5c/JxG11vzS6zqWqhrxbuSmxDzV+5bGOrw9EMGuHCop4vmeKa7XdBhbuwYK1P6bbbXkDZGcWZUY1XFuBXZFzuOxkJFZ7kP32U34Tt3Yg87ojcWLWRMjhdnMW9XO8TEIOlK"
+  },
+  "fileId": "6465666768696a6b6c6d6e6f70717273",
+  "name": "旅行.txt",
+  "plain": "MjAyNuW5tArjg5DjgqTjg4gK",
+  "chunk": "K9kenH9C8ydyiw0u2SDio8f2KEdHgGBsmd/ovjR9bx5dyg=="
+}

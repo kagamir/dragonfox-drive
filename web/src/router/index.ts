@@ -27,6 +27,13 @@ const routes: RouteRecordRaw[] = [
     meta: { requiresAuth: true },
   },
   {
+    path: "/external/:id?",
+    name: "external",
+    component: () => import("@/views/ExternalLibrariesView.vue"),
+    props: true,
+    meta: { requiresAuth: true },
+  },
+  {
     path: "/shares",
     name: "shares",
     component: () => import("@/views/SharesView.vue"),
@@ -36,6 +43,7 @@ const routes: RouteRecordRaw[] = [
     path: "/settings",
     name: "settings",
     component: () => import("@/views/SettingsView.vue"),
+    props: route => ({ openLibraries: route.query.tab === "libraries" }),
     meta: { requiresAuth: true },
   },
   {

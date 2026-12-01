@@ -75,13 +75,18 @@ object WireCrypto {
         }
     }
 
-    fun seal(key: ByteArray, plain: ByteArray): SealedBytes {
+    fun seal(key: ByteArray, plain: ByteArray, aad: ByteArray? = null): SealedBytes {
         val iv = random(12)
-        return SealedBytes(iv, cipher(Cipher.ENCRYPT_MODE, key, iv).doFinal(plain))
+        val cipher = cipher(Cipher.ENCRYPT_MODE, key, iv)
+        aad?.let { cipher.updateAAD(it) }
+        return SealedBytes(iv, cipher.doFinal(plain))
     }
 
-    fun open(key: ByteArray, bytes: ByteArray, iv: ByteArray): ByteArray =
-        cipher(Cipher.DECRYPT_MODE, key, iv).doFinal(bytes)
+    fun open(key: ByteArray, bytes: ByteArray, iv: ByteArray, aad: ByteArray? = null): ByteArray {
+        val cipher = cipher(Cipher.DECRYPT_MODE, key, iv)
+        aad?.let { cipher.updateAAD(it) }
+        return cipher.doFinal(bytes)
+    }
 
     fun pad(bytes: ByteArray, block: Int): ByteArray {
         require(block > 0)

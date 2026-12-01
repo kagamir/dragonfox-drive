@@ -10,7 +10,7 @@ import DfButton from "@/components/ui/DfButton.vue";
 import DfDropdown, { type DropdownItem } from "@/components/ui/DfDropdown.vue";
 import DfTooltip from "@/components/ui/DfTooltip.vue";
 
-defineProps<{ active: "drive" | "shares" | "settings"; username: string; showUpload?: boolean }>();
+defineProps<{ active: "drive" | "external" | "shares" | "settings"; username: string; showUpload?: boolean }>();
 const emit = defineEmits<{ upload: [] }>();
 const { t } = useI18n();
 const theme = useTheme();
@@ -45,6 +45,10 @@ const menu: DropdownItem[] = [
       <RouterLink :to="{ name: 'drive' }"
         :class="['rounded-full px-3 py-1.5 text-sm font-medium transition-colors', active==='drive' ? 'bg-brand-soft text-brand' : 'text-fg-muted hover:text-fg']">
         {{ t("drive.myFiles") }}
+      </RouterLink>
+      <RouterLink :to="{ name: 'external' }"
+        :class="['rounded-full px-3 py-1.5 text-sm font-medium transition-colors', active==='external' ? 'bg-brand-soft text-brand' : 'text-fg-muted hover:text-fg']">
+        {{ t("external.title") }}
       </RouterLink>
       <RouterLink :to="{ name: 'shares' }"
         :class="['rounded-full px-3 py-1.5 text-sm font-medium transition-colors', active==='shares' ? 'bg-brand-soft text-brand' : 'text-fg-muted hover:text-fg']">

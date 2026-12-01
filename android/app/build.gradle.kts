@@ -49,6 +49,7 @@ android {
             matchingFallbacks += "release"
         }
     }
+    sourceSets.getByName("test").resources.srcDir(rootProject.file("../docs/fixtures"))
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

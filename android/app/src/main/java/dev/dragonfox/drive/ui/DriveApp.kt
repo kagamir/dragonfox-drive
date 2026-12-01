@@ -91,6 +91,7 @@ private enum class DriveTab(val title: Int, val tag: String) {
 @Composable
 private fun SignedInApp(model: DriveModel, engine: SyncEngine) {
     var tab by rememberSaveable { mutableStateOf(DriveTab.HOME) }
+    var externalOpen by rememberSaveable { mutableStateOf(false) }
     val holder = rememberSaveableStateHolder()
     val homeNotices = remember { SnackbarHostState() }
     val refreshNotice = model.homeRefreshNotice
@@ -101,12 +102,12 @@ private fun SignedInApp(model: DriveModel, engine: SyncEngine) {
         }
     }
     val config by engine.config.collectAsStateWithLifecycle()
-    BackHandler(tab != DriveTab.HOME) { tab = DriveTab.HOME }
+    BackHandler(!externalOpen && tab != DriveTab.HOME) { tab = DriveTab.HOME }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(homeNotices) },
         bottomBar = {
-            NavigationBar {
+            if (!externalOpen) NavigationBar {
                 DriveTab.entries.forEach { entry ->
                     NavigationBarItem(selected = tab == entry, onClick = { tab = entry },
                         icon = {
@@ -123,11 +124,15 @@ private fun SignedInApp(model: DriveModel, engine: SyncEngine) {
         },
     ) { insets ->
         Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
-            holder.SaveableStateProvider(tab.name) {
+            val external = model.externalLibraries
+            if (externalOpen && external != null) {
+                ExternalLibraryScreen(external, onExit = { externalOpen = false })
+            } else holder.SaveableStateProvider(tab.name) {
                 when (tab) {
                     DriveTab.HOME -> model.photoLoader?.let { loader ->
                         CloudBrowser(model.cloudFolders, model.cloudFiles, model::refreshDrive, model::setFolderType,
                             loader::load, management = model, transferManager = model.manualTransfers,
+                            openExternal = { externalOpen = true },
                             itemTool = { tool, file, dismiss -> HomeItemTool(tool, file, model, dismiss) })
                     }
                     DriveTab.SYNC -> SyncTab(model, engine)
@@ -136,7 +141,7 @@ private fun SignedInApp(model: DriveModel, engine: SyncEngine) {
                         theme = model.theme, selectTheme = model::selectTheme, config = config,
                         setInterval = { engine.configure(engine.config.value.copy(intervalSeconds = it)) },
                         setDepth = { engine.configure(engine.config.value.copy(maxDepth = it)) },
-                        signOut = { model.signOut() })
+                        openExternal = { externalOpen = true }, signOut = { model.signOut() })
                 }
             }
         }

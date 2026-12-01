@@ -1,6 +1,5 @@
 package dev.dragonfox.drive.transfer
 
-import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -53,12 +52,7 @@ private sealed interface TransferRequest {
             is Upload -> tree?.let(::listOf) ?: uris
             is Download -> listOf(output)
         }
-        val clip = ClipData.newRawUri(null, selected.first())
-        for (index in 1 until selected.size) clip.addItem(ClipData.Item(selected[index]))
-        return Intent().apply {
-            clipData = clip
-            flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or access
-        }
+        return transferUriGrants(selected, access)
     }
 }
 

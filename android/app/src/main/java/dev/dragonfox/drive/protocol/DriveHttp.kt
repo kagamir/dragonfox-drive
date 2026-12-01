@@ -45,10 +45,18 @@ internal class DriveHttp(address: String) {
 
     fun request(
         method: String, path: String, token: String? = null, body: ByteArray? = null,
-        binary: Boolean = false, expectedBytes: Int? = null, checkRead: (() -> Unit)? = null, onSent: ((Int) -> Unit)? = null
+        binary: Boolean = false, expectedBytes: Int? = null, checkRead: (() -> Unit)? = null,
+        relayHeaders: Map<String, String> = emptyMap(), onSent: ((Int) -> Unit)? = null
     ): ByteArray {
         val request = Request.Builder().url(base + path).header("User-Agent", userAgent)
         if (token != null) request.header("Authorization", "Bearer $token")
+        if (relayHeaders.isNotEmpty()) {
+            require(path.startsWith("/api/external-libraries/") && path.endsWith("/object"))
+            for ((name, value) in relayHeaders) {
+                require(name in setOf("X-DF-Target", "X-DF-Authorization", "x-amz-content-sha256", "x-amz-date"))
+                request.header(name, value)
+            }
+        }
         val data = body ?: if (method in setOf("POST", "PUT", "PATCH")) ByteArray(0) else null
         val payload = data?.let { bytes ->
             object : RequestBody() {

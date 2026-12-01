@@ -3,6 +3,8 @@
 pub mod assets;
 pub mod auth;
 pub mod devices;
+pub mod external_libraries;
+pub mod external_relay;
 pub mod files;
 pub mod folders;
 pub mod health;
@@ -19,6 +21,8 @@ use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .merge(external_libraries::routes())
+        .merge(external_relay::routes())
         .route("/api/health", get(health::health))
         .route("/api/config", get(public::public_config))
         .route("/api/auth/register", post(auth::register))

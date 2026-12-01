@@ -28,6 +28,7 @@ export interface RequestOptions {
   /** Extra headers. */
   headers?: Record<string, string>;
   signal?: AbortSignal;
+  redirect?: RequestRedirect;
 }
 
 const BASE = ""; // Same-origin in production; Vite proxy in development.
@@ -244,6 +245,7 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
     if (effectiveToken) finalHeaders.Authorization = `Bearer ${effectiveToken}`;
     if (body !== undefined && !rawBody) finalHeaders["Content-Type"] = "application/json";
     const init: RequestInit = { method, headers: finalHeaders, signal };
+    if (opts.redirect) init.redirect = opts.redirect;
     if (rawBody !== undefined) init.body = rawBody;
     else if (body !== undefined) init.body = JSON.stringify(body);
     return init;
