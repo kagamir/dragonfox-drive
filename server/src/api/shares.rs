@@ -394,7 +394,7 @@ pub async fn get_chunk(
                     }
                 }
             }
-            let bytes = storage::read_chunk(&state, &file_id, idx)
+            let bytes = storage::read_chunk(&state, super::files::blob_id(&file_id)?, idx)
                 .await?
                 .ok_or(ApiError::NotFound)?;
             Ok((
@@ -703,7 +703,7 @@ mod tests {
     }
 
     async fn seed_chunk(state: &AppState, file_id: &str) {
-        crate::storage::write_chunk(state, file_id, 0, b"cipherbytes").await.unwrap();
+        crate::storage::write_chunk(state, crate::api::files::blob_id(file_id).unwrap(), 0, b"cipherbytes").await.unwrap();
     }
 
     #[tokio::test]
@@ -798,9 +798,10 @@ mod tests {
     async fn get_chunk_blocks_revoked_and_expired_but_not_exhausted() {
         let (state, _g) = shares_state().await;
         seed_user(&state, "u1").await;
-        seed_ready_file(&state, "f1", "u1").await;
-        seed_chunk(&state, "f1").await;
-        let mut req = create_req("f1");
+        let id = uuid::Uuid::new_v4().to_string();
+        seed_ready_file(&state, &id, "u1").await;
+        seed_chunk(&state, &id).await;
+        let mut req = create_req(&id);
         req.download_limit = Some(1);
         let res = create(State(state.clone()), auth("u1"), Json(req)).await.unwrap();
         let id = res.0["id"].as_str().unwrap().to_string();

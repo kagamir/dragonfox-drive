@@ -99,7 +99,7 @@ dragonfox-drive/
 
 ### Prerequisites
 - Rust 1.75+ (https://rustup.rs)
-- Node.js 20+ & npm
+- Node.js 22.22.2+ (22.x), 24.15+ (24.x), or 26+, with npm
 - A C compiler (for SQLite's build-time `cc`)
 
 ### Run the backend

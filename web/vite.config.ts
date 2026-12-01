@@ -138,11 +138,8 @@ export default defineConfig({
         // relative import to the real path inside the `libsodium-sumo` package.
         //
         // The rewritten leaf (`libsodium-sumo`) is intentionally NOT inlined:
-        // vitest 3's vite-node intercepts `module.exports` and writes
-        // `exports.default`, but libsodium-sumo's ESM module exposes `default`
-        // as a getter-only property, causing "Cannot set property default".
-        // Loading it natively (external) sidesteps the interception while the
-        // resolveId rewrite above still points the import at the right file.
+        // its getter-only default export must be loaded natively. The
+        // resolveId rewrite still points the import at the actual WASM loader.
         inline: ["libsodium-wrappers-sumo"],
         external: ["libsodium-sumo", /^libsodium-sumo\//],
       },

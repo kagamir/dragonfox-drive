@@ -20,6 +20,17 @@ use crate::models::FileRow;
 use crate::state::AppState;
 use crate::storage;
 
+/// File creation stores the lowercase, hyphenated UUID as both the database
+/// key and the directory name. Reject other spellings to keep that mapping
+/// one-to-one when a request or a stored share supplies a file ID.
+pub(super) fn blob_id(id: &str) -> ApiResult<uuid::Uuid> {
+    let uuid = uuid::Uuid::try_parse(id).map_err(|_| ApiError::NotFound)?;
+    if uuid.hyphenated().to_string() != id {
+        return Err(ApiError::NotFound);
+    }
+    Ok(uuid)
+}
+
 #[derive(Debug, Serialize)]
 pub struct FileMeta {
     pub id: String,
@@ -194,7 +205,7 @@ pub async fn get_chunk(
             Err(ApiError::BadRequest("file is not ready".into()))
         }
         Some(_) => {
-            let bytes = storage::read_chunk(&state, &id, idx)
+            let bytes = storage::read_chunk(&state, blob_id(&id)?, idx)
                 .await?
                 .ok_or(ApiError::NotFound)?;
             Ok((
@@ -248,8 +259,9 @@ pub async fn put_chunk(
     if exists.is_none() {
         return Err(ApiError::NotFound);
     }
-    storage::write_chunk(&state, &id, idx, &bytes).await?;
-    let path = storage::chunk_path(&state.settings.storage.data_dir, &id, idx);
+    let blob = blob_id(&id)?;
+    storage::write_chunk(&state, blob, idx, &bytes).await?;
+    let path = storage::chunk_path(&state.settings.storage.data_dir, blob, idx)?;
     sqlx::query(
         "INSERT INTO file_chunks (file_id, idx, cipher_size, storage_path) \
          VALUES (?, ?, ?, ?) \
@@ -296,18 +308,14 @@ pub async fn delete(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    // Verify ownership first so we don't touch blobs for an unknown/non-owned id.
-    let exists: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM files WHERE id = ? AND owner_id = ?")
-            .bind(&id).bind(&user.user_id)
-            .fetch_optional(&state.db).await?;
-    if exists.is_none() {
-        return Err(ApiError::NotFound);
-    }
-    sqlx::query("DELETE FROM files WHERE id = ? AND owner_id = ?")
+    let blob = blob_id(&id)?;
+    let deleted = sqlx::query("DELETE FROM files WHERE id = ? AND owner_id = ?")
         .bind(&id).bind(&user.user_id)
         .execute(&state.db).await?;
-    storage::delete_file_chunks(&state, &id).await?;
+    if deleted.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
+    }
+    storage::delete_file_chunks(&state, blob).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -423,7 +431,8 @@ pub async fn replace_content(
     // Stage the ciphertext beside the live chunk under a unique name (never
     // a fixed `chunk_0.staged`) so a concurrent replace_content call for the
     // same file can't clobber this one's staged bytes before it promotes.
-    let staged = storage::stage_chunk(&state, &id, 0, &bytes).await?;
+    let blob = blob_id(&id)?;
+    let staged = storage::stage_chunk(&state, blob, 0, &bytes).await?;
 
     // Everything from here through commit is wrapped so that ANY failure —
     // the in-tx optimistic-concurrency recheck below, or a `?`-propagated DB
@@ -431,7 +440,7 @@ pub async fn replace_content(
     // on success do we fall through to promote it over the live chunk.
     let db_result: ApiResult<String> = async {
         let now = chrono::Utc::now().to_rfc3339();
-        let path = storage::chunk_path(&state.settings.storage.data_dir, &id, 0);
+        let path = storage::chunk_path(&state.settings.storage.data_dir, blob, 0)?;
         let mut tx = state.db.begin().await?;
         let res = sqlx::query(
             "UPDATE files SET total_size = ?, chunk_count = 1, \
@@ -481,7 +490,7 @@ pub async fn replace_content(
         }
     };
 
-    storage::promote_staged_chunk(&state, &id, 0, &staged).await?;
+    storage::promote_staged_chunk(&state, blob, 0, &staged).await?;
     Ok(Json(json!({ "ok": true, "updated_at": now })))
 }
 
@@ -694,19 +703,30 @@ mod tests {
         assert!(matches!(err, ApiError::NotFound));
     }
 
+    const FILE_ID: &str = "abcd1234-5678-4abc-8123-123456789abc";
+
+    #[test]
+    fn disk_ids_must_match_the_database_uuid_spelling() {
+        for invalid in ["", "名字", "../other", "a/b", r"a\b", "abcd123456784abc8123123456789abc",
+                        "ABCD1234-5678-4ABC-8123-123456789ABC"] {
+            assert!(matches!(blob_id(invalid), Err(ApiError::NotFound)));
+        }
+        assert_eq!(blob_id(FILE_ID).unwrap().to_string(), FILE_ID);
+    }
+
     #[tokio::test]
     async fn put_chunk_writes_bytes_and_row() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        seed_ready_file(&state, "f1", "u1").await;
+        seed_ready_file(&state, FILE_ID, "u1").await;
         let body = Bytes::from_static(b"cipherdata");
         put_chunk(
             State(state.clone()), auth("u1"),
-            Path(("f1".to_string(), 0u32)), body,
+            Path((FILE_ID.to_string(), 0u32)), body,
         ).await.unwrap();
-        let on_disk = storage::read_chunk(&state, "f1", 0).await.unwrap();
+        let on_disk = storage::read_chunk(&state, blob_id(FILE_ID).unwrap(), 0).await.unwrap();
         assert_eq!(on_disk, Some(b"cipherdata".to_vec()));
-        let count: (i64,) = sqlx::query_as("SELECT count(*) FROM file_chunks WHERE file_id = 'f1'")
+        let count: (i64,) = sqlx::query_as("SELECT count(*) FROM file_chunks WHERE file_id = ?").bind(FILE_ID)
             .fetch_one(&state.db).await.unwrap();
         assert_eq!(count.0, 1);
     }
@@ -717,11 +737,11 @@ mod tests {
         // Shrink the limit so the test allocates a few bytes, not ~100 MiB.
         Arc::get_mut(&mut state.settings).unwrap().limits.max_chunk_bytes = 5;
         seed_user(&state, "u1").await;
-        seed_ready_file(&state, "f1", "u1").await;
+        seed_ready_file(&state, FILE_ID, "u1").await;
         let big = Bytes::from_static(b"123456"); // 6 bytes > 5
         let err = put_chunk(
             State(state.clone()), auth("u1"),
-            Path(("f1".to_string(), 0u32)), big,
+            Path((FILE_ID.to_string(), 0u32)), big,
         ).await.unwrap_err();
         assert!(matches!(err, ApiError::PayloadTooLarge));
     }
@@ -731,10 +751,10 @@ mod tests {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
         seed_user(&state, "u2").await;
-        seed_ready_file(&state, "f1", "u1").await;
+        seed_ready_file(&state, FILE_ID, "u1").await;
         let err = put_chunk(
             State(state.clone()), auth("u2"),
-            Path(("f1".to_string(), 0u32)), Bytes::from_static(b"x"),
+            Path((FILE_ID.to_string(), 0u32)), Bytes::from_static(b"x"),
         ).await.unwrap_err();
         assert!(matches!(err, ApiError::NotFound));
     }
@@ -743,13 +763,13 @@ mod tests {
     async fn get_chunk_returns_stored_bytes() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        seed_ready_file(&state, "f1", "u1").await;
-        storage::write_chunk(&state, "f1", 0, b"payload").await.unwrap();
-        sqlx::query("UPDATE files SET status = 'ready' WHERE id = 'f1'")
+        seed_ready_file(&state, FILE_ID, "u1").await;
+        storage::write_chunk(&state, blob_id(FILE_ID).unwrap(), 0, b"payload").await.unwrap();
+        sqlx::query("UPDATE files SET status = 'ready' WHERE id = ?").bind(FILE_ID)
             .execute(&state.db).await.unwrap();
         let resp = get_chunk(
             State(state.clone()), auth("u1"),
-            Path(("f1".to_string(), 0u32)),
+            Path((FILE_ID.to_string(), 0u32)),
         ).await.unwrap().into_response();
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
@@ -760,13 +780,13 @@ mod tests {
     async fn finalize_marks_ready_when_chunk_count_matches() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        seed_ready_file(&state, "f1", "u1").await;
-        storage::write_chunk(&state, "f1", 0, b"x").await.unwrap();
+        seed_ready_file(&state, FILE_ID, "u1").await;
+        storage::write_chunk(&state, blob_id(FILE_ID).unwrap(), 0, b"x").await.unwrap();
         sqlx::query("INSERT INTO file_chunks (file_id, idx, cipher_size, storage_path) \
-                     VALUES ('f1', 0, 1, 'p')")
+                     VALUES (?, 0, 1, 'p')").bind(FILE_ID)
             .execute(&state.db).await.unwrap();
-        finalize(State(state.clone()), auth("u1"), Path("f1".into())).await.unwrap();
-        let row: (String,) = sqlx::query_as("SELECT status FROM files WHERE id = 'f1'")
+        finalize(State(state.clone()), auth("u1"), Path(FILE_ID.into())).await.unwrap();
+        let row: (String,) = sqlx::query_as("SELECT status FROM files WHERE id = ?").bind(FILE_ID)
             .fetch_one(&state.db).await.unwrap();
         assert_eq!(row.0, "ready");
     }
@@ -776,8 +796,8 @@ mod tests {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
         // file declares chunk_count=1 but no chunk rows exist
-        seed_ready_file(&state, "f1", "u1").await;
-        let err = finalize(State(state.clone()), auth("u1"), Path("f1".into())).await.unwrap_err();
+        seed_ready_file(&state, FILE_ID, "u1").await;
+        let err = finalize(State(state.clone()), auth("u1"), Path(FILE_ID.into())).await.unwrap_err();
         assert!(matches!(err, ApiError::BadRequest(_)));
     }
 
@@ -785,13 +805,13 @@ mod tests {
     async fn delete_hard_deletes_row_and_removes_chunks() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        seed_ready_file(&state, "f1", "u1").await;
-        storage::write_chunk(&state, "f1", 0, b"abc").await.unwrap();
-        delete(State(state.clone()), auth("u1"), Path("f1".into())).await.unwrap();
-        let row: Option<(String,)> = sqlx::query_as("SELECT id FROM files WHERE id = 'f1'")
+        seed_ready_file(&state, FILE_ID, "u1").await;
+        storage::write_chunk(&state, blob_id(FILE_ID).unwrap(), 0, b"abc").await.unwrap();
+        delete(State(state.clone()), auth("u1"), Path(FILE_ID.into())).await.unwrap();
+        let row: Option<(String,)> = sqlx::query_as("SELECT id FROM files WHERE id = ?").bind(FILE_ID)
             .fetch_optional(&state.db).await.unwrap();
         assert!(row.is_none(), "hard delete must remove the row entirely");
-        assert!(storage::read_chunk(&state, "f1", 0).await.unwrap().is_none());
+        assert!(storage::read_chunk(&state, blob_id(FILE_ID).unwrap(), 0).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -799,8 +819,8 @@ mod tests {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
         seed_user(&state, "u2").await;
-        seed_ready_file(&state, "f1", "u1").await;
-        let err = delete(State(state.clone()), auth("u2"), Path("f1".into())).await.unwrap_err();
+        seed_ready_file(&state, FILE_ID, "u1").await;
+        let err = delete(State(state.clone()), auth("u2"), Path(FILE_ID.into())).await.unwrap_err();
         assert!(matches!(err, ApiError::NotFound));
     }
 
@@ -808,16 +828,16 @@ mod tests {
     async fn patch_move_updates_parent_and_file_key() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        seed_ready_file(&state, "f1", "u1").await;
+        seed_ready_file(&state, FILE_ID, "u1").await;
         patch_move(
-            State(state.clone()), auth("u1"), Path("f1".into()),
+            State(state.clone()), auth("u1"), Path(FILE_ID.into()),
             Json(json!({
                 "encrypted_parent_id": "encP", "encrypted_parent_id_nonce": "encPn",
                 "encrypted_file_key": "newK", "encrypted_file_key_nonce": "newKn",
             })),
         ).await.unwrap();
         let row: (Option<String>, String) = sqlx::query_as(
-            "SELECT encrypted_parent_id, encrypted_file_key FROM files WHERE id = 'f1'")
+            "SELECT encrypted_parent_id, encrypted_file_key FROM files WHERE id = ?").bind(FILE_ID)
             .fetch_one(&state.db).await.unwrap();
         assert_eq!(row.0.as_deref(), Some("encP"));
         assert_eq!(row.1, "newK");
@@ -828,9 +848,9 @@ mod tests {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
         seed_user(&state, "u2").await;
-        seed_ready_file(&state, "f1", "u1").await;
+        seed_ready_file(&state, FILE_ID, "u1").await;
         let err = patch_move(
-            State(state.clone()), auth("u2"), Path("f1".into()),
+            State(state.clone()), auth("u2"), Path(FILE_ID.into()),
             Json(json!({
                 "encrypted_parent_id": null, "encrypted_parent_id_nonce": null,
                 "encrypted_file_key": "k", "encrypted_file_key_nonce": "kn",
@@ -843,17 +863,17 @@ mod tests {
     async fn list_chunks_returns_indices_chunk_count_and_status() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        seed_ready_file(&state, "f1", "u1").await;
+        seed_ready_file(&state, FILE_ID, "u1").await;
         // file declares chunk_count=1 in seed_ready_file; override to 3
-        sqlx::query("UPDATE files SET chunk_count = 3 WHERE id = 'f1'")
+        sqlx::query("UPDATE files SET chunk_count = 3 WHERE id = ?").bind(FILE_ID)
             .execute(&state.db).await.unwrap();
-        storage::write_chunk(&state, "f1", 0, b"a").await.unwrap();
-        storage::write_chunk(&state, "f1", 2, b"c").await.unwrap();
+        storage::write_chunk(&state, blob_id(FILE_ID).unwrap(), 0, b"a").await.unwrap();
+        storage::write_chunk(&state, blob_id(FILE_ID).unwrap(), 2, b"c").await.unwrap();
         sqlx::query("INSERT INTO file_chunks (file_id, idx, cipher_size, storage_path) \
-                     VALUES ('f1', 0, 1, 'p0'), ('f1', 2, 1, 'p2')")
+                     VALUES (?1, 0, 1, 'p0'), (?1, 2, 1, 'p2')").bind(FILE_ID)
             .execute(&state.db).await.unwrap();
 
-        let res = list_chunks(State(state.clone()), auth("u1"), Path("f1".into()))
+        let res = list_chunks(State(state.clone()), auth("u1"), Path(FILE_ID.into()))
             .await.unwrap();
         let v = res.0;
         assert_eq!(v["indices"], serde_json::json!([0, 2]));
@@ -866,8 +886,8 @@ mod tests {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
         seed_user(&state, "u2").await;
-        seed_ready_file(&state, "f1", "u1").await;
-        let err = list_chunks(State(state.clone()), auth("u2"), Path("f1".into()))
+        seed_ready_file(&state, FILE_ID, "u1").await;
+        let err = list_chunks(State(state.clone()), auth("u2"), Path(FILE_ID.into()))
             .await.unwrap_err();
         assert!(matches!(err, ApiError::NotFound));
     }
@@ -876,8 +896,8 @@ mod tests {
     async fn list_chunks_empty_for_fresh_pending() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        seed_ready_file(&state, "f1", "u1").await;
-        let res = list_chunks(State(state.clone()), auth("u1"), Path("f1".into()))
+        seed_ready_file(&state, FILE_ID, "u1").await;
+        let res = list_chunks(State(state.clone()), auth("u1"), Path(FILE_ID.into()))
             .await.unwrap();
         assert_eq!(res.0["indices"], serde_json::json!([]));
         assert_eq!(res.0["chunk_count"], 1);
@@ -887,21 +907,21 @@ mod tests {
     async fn put_chunk_is_idempotent_on_re_put() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        seed_ready_file(&state, "f1", "u1").await;
+        seed_ready_file(&state, FILE_ID, "u1").await;
         put_chunk(
             State(state.clone()), auth("u1"),
-            Path(("f1".to_string(), 0u32)), Bytes::from_static(b"first"),
+            Path((FILE_ID.to_string(), 0u32)), Bytes::from_static(b"first"),
         ).await.unwrap();
         put_chunk(
             State(state.clone()), auth("u1"),
-            Path(("f1".to_string(), 0u32)), Bytes::from_static(b"second"),
+            Path((FILE_ID.to_string(), 0u32)), Bytes::from_static(b"second"),
         ).await.unwrap();
         let count: (i64,) = sqlx::query_as(
-            "SELECT count(*) FROM file_chunks WHERE file_id = 'f1' AND idx = 0")
+            "SELECT count(*) FROM file_chunks WHERE file_id = ? AND idx = 0").bind(FILE_ID)
             .fetch_one(&state.db).await.unwrap();
         assert_eq!(count.0, 1, "re-put must update, not duplicate");
         assert_eq!(
-            storage::read_chunk(&state, "f1", 0).await.unwrap(),
+            storage::read_chunk(&state, blob_id(FILE_ID).unwrap(), 0).await.unwrap(),
             Some(b"second".to_vec()),
         );
     }
@@ -914,16 +934,16 @@ mod tests {
         sqlx::query(
             "INSERT INTO files (id, owner_id, status, total_size, chunk_count, \
              encrypted_file_key, encrypted_file_key_nonce) \
-             VALUES ('f1', 'u1', 'pending', 30, 3, 'k', 'kn')",
-        ).execute(&state.db).await.unwrap();
+             VALUES (?, 'u1', 'pending', 30, 3, 'k', 'kn')",
+        ).bind(FILE_ID).execute(&state.db).await.unwrap();
         for i in 0..3u32 {
-            storage::write_chunk(&state, "f1", i, b"x").await.unwrap();
+            storage::write_chunk(&state, blob_id(FILE_ID).unwrap(), i, b"x").await.unwrap();
             sqlx::query("INSERT INTO file_chunks (file_id, idx, cipher_size, storage_path) \
-                         VALUES ('f1', ?, 1, 'p')")
+                         VALUES (?, ?, 1, 'p')").bind(FILE_ID)
                 .bind(i as i32).execute(&state.db).await.unwrap();
         }
-        finalize(State(state.clone()), auth("u1"), Path("f1".into())).await.unwrap();
-        let row: (String,) = sqlx::query_as("SELECT status FROM files WHERE id = 'f1'")
+        finalize(State(state.clone()), auth("u1"), Path(FILE_ID.into())).await.unwrap();
+        let row: (String,) = sqlx::query_as("SELECT status FROM files WHERE id = ?").bind(FILE_ID)
             .fetch_one(&state.db).await.unwrap();
         assert_eq!(row.0, "ready");
     }
@@ -938,7 +958,7 @@ mod tests {
              VALUES (?, ?, 'ready', 3, 1, 'oldK', 'oldKn', 'oldM', 'oldMn')",
         )
         .bind(id).bind(owner).execute(&state.db).await.unwrap();
-        storage::write_chunk(state, id, 0, b"old").await.unwrap();
+        storage::write_chunk(state, blob_id(id).unwrap(), 0, b"old").await.unwrap();
         sqlx::query(
             "INSERT INTO file_chunks (file_id, idx, cipher_size, storage_path) \
              VALUES (?, 0, 3, 'p')",
@@ -967,19 +987,19 @@ mod tests {
     async fn replace_content_swaps_row_and_chunk() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        let stamp = seed_replaceable_file(&state, "f1", "u1").await;
+        let stamp = seed_replaceable_file(&state, FILE_ID, "u1").await;
         // A stray idx-1 chunk row (e.g. left over from a bug, or a file that
         // was replaced before it was ever multi-chunk in some odd history).
         // chunk_count stays 1 so the pre-check still passes; replace_content
         // must clean this up regardless.
         sqlx::query(
             "INSERT INTO file_chunks (file_id, idx, cipher_size, storage_path) \
-             VALUES ('f1', 1, 9, 'stray')",
-        )
+             VALUES (?, 1, 9, 'stray')",
+        ).bind(FILE_ID)
         .execute(&state.db).await.unwrap();
 
         let res = replace_content(
-            State(state.clone()), auth("u1"), Path("f1".into()),
+            State(state.clone()), auth("u1"), Path(FILE_ID.into()),
             Json(replace_req(&stamp)),
         ).await.unwrap();
         assert_eq!(res.0["ok"], true);
@@ -988,7 +1008,7 @@ mod tests {
 
         let row: (i64, i32, String, String, String) = sqlx::query_as(
             "SELECT total_size, chunk_count, encrypted_file_key, \
-             encrypted_manifest, updated_at FROM files WHERE id = 'f1'")
+             encrypted_manifest, updated_at FROM files WHERE id = ?").bind(FILE_ID)
             .fetch_one(&state.db).await.unwrap();
         assert_eq!(row.0, 5);
         assert_eq!(row.1, 1);
@@ -996,15 +1016,15 @@ mod tests {
         assert_eq!(row.3, "newM");
         assert_eq!(row.4, new_stamp);
         assert_eq!(
-            storage::read_chunk(&state, "f1", 0).await.unwrap(),
+            storage::read_chunk(&state, blob_id(FILE_ID).unwrap(), 0).await.unwrap(),
             Some(b"fresh".to_vec())
         );
         let (cipher_size,): (i64,) = sqlx::query_as(
-            "SELECT cipher_size FROM file_chunks WHERE file_id = 'f1' AND idx = 0")
+            "SELECT cipher_size FROM file_chunks WHERE file_id = ? AND idx = 0").bind(FILE_ID)
             .fetch_one(&state.db).await.unwrap();
         assert_eq!(cipher_size, 5);
         let stray: Option<(i32,)> = sqlx::query_as(
-            "SELECT idx FROM file_chunks WHERE file_id = 'f1' AND idx = 1")
+            "SELECT idx FROM file_chunks WHERE file_id = ? AND idx = 1").bind(FILE_ID)
             .fetch_optional(&state.db).await.unwrap();
         assert!(stray.is_none(), "the stray idx-1 row must be deleted by the replace");
     }
@@ -1013,13 +1033,13 @@ mod tests {
     async fn replace_content_leaves_no_staged_files_behind() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        let stamp = seed_replaceable_file(&state, "f1", "u1").await;
+        let stamp = seed_replaceable_file(&state, FILE_ID, "u1").await;
         replace_content(
-            State(state.clone()), auth("u1"), Path("f1".into()),
+            State(state.clone()), auth("u1"), Path(FILE_ID.into()),
             Json(replace_req(&stamp)),
         ).await.unwrap();
 
-        let chunk_path = storage::chunk_path(&state.settings.storage.data_dir, "f1", 0);
+        let chunk_path = storage::chunk_path(&state.settings.storage.data_dir, blob_id(FILE_ID).unwrap(), 0).unwrap();
         let dir = chunk_path.parent().unwrap();
         let mut staged_siblings = 0;
         let mut rd = tokio::fs::read_dir(dir).await.unwrap();
@@ -1039,9 +1059,9 @@ mod tests {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
         seed_user(&state, "u2").await;
-        let stamp = seed_replaceable_file(&state, "f1", "u1").await;
+        let stamp = seed_replaceable_file(&state, FILE_ID, "u1").await;
         let err = replace_content(
-            State(state.clone()), auth("u2"), Path("f1".into()),
+            State(state.clone()), auth("u2"), Path(FILE_ID.into()),
             Json(replace_req(&stamp)),
         ).await.unwrap_err();
         assert!(matches!(err, ApiError::NotFound));
@@ -1051,9 +1071,9 @@ mod tests {
     async fn replace_content_rejects_non_ready_file() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        seed_ready_file(&state, "f1", "u1").await; // helper seeds status='pending'
+        seed_ready_file(&state, FILE_ID, "u1").await; // helper seeds status='pending'
         let err = replace_content(
-            State(state.clone()), auth("u1"), Path("f1".into()),
+            State(state.clone()), auth("u1"), Path(FILE_ID.into()),
             Json(replace_req("whatever")),
         ).await.unwrap_err();
         assert!(matches!(err, ApiError::BadRequest(_)));
@@ -1063,11 +1083,11 @@ mod tests {
     async fn replace_content_rejects_multi_chunk_file() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        let stamp = seed_replaceable_file(&state, "f1", "u1").await;
-        sqlx::query("UPDATE files SET chunk_count = 2 WHERE id = 'f1'")
+        let stamp = seed_replaceable_file(&state, FILE_ID, "u1").await;
+        sqlx::query("UPDATE files SET chunk_count = 2 WHERE id = ?").bind(FILE_ID)
             .execute(&state.db).await.unwrap();
         let err = replace_content(
-            State(state.clone()), auth("u1"), Path("f1".into()),
+            State(state.clone()), auth("u1"), Path(FILE_ID.into()),
             Json(replace_req(&stamp)),
         ).await.unwrap_err();
         assert!(matches!(err, ApiError::BadRequest(_)));
@@ -1077,19 +1097,19 @@ mod tests {
     async fn replace_content_returns_409_on_stale_stamp_and_keeps_old_content() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        seed_replaceable_file(&state, "f1", "u1").await;
+        seed_replaceable_file(&state, FILE_ID, "u1").await;
         let err = replace_content(
-            State(state.clone()), auth("u1"), Path("f1".into()),
+            State(state.clone()), auth("u1"), Path(FILE_ID.into()),
             Json(replace_req("2000-01-01T00:00:00+00:00")),
         ).await.unwrap_err();
         assert!(matches!(err, ApiError::Conflict(_)));
         // old content untouched on every failure path
         assert_eq!(
-            storage::read_chunk(&state, "f1", 0).await.unwrap(),
+            storage::read_chunk(&state, blob_id(FILE_ID).unwrap(), 0).await.unwrap(),
             Some(b"old".to_vec())
         );
         let (key,): (String,) = sqlx::query_as(
-            "SELECT encrypted_file_key FROM files WHERE id = 'f1'")
+            "SELECT encrypted_file_key FROM files WHERE id = ?").bind(FILE_ID)
             .fetch_one(&state.db).await.unwrap();
         assert_eq!(key, "oldK");
     }
@@ -1098,11 +1118,11 @@ mod tests {
     async fn replace_content_rejects_zero_total_size() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        let stamp = seed_replaceable_file(&state, "f1", "u1").await;
+        let stamp = seed_replaceable_file(&state, FILE_ID, "u1").await;
         let mut req = replace_req(&stamp);
         req.total_size = 0;
         let err = replace_content(
-            State(state.clone()), auth("u1"), Path("f1".into()), Json(req),
+            State(state.clone()), auth("u1"), Path(FILE_ID.into()), Json(req),
         ).await.unwrap_err();
         assert!(matches!(err, ApiError::BadRequest(_)));
     }
@@ -1111,11 +1131,11 @@ mod tests {
     async fn replace_content_returns_413_over_cap() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        let stamp = seed_replaceable_file(&state, "f1", "u1").await;
+        let stamp = seed_replaceable_file(&state, FILE_ID, "u1").await;
         let mut req = replace_req(&stamp);
         req.total_size = REPLACE_MAX_PLAINTEXT_BYTES + 1;
         let err = replace_content(
-            State(state.clone()), auth("u1"), Path("f1".into()), Json(req),
+            State(state.clone()), auth("u1"), Path(FILE_ID.into()), Json(req),
         ).await.unwrap_err();
         assert!(matches!(err, ApiError::PayloadTooLarge));
     }
@@ -1124,11 +1144,11 @@ mod tests {
     async fn replace_content_rejects_invalid_base64() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        let stamp = seed_replaceable_file(&state, "f1", "u1").await;
+        let stamp = seed_replaceable_file(&state, FILE_ID, "u1").await;
         let mut req = replace_req(&stamp);
         req.chunk = "!!! not base64 !!!".into();
         let err = replace_content(
-            State(state.clone()), auth("u1"), Path("f1".into()), Json(req),
+            State(state.clone()), auth("u1"), Path(FILE_ID.into()), Json(req),
         ).await.unwrap_err();
         assert!(matches!(err, ApiError::BadRequest(_)));
     }

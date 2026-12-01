@@ -214,13 +214,16 @@ pub async fn delete(
         .iter()
         .map(|v| v.as_str().map(|s| s.to_string()).ok_or_else(|| ApiError::BadRequest("folder_ids must be strings".into())))
         .collect::<Result<_, _>>()?;
-    let file_ids: Vec<String> = req
+    let file_ids: Vec<uuid::Uuid> = req
         .get("file_ids")
         .and_then(|v| v.as_array())
         .ok_or_else(|| ApiError::BadRequest("file_ids must be an array".into()))?
         .iter()
-        .map(|v| v.as_str().map(|s| s.to_string()).ok_or_else(|| ApiError::BadRequest("file_ids must be strings".into())))
-        .collect::<Result<_, _>>()?;
+        .map(|v| {
+            let id = v.as_str().ok_or_else(|| ApiError::BadRequest("file_ids must be strings".into()))?;
+            super::files::blob_id(id)
+        })
+        .collect::<ApiResult<_>>()?;
 
     if !folder_ids.contains(&id) {
         return Err(ApiError::BadRequest("target id must be included in folder_ids".into()));
@@ -247,7 +250,7 @@ pub async fn delete(
         qb.push_bind(&user.user_id).push(" AND id IN (");
         let mut sep = qb.separated(", ");
         for fid in &file_ids {
-            sep.push_bind(fid);
+            sep.push_bind(fid.to_string());
         }
         sep.push_unseparated(")");
         let res = qb.build().execute(&mut *tx).await?;
@@ -259,7 +262,7 @@ pub async fn delete(
     tx.commit().await?;
 
     for fid in &file_ids {
-        storage::delete_file_chunks(&state, fid).await?;
+        storage::delete_file_chunks(&state, *fid).await?;
     }
     Ok(Json(json!({ "ok": true, "deleted_folders": folder_ids.len(), "deleted_files": file_ids.len() })))
 }
@@ -448,9 +451,10 @@ mod tests {
         let (state, _g) = folders_state().await;
         seed_user(&state, "u1").await;
         sqlx::query("INSERT INTO folders (id, owner_id, encrypted_folder_key, encrypted_folder_key_nonce, encrypted_name, encrypted_name_nonce) VALUES ('fo','u1','k','kn','n','nn'),('ch','u1','k','kn','n','nn')").execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO files (id, owner_id, status, total_size, chunk_count, encrypted_file_key, encrypted_file_key_nonce) VALUES ('fi','u1','ready',1,1,'k','kn')").execute(&state.db).await.unwrap();
+        let file_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO files (id, owner_id, status, total_size, chunk_count, encrypted_file_key, encrypted_file_key_nonce) VALUES (?,'u1','ready',1,1,'k','kn')").bind(&file_id).execute(&state.db).await.unwrap();
         let res = delete(State(state.clone()), auth("u1"), Path("fo".into()),
-            Json(json!({ "folder_ids": ["fo","ch"], "file_ids": ["fi"] }))).await.unwrap();
+            Json(json!({ "folder_ids": ["fo","ch"], "file_ids": [file_id] }))).await.unwrap();
         assert_eq!(res.0["deleted_folders"], 2);
         assert_eq!(res.0["deleted_files"], 1);
         let (fc,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM folders WHERE owner_id='u1'").fetch_one(&state.db).await.unwrap();

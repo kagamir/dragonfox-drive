@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { setActivePinia, createPinia } from "pinia";
 import { flushPromises } from "@vue/test-utils";
 import { parseManifest, toBase64, type Manifest } from "@/crypto/file";
@@ -120,6 +120,9 @@ function listingFile(id: string): FileMeta {
 describe("files store", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:x");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     createMock.mockClear();
     putManifestMock.mockClear();
     putChunkMock.mockClear();
@@ -133,6 +136,8 @@ describe("files store", () => {
     (globalThis as unknown as { MediaSource: unknown }).MediaSource =
       class { static isTypeSupported = () => true; };
   });
+
+  afterEach(() => vi.restoreAllMocks());
 
   it("updates cached names, media types and source dates when a remote manifest changes or disappears", async () => {
     useAuthStore().masterKey = new Uint8Array(32);
@@ -385,10 +390,6 @@ describe("files store", () => {
   it("download fetches every chunk and decrypts it", async () => {
     const auth = useAuthStore();
     auth.masterKey = new Uint8Array(32) as any;
-    vi.stubGlobal("URL", {
-      createObjectURL: vi.fn(() => "blob:x"),
-      revokeObjectURL: vi.fn(),
-    });
     const files = useFilesStore();
     const meta = {
       id: "f1", owner_id: "u", status: "ready" as const,
@@ -398,6 +399,8 @@ describe("files store", () => {
       created_at: "", updated_at: "",
     };
     await files.download(meta);
+    expect(HTMLAnchorElement.prototype.click).toHaveBeenCalledOnce();
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:x");
     expect(getChunkMock).toHaveBeenCalledWith("f1", 0, expect.any(AbortSignal));
     expect(getChunkMock).toHaveBeenCalledWith("f1", 1, expect.any(AbortSignal));
     expect((cryptoApi.decryptChunk as any)).toHaveBeenCalledTimes(2);
@@ -440,8 +443,7 @@ describe("files store", () => {
   it("openPreview decrypts and opens a modal payload for a small text file", async () => {
     const auth = useAuthStore();
     auth.masterKey = new Uint8Array(32) as any;
-    const createObjectURL = vi.fn(() => "blob:p");
-    vi.stubGlobal("URL", { createObjectURL, revokeObjectURL: vi.fn() });
+    vi.mocked(URL.createObjectURL).mockReturnValue("blob:p");
     const files = useFilesStore();
     const meta = {
       id: "f1", owner_id: "u", status: "ready" as const,
@@ -462,29 +464,25 @@ describe("files store", () => {
     ["text/plain", "text", "text/plain"],
   ])("opens .JPG with declared MIME %j as %s", async (mime, kind, blobType) => {
     useAuthStore().masterKey = new Uint8Array(32);
-    const makeUrl = vi.fn((_blob: Blob) => "blob:preview");
-    vi.stubGlobal("URL", { createObjectURL: makeUrl, revokeObjectURL: vi.fn() });
-    try {
-      vi.mocked(cryptoApi.decryptManifestWithKey).mockResolvedValueOnce({
-        version: 1, name: "photo.JPG", mime, size: 2, created_at: "",
-        iv_base: "AAAA", content_id: "ab".repeat(16), chunk_size: 4 * 1024 * 1024,
-      });
-      const store = useFilesStore();
-      await store.openPreview({
-        id: "f1", owner_id: "u", status: "ready", total_size: 2, chunk_count: 1,
-        encrypted_manifest: "YQ==", encrypted_manifest_nonce: "YQ==",
-        encrypted_file_key: "YQ==", encrypted_file_key_nonce: "YQ==", created_at: "", updated_at: "",
-      });
-      expect(store.preview?.kind).toBe(kind);
-      expect(makeUrl.mock.calls[0][0].type).toBe(blobType);
-      expect(store.preview?.previewBlob).toBe(makeUrl.mock.calls[0][0]);
-    } finally { vi.unstubAllGlobals(); }
+    const makeUrl = vi.mocked(URL.createObjectURL).mockReturnValue("blob:preview");
+    vi.mocked(cryptoApi.decryptManifestWithKey).mockResolvedValueOnce({
+      version: 1, name: "photo.JPG", mime, size: 2, created_at: "",
+      iv_base: "AAAA", content_id: "ab".repeat(16), chunk_size: 4 * 1024 * 1024,
+    });
+    const store = useFilesStore();
+    await store.openPreview({
+      id: "f1", owner_id: "u", status: "ready", total_size: 2, chunk_count: 1,
+      encrypted_manifest: "YQ==", encrypted_manifest_nonce: "YQ==",
+      encrypted_file_key: "YQ==", encrypted_file_key_nonce: "YQ==", created_at: "", updated_at: "",
+    });
+    expect(store.preview?.kind).toBe(kind);
+    expect(store.preview?.previewBlob?.type).toBe(blobType);
+    expect(store.preview?.previewBlob).toBe(makeUrl.mock.calls[0][0]);
   });
 
   it("openPreview rejects files that are too large to preview", async () => {
     const auth = useAuthStore();
     auth.masterKey = new Uint8Array(32) as any;
-    vi.stubGlobal("URL", { createObjectURL: vi.fn(), revokeObjectURL: vi.fn() });
     const files = useFilesStore();
     // decryptManifestWithKey mock returns size: 2; force it over the text cap
     (cryptoApi.decryptManifestWithKey as any).mockResolvedValueOnce({
@@ -506,7 +504,6 @@ describe("files store", () => {
   it("openPreview rejects unsupported file kinds with a distinct message", async () => {
     const auth = useAuthStore();
     auth.masterKey = new Uint8Array(32) as any;
-    vi.stubGlobal("URL", { createObjectURL: vi.fn(), revokeObjectURL: vi.fn() });
     (cryptoApi.decryptManifestWithKey as any).mockResolvedValueOnce({
       name: "doc.pdf", mime: "application/pdf", size: 100,
       iv_base: "iv==", content_id: "ab".repeat(16), chunk_size: 4 * 1024 * 1024,
@@ -528,11 +525,7 @@ describe("files store", () => {
   it("openPreview revokes the prior blob URL on consecutive opens", async () => {
     const auth = useAuthStore();
     auth.masterKey = new Uint8Array(32) as any;
-    const createObjectURL = vi.fn()
-      .mockReturnValueOnce("blob:A")
-      .mockReturnValueOnce("blob:B");
-    const revokeObjectURL = vi.fn();
-    vi.stubGlobal("URL", { createObjectURL, revokeObjectURL });
+    vi.mocked(URL.createObjectURL).mockReturnValueOnce("blob:A").mockReturnValueOnce("blob:B");
     const files = useFilesStore();
     const meta = {
       id: "f1", owner_id: "u", status: "ready" as const,
@@ -543,15 +536,14 @@ describe("files store", () => {
     };
     await files.openPreview(meta);
     await files.openPreview(meta);
-    expect(revokeObjectURL).toHaveBeenCalledWith("blob:A");
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:A");
     expect(files.preview!.url).toBe("blob:B");
   });
 
   it("closePreview revokes the url and clears state", async () => {
     const auth = useAuthStore();
     auth.masterKey = new Uint8Array(32) as any;
-    const revoke = vi.fn();
-    vi.stubGlobal("URL", { createObjectURL: vi.fn(() => "blob:p"), revokeObjectURL: revoke });
+    vi.mocked(URL.createObjectURL).mockReturnValue("blob:p");
     const files = useFilesStore();
     const meta = {
       id: "f1", owner_id: "u", status: "ready" as const,
@@ -562,7 +554,7 @@ describe("files store", () => {
     };
     await files.openPreview(meta);
     files.closePreview();
-    expect(revoke).toHaveBeenCalledWith("blob:p");
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:p");
     expect(files.preview).toBeNull();
   });
 
@@ -578,46 +570,43 @@ describe("files store", () => {
     const manifest = { version: 1, name: "image.jpg", mime: "image/jpeg", size: 3, created_at: "",
       iv_base: "AAAA", content_id: "ab".repeat(16), chunk_size: 4 * 1024 * 1024 };
     for (let i = 0; i < 5; i++) vi.mocked(cryptoApi.decryptManifestWithKey).mockResolvedValueOnce(manifest);
-    const create = vi.fn().mockReturnValueOnce("blob:a").mockReturnValueOnce("blob:b");
-    const revoke = vi.fn();
-    vi.stubGlobal("URL", { createObjectURL: create, revokeObjectURL: revoke });
-    try {
-      await store.openPreview(original);
-      getChunkMock.mockRejectedValueOnce(new Error("file unavailable"));
-      await store.openPreview({ ...original, id: "unavailable" });
-      expect(store.preview?.url).toBe("blob:a");
-      expect(store.error).toBe("file unavailable");
-      expect(revoke).not.toHaveBeenCalled();
+    const create = vi.mocked(URL.createObjectURL).mockReturnValueOnce("blob:a").mockReturnValueOnce("blob:b");
+    const revoke = vi.mocked(URL.revokeObjectURL);
+    await store.openPreview(original);
+    getChunkMock.mockRejectedValueOnce(new Error("file unavailable"));
+    await store.openPreview({ ...original, id: "unavailable" });
+    expect(store.preview?.url).toBe("blob:a");
+    expect(store.error).toBe("file unavailable");
+    expect(revoke).not.toHaveBeenCalled();
 
-      async function pending(id: string) {
-        let resolve!: (v: Response) => void;
-        const started = new Promise<void>((ready) => {
-          getChunkMock.mockImplementationOnce(() => new Promise<Response>((r) => { resolve = r; ready(); }));
-        });
-        const done = store.openPreview({ ...original, id });
-        await started;
-        const signal = getChunkMock.mock.lastCall?.[2] as AbortSignal;
-        expect(store.previewLoading).toBe(true);
-        return { done, finish: () => resolve(new Response(new Uint8Array([1]))), signal };
-      }
-      const slow = await pending("old");
-      await store.openPreview({ ...original, id: "new" });
-      expect(slow.signal.aborted).toBe(true);
-      slow.finish();
-      await slow.done;
-      expect(store.preview?.meta.id).toBe("new");
-      expect(revoke).toHaveBeenCalledWith("blob:a");
-      const closed = await pending("closed");
-      store.closePreview();
-      expect(closed.signal.aborted).toBe(true);
-      closed.finish();
-      await closed.done;
-      expect(store.preview).toBeNull();
-      expect(store.error).toBeNull();
-      expect(store.previewLoading).toBe(false);
-      expect(create).toHaveBeenCalledTimes(2);
-      expect(revoke).toHaveBeenCalledWith("blob:b");
-    } finally { vi.unstubAllGlobals(); }
+    async function pending(id: string) {
+      let resolve!: (v: Response) => void;
+      const started = new Promise<void>((ready) => {
+        getChunkMock.mockImplementationOnce(() => new Promise<Response>((r) => { resolve = r; ready(); }));
+      });
+      const done = store.openPreview({ ...original, id });
+      await started;
+      const signal = getChunkMock.mock.lastCall?.[2] as AbortSignal;
+      expect(store.previewLoading).toBe(true);
+      return { done, finish: () => resolve(new Response(new Uint8Array([1]))), signal };
+    }
+    const slow = await pending("old");
+    await store.openPreview({ ...original, id: "new" });
+    expect(slow.signal.aborted).toBe(true);
+    slow.finish();
+    await slow.done;
+    expect(store.preview?.meta.id).toBe("new");
+    expect(revoke).toHaveBeenCalledWith("blob:a");
+    const closed = await pending("closed");
+    store.closePreview();
+    expect(closed.signal.aborted).toBe(true);
+    closed.finish();
+    await closed.done;
+    expect(store.preview).toBeNull();
+    expect(store.error).toBeNull();
+    expect(store.previewLoading).toBe(false);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(revoke).toHaveBeenCalledWith("blob:b");
   });
 
   it("openPreview routes an MP4 to the MSE player payload", async () => {
@@ -650,10 +639,7 @@ describe("files store", () => {
   it("openPreview falls back to blob for a non-MP4 small video", async () => {
     const auth = useAuthStore();
     auth.masterKey = new Uint8Array(32) as any;
-    vi.stubGlobal("URL", {
-      createObjectURL: vi.fn(() => "blob:webm"),
-      revokeObjectURL: vi.fn(),
-    });
+    vi.mocked(URL.createObjectURL).mockReturnValue("blob:webm");
     (cryptoApi.decryptManifestWithKey as any).mockResolvedValue({
       name: "clip.webm", mime: "video/webm", size: 1000,
       iv_base: "iv==", content_id: "ab".repeat(16), chunk_size: 4 * 1024 * 1024,
@@ -670,7 +656,6 @@ describe("files store", () => {
     expect(files.preview).not.toBeNull();
     expect(files.preview!.player).toBeNull();
     expect(files.preview!.url).toBe("blob:webm");
-    vi.unstubAllGlobals();
   });
 
   it("upload into a folder wraps fileKey with the folder key + sets parent", async () => {
@@ -795,10 +780,6 @@ describe("files store", () => {
   it("download of a folder-resident file unwraps with the folder key", async () => {
     const auth = useAuthStore();
     auth.masterKey = new Uint8Array(32) as any;
-    vi.stubGlobal("URL", {
-      createObjectURL: vi.fn(() => "blob:x"),
-      revokeObjectURL: vi.fn(),
-    });
     const folderKey = new Uint8Array(32).fill(7);
     folderKeyOfMock.mockReturnValue(folderKey);
     const files = useFilesStore();
@@ -823,10 +804,6 @@ describe("files store", () => {
     const auth = useAuthStore();
     auth.masterKey = new Uint8Array(32) as any;
     const mk = auth.masterKey;
-    vi.stubGlobal("URL", {
-      createObjectURL: vi.fn(() => "blob:x"),
-      revokeObjectURL: vi.fn(),
-    });
     const files = useFilesStore();
     const meta = {
       id: "root1", owner_id: "u", status: "ready" as const,
@@ -844,10 +821,6 @@ describe("files store", () => {
   it("download pushes a session, tracks progress, and clears it on success", async () => {
     const auth = useAuthStore();
     auth.masterKey = new Uint8Array(32) as any;
-    vi.stubGlobal("URL", {
-      createObjectURL: vi.fn(() => "blob:x"),
-      revokeObjectURL: vi.fn(),
-    });
     const files = useFilesStore();
     const meta = {
       id: "p1", owner_id: "u", status: "ready" as const,
@@ -880,10 +853,6 @@ describe("files store", () => {
   it("cancelDownload aborts and removes the session mid-flight", async () => {
     const auth = useAuthStore();
     auth.masterKey = new Uint8Array(32) as any;
-    vi.stubGlobal("URL", {
-      createObjectURL: vi.fn(() => "blob:x"),
-      revokeObjectURL: vi.fn(),
-    });
     // Stall getChunk so we can cancel before it resolves.
     let resolveGet: (v: Response) => void = () => {};
     getChunkMock.mockImplementation(
@@ -920,10 +889,6 @@ describe("files store", () => {
   it("download marks the session as error when a chunk fails", async () => {
     const auth = useAuthStore();
     auth.masterKey = new Uint8Array(32) as any;
-    vi.stubGlobal("URL", {
-      createObjectURL: vi.fn(() => "blob:x"),
-      revokeObjectURL: vi.fn(),
-    });
     getChunkMock.mockReset();
     getChunkMock.mockRejectedValue(new Error("net fail"));
     const files = useFilesStore();
