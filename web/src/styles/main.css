@@ -59,12 +59,14 @@ body {
   transition: background-color 200ms ease, color 200ms ease;
 }
 
-a {
-  color: var(--color-brand);
-  text-decoration: none;
-}
-a:hover {
-  text-decoration: underline;
+@layer base {
+  a {
+    color: var(--color-brand);
+    text-decoration: none;
+  }
+  a:hover {
+    text-decoration: underline;
+  }
 }
 
 .dark .bg-brand { color: #28160d; }

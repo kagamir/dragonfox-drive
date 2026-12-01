@@ -125,7 +125,7 @@ async function remove(entry: ExternalFile) {
         <h1 class="min-w-0 flex-1 break-words text-xl font-bold text-fg">{{ selected?.config.name ?? t("external.title") }}</h1>
         <DfButton size="sm" variant="ghost" :disabled="loading || !!operation" @click="refresh">{{ t("external.refresh") }}</DfButton>
         <DfButton v-if="selected" size="sm" :disabled="loading || !!operation" @click="input?.click()">{{ t("drive.upload") }}</DfButton>
-        <RouterLink v-else :to="{ name: 'settings', query: { tab: 'libraries' } }" class="rounded-lg bg-brand px-3 py-1.5 text-sm font-semibold text-white">{{ t("external.manage") }}</RouterLink>
+        <RouterLink v-else :to="{ name: 'settings', query: { tab: 'libraries' } }" class="rounded-lg bg-brand px-3 py-1.5 text-sm font-semibold text-white hover:bg-brand-hover hover:no-underline">{{ t("external.manage") }}</RouterLink>
       </div>
       <input ref="input" type="file" multiple hidden @change="upload" />
       <p v-if="error" role="alert" class="mb-3 rounded-lg border border-danger p-3 text-sm text-danger">{{ error }}</p>
