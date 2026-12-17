@@ -1,10 +1,11 @@
 import { FILE_CHUNK_SIZE, chunkCount } from "@/crypto/file";
-import { geometry, type Carrier } from "@/storage/decoration";
+import { geometry, validateDensity, type Carrier } from "@/storage/decoration";
 
 /** Encrypted as part of the catalog. Targets are sampled byte budgets before
  * rounding to complete rows/frames. A piece never spans two GCM chunks. */
 export interface ExternalLayout {
   carrier: Carrier;
+  dense?: boolean;
   targets: number[];
 }
 
@@ -24,7 +25,7 @@ export function* chunkPieces(layout: ExternalLayout, first: number, bytes: numbe
   for (let index = first; offset < bytes; index++) {
     const target = layout.targets[index];
     if (target === undefined) throw new Error("Incomplete external object layout.");
-    const { size, capacity } = geometry(layout.carrier, target);
+    const { size, capacity } = geometry(layout.carrier, target, layout.dense);
     const length = Math.min(capacity, bytes - offset);
     yield { index, target, size, offset, length };
     offset += length;
@@ -39,6 +40,7 @@ export function validateLayout(size: number, layout?: ExternalLayout): void {
   if (!layout || !Array.isArray(layout.targets) || layout.targets.length < count) {
     throw new Error("Invalid external object layout.");
   }
+  validateDensity(layout.carrier, layout.dense);
   let next = 0;
   for (let index = 0; index < count; index++) {
     for (const piece of chunkPieces(layout, next, cipherSize(size, index))) next = piece.index + 1;

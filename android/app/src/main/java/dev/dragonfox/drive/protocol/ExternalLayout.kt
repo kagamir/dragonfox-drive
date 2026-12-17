@@ -7,12 +7,13 @@ import org.json.JSONObject
  * A target may span several rows of pixels but never more than one GCM chunk.
  * Keep this calculation aligned with web/src/external when adding formats.
  */
-internal class ExternalLayout private constructor(val carrier: String, val targets: IntArray) {
+internal class ExternalLayout private constructor(val carrier: String, val targets: IntArray, val dense: Boolean) {
     companion object {
         fun read(file: JSONObject, size: Long): ExternalLayout? {
             if (!file.has("layout")) return null
             val layout = file.getJSONObject("layout")
             val carrier = layout.getString("carrier")
+            val dense = layout.readDense()
             val parts = layout.getJSONArray("targets")
             var remaining = size
             var pending = 0
@@ -27,11 +28,11 @@ internal class ExternalLayout private constructor(val carrier: String, val targe
                     pending = plain + 16
                     remaining -= plain
                 }
-                pending -= minOf(pending, Decoration.geometry(carrier, target).capacity)
+                pending -= minOf(pending, Decoration.geometry(carrier, target, dense).capacity)
                 target
             }
             require(pending == 0 && remaining == 0L) { "存储分片不完整" }
-            return ExternalLayout(carrier, targets)
+            return ExternalLayout(carrier, targets, dense)
         }
     }
 }

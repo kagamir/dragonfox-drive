@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -16,34 +17,54 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.res.stringResource as label
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import dev.dragonfox.drive.R
+import dev.dragonfox.drive.protocol.Decoration
 import dev.dragonfox.drive.protocol.DecorationPolicy
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlin.math.exp
 
 /** Keep incomplete numeric edits separate from the validated wire policy. */
-internal class DecorationForm(shape: Boolean, mean: String, std: String, carrier: String) {
+internal class DecorationForm(shape: Boolean, mean: String, std: String, carrier: String, dense: Boolean) {
     var shape by mutableStateOf(shape)
     var mean by mutableStateOf(mean)
     var std by mutableStateOf(std)
     var carrier by mutableStateOf(carrier)
+        private set
+    var dense by mutableStateOf(dense)
 
     val meanValue get() = mean.toIntOrNull()?.takeIf { it in 64..4096 }
     val stdValue get() = std.toIntOrNull()?.takeIf { it in 0..2048 }
     val valid get() = !shape || (meanValue != null && stdValue != null)
+    val previewKiB get() = if (shape) meanValue ?: 1024 else 1024
+
+    fun selectCarrier(value: String) {
+        carrier = value
+        if (value == "raw") dense = false
+    }
+
+    fun dataShare(value: String): String {
+        if (value == "raw") return "100%"
+        val geometry = Decoration.geometry(value, previewKiB * 1024, dense)
+        val percent = 100.0 * geometry.capacity / geometry.size
+        // Leave 100% for the format without any container overhead.
+        return if (percent >= 99.95) ">99.9%" else "≈%.1f%%".format(Locale.ROOT, percent)
+    }
 
     fun policy(): DecorationPolicy {
         require(valid)
-        return DecorationPolicy(shape, meanValue ?: 1024, stdValue ?: 256, carrier)
+        return DecorationPolicy(shape, meanValue ?: 1024, stdValue ?: 256, carrier, dense)
     }
 
     companion object {
         val saver = listSaver<DecorationForm, Any>(
-            save = { listOf(it.shape, it.mean, it.std, it.carrier) },
-            restore = { DecorationForm(it[0] as Boolean, it[1] as String, it[2] as String, it[3] as String) },
+            save = { listOf(it.shape, it.mean, it.std, it.carrier, it.dense) },
+            restore = { DecorationForm(it[0] as Boolean, it[1] as String, it[2] as String, it[3] as String,
+                it.getOrNull(4) == true) },
         )
     }
 }
@@ -51,7 +72,7 @@ internal class DecorationForm(shape: Boolean, mean: String, std: String, carrier
 @Composable
 internal fun rememberDecorationForm(policy: DecorationPolicy, vararg keys: Any): DecorationForm =
     rememberSaveable(*keys, saver = DecorationForm.saver) {
-        DecorationForm(policy.shape, policy.meanKiB.toString(), policy.stdKiB.toString(), policy.carrier)
+        DecorationForm(policy.shape, policy.meanKiB.toString(), policy.stdKiB.toString(), policy.carrier, policy.dense)
     }
 
 @Composable
@@ -123,13 +144,29 @@ internal fun DecorationFields(form: DecorationForm, enabled: Boolean) {
         Text(label(R.string.storage_curve), style = MaterialTheme.typography.bodySmall)
     }
     Text(label(R.string.storage_carrier), style = MaterialTheme.typography.titleSmall)
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         for (carrier in listOf("raw", "png", "bmp", "avi", "pdf")) {
-            FilterChip(selected = form.carrier == carrier, enabled = enabled, onClick = { form.carrier = carrier },
-                label = { Text(if (carrier == "raw") label(R.string.storage_none) else carrier.uppercase()) })
+            FilterChip(selected = form.carrier == carrier, enabled = enabled, onClick = { form.selectCarrier(carrier) },
+                label = {
+                    Column(Modifier.widthIn(min = 60.dp).padding(vertical = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(if (carrier == "raw") label(R.string.storage_none) else carrier.uppercase())
+                        Text(form.dataShare(carrier), style = MaterialTheme.typography.labelMedium)
+                    }
+                })
         }
     }
-    if (form.carrier != "raw") Text(label(R.string.storage_media), style = MaterialTheme.typography.bodySmall)
+    Text(label(R.string.storage_data_share, form.previewKiB), style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (form.carrier != "raw") {
+        Row(Modifier.fillMaxWidth().toggleable(value = form.dense, enabled = enabled, role = Role.Switch,
+            onValueChange = { form.dense = it }), verticalAlignment = Alignment.CenterVertically) {
+            Text(label(R.string.storage_dense), Modifier.weight(1f))
+            Switch(checked = form.dense, enabled = enabled, onCheckedChange = null)
+        }
+        Text(label(R.string.storage_dense_hint), style = MaterialTheme.typography.bodySmall)
+        Text(label(R.string.storage_media), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
 }
 
 @Composable

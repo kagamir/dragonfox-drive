@@ -292,7 +292,10 @@ Version 2 retains the AAD and key hierarchy and adds encrypted logical folders,
 an optional per-library policy and per-file physical layouts. The client
 reassembles each chunk from the recorded layout, discards padding and
 verifies the expected length and GCM tag before releasing its plaintext.
-See [physical storage](storage-decoration.md) for the v2 layout. The provider can observe object sizes, counts, timing
+Version 3 uses the same encryption and records dense packing separately in
+the upload policy and each dense file's layout. Full-byte pixel samples look
+like noise. See [physical storage](storage-decoration.md) for details.
+The provider can observe object sizes, counts, timing
 and which chunks belong to the same file. The encrypted catalog and account
 key material are required to recover names and decrypt the objects.
 

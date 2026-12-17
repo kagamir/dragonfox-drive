@@ -77,12 +77,19 @@ private fun ExternalLibrary.config(): JSONObject {
     }
 }
 
+// A previous upload can still require v3 after the default policy changes.
+private fun ExternalLibrary.needsDenseCatalog(files: List<JSONObject>) =
+    decoration?.dense == true || files.any { it.optJSONObject("layout")?.readDense() == true }
+
 private fun openCatalog(master: ByteArray, row: JSONObject): Catalog {
     val id = row.getString("id")
     val plain = WireCrypto.open(master, WireCrypto.unb64(row.getString("ciphertext")),
         WireCrypto.unb64(row.getString("nonce")), aad(id))
     val catalog = JSONObject(plain.toString(Charsets.UTF_8))
-    require(catalog.getInt("version") in 1..2) { "不支持的外部库版本" }
+    val version = catalog.get("version")
+    require(version is Number && version.toDouble() == version.toInt().toDouble() && version.toInt() in 1..3) {
+        "不支持的外部库版本"
+    }
     val config = catalog.getJSONObject("config")
     val array = catalog.getJSONArray("files")
     val files = List(array.length()) { array.getJSONObject(it) }
@@ -108,6 +115,7 @@ private fun openCatalog(master: ByteArray, row: JSONObject): Catalog {
         } else null,
     )
     require(settings.revision > 0 && settings.protocol in setOf("webdav", "s3") && settings.mode in setOf("direct", "relay"))
+    require(version.toInt() == 3 || !settings.needsDenseCatalog(files)) { "稠密数据需要外部库版本 3" }
     return Catalog(settings, files)
 }
 
@@ -143,8 +151,12 @@ class ExternalLibraries(private val client: DriveClient) {
     }
 
     private fun commit(library: ExternalLibrary, files: List<JSONObject>): Long {
-        val v2 = library.decoration != null || library.folders.isNotEmpty() || files.any { it.has("layout") }
-        val data = JSONObject().put("version", if (v2) 2 else 1).put("config", library.config()).put("files", JSONArray(files))
+        val version = when {
+            library.needsDenseCatalog(files) -> 3
+            library.decoration != null || library.folders.isNotEmpty() || files.any { it.has("layout") } -> 2
+            else -> 1
+        }
+        val data = JSONObject().put("version", version).put("config", library.config()).put("files", JSONArray(files))
         if (library.folders.isNotEmpty()) data.put("folders", JSONArray(library.folders.map { it.json() }))
         val sealed = WireCrypto.seal(master, data.toString().toByteArray(Charsets.UTF_8), aad(library.id))
         val payload = JSONObject().put("expected_revision", library.revision)
@@ -232,8 +244,8 @@ class ExternalLibraries(private val client: DriveClient) {
                     while (offset < cipher.size) {
                         checkActive()
                         val target = policy.sampleTarget(cipher.size - offset)
-                        val end = minOf(cipher.size, offset + Decoration.geometry(carrier, target).capacity)
-                        val part = Decoration.encodePart(carrier, target, cipher.copyOfRange(offset, end))
+                        val end = minOf(cipher.size, offset + Decoration.geometry(carrier, target, policy.dense).capacity)
+                        val part = Decoration.encodePart(carrier, target, cipher.copyOfRange(offset, end), policy.dense)
                         checkActive()
                         require(attempted < Int.MAX_VALUE) { "文件过大" }
                         transport.transfer(current.library, "PUT", id, attempted++, part, carrier = carrier)
@@ -250,7 +262,9 @@ class ExternalLibraries(private val client: DriveClient) {
                 .put("size", size).put("createdAt", Instant.now().toString()).put("deleting", false)
                 .put("key", WireCrypto.b64(key)).put("iv", WireCrypto.b64(iv))
                 .put("parentId", parentId)
-            if (policy != null) entry.put("layout", JSONObject().put("carrier", carrier).put("targets", targets))
+            if (policy != null) entry.put("layout", JSONObject().put("carrier", carrier).put("targets", targets).apply {
+                if (policy.dense) put("dense", true)
+            })
             writingCatalog = true
             commit(current.library, current.files + entry)
         } catch (e: Exception) {
@@ -285,11 +299,11 @@ class ExternalLibraries(private val client: DriveClient) {
                 while (offset < buffer.size) {
                     checkActive()
                     val target = layout.targets[part]
-                    val geo = Decoration.geometry(layout.carrier, target)
+                    val geo = Decoration.geometry(layout.carrier, target, layout.dense)
                     val n = minOf(buffer.size - offset, geo.capacity)
                     val bytes = transport.transfer(current.library, "GET", entry.id, part++,
                         expectedBytes = geo.size, carrier = layout.carrier)
-                    Decoration.decodePart(layout.carrier, target, bytes, n).copyInto(buffer, offset)
+                    Decoration.decodePart(layout.carrier, target, bytes, n, layout.dense).copyInto(buffer, offset)
                     offset += n
                 }
                 buffer

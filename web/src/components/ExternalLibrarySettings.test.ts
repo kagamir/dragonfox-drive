@@ -107,7 +107,7 @@ it("does not test a rename and keeps a real catalog conflict distinct", async ()
   expect(listLibraries).toHaveBeenCalledTimes(2);
 });
 
-it("retests credentials, transfer mode and carrier changes", async () => {
+it("retests credentials, transfer mode, carrier and density changes", async () => {
   const { page, test, submit } = await editor(true);
   await test();
   await page.get("input[autocomplete=off]").setValue("account");
@@ -116,9 +116,14 @@ it("retests credentials, transfer mode and carrier changes", async () => {
   await page.findAll("select")[1]!.setValue("relay");
   await test();
   await page.get('input[value="png"]').setValue(true);
+  await test();
+  await page.get("[name=dense]").setValue(true);
+  expect(page.text()).toContain(t("decoration.denseUpgrade"));
+  expect(page.text()).not.toContain(t("external.testPassed"));
   await submit();
-  expect(testConnection).toHaveBeenCalledTimes(4);
+  expect(testConnection).toHaveBeenCalledTimes(5);
   expect(vi.mocked(testConnection).mock.calls.at(-1)![0]).toMatchObject({
-    username: "account", password: "changed", mode: "relay", decoration: { carrier: "png" },
+    username: "account", password: "changed", mode: "relay", decoration: { carrier: "png", dense: true },
   });
+  expect(vi.mocked(saveLibrary).mock.calls[0]![1].config.decoration?.dense).toBe(true);
 });

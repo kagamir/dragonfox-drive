@@ -8,6 +8,7 @@ export interface DecorationPolicy {
   meanKiB: number;
   stdKiB: number;
   carrier: Carrier;
+  dense?: boolean;
 }
 
 export const MIN_KIB = 64;
@@ -34,13 +35,20 @@ function format(carrier: Carrier) {
 export const extension = (carrier: Carrier) => format(carrier).ext;
 export const contentType = (carrier: Carrier) => format(carrier).mime;
 
+export function validateDensity(carrier: Carrier, dense = false): void {
+  format(carrier);
+  if (typeof dense !== "boolean" || (carrier === "raw" && dense)) {
+    throw new Error("Invalid storage density.");
+  }
+}
+
 export function validatePolicy(p: DecorationPolicy): void {
   if (!p || typeof p.shape !== "boolean" ||
       !Number.isInteger(p.meanKiB) || p.meanKiB < MIN_KIB || p.meanKiB > MAX_KIB ||
       !Number.isInteger(p.stdKiB) || p.stdKiB < 0 || p.stdKiB > MAX_STD_KIB) {
     throw new Error("Invalid storage decoration settings.");
   }
-  format(p.carrier);
+  validateDensity(p.carrier, p.dense);
 }
 
 export function sampleTarget(p: DecorationPolicy, remaining: number): number {
@@ -49,7 +57,8 @@ export function sampleTarget(p: DecorationPolicy, remaining: number): number {
   if (!p.shape) {
     // Leave space for row alignment and the container. Plain, unshaped
     // ciphertext bypasses this codec entirely and retains its original path.
-    return Math.min(MAX, Math.max(MIN, p.carrier === "raw" ? remaining : remaining * 2 + 16384));
+    const bytes = p.carrier === "raw" ? remaining : remaining * (p.dense ? 1 : 2) + 16384;
+    return Math.min(MAX, Math.max(MIN, bytes));
   }
   if (!p.stdKiB) return p.meanKiB * 1024;
   const pair = new Uint32Array(2);
@@ -62,18 +71,20 @@ export function sampleTarget(p: DecorationPolicy, remaining: number): number {
   }
 }
 
-/** Layout v2 is shared with Android. A whole scanline per frame is the smallest
- * size increment. All media formats use 24-bit color samples. */
-export function geometry(carrier: Carrier, target: number) {
-  const { overhead } = format(carrier);
+/** A whole scanline per frame is the smallest size increment. Both densities
+ * share the same 24-bit raster and differ only in capacity. */
+export function geometry(carrier: Carrier, target: number, dense = false) {
+  validateDensity(carrier, dense);
   if (!Number.isSafeInteger(target) || target < MIN || target > MAX) throw new Error("Invalid storage target.");
-  if (carrier === "png") return pngGeometry(target);
+  if (carrier === "png") return pngGeometry(target, dense);
   if (carrier === "raw") return { size: target, capacity: target, width: 0, height: 0, frames: 0, frameSize: 0 };
+  const { overhead } = FORMATS[carrier];
   const frames = carrier === "avi" ? 8 : 1;
   const width = 4 * Math.floor(Math.sqrt((target - overhead) / (3 * frames)) / 4);
   const height = Math.floor((target - overhead) / (width * 3 * frames));
   const frameSize = width * height * 3;
-  return { size: overhead + frameSize * frames, capacity: frameSize * frames / 2, width, height, frames, frameSize };
+  const capacity = frameSize * frames / (dense ? 1 : 2);
+  return { size: overhead + frameSize * frames, capacity, width, height, frames, frameSize };
 }
 type Layout = ReturnType<typeof geometry>;
 
@@ -222,14 +233,18 @@ function landscape(out: Uint8Array, carrier: Carrier, g: Layout, payload: Uint8A
   }
 }
 
-export function encodePart(carrier: Carrier, target: number, data: Uint8Array): Uint8Array {
-  const g = geometry(carrier, target);
+export function encodePart(carrier: Carrier, target: number, data: Uint8Array, dense = false): Uint8Array {
+  const g = geometry(carrier, target, dense);
   if (data.length < 1 || data.length > g.capacity) throw new Error("Invalid piece length.");
-  const payload = new Uint8Array(g.capacity);
-  payload.set(data);
-  fillRandom(payload.subarray(data.length));
+  let payload = data;
+  if (data.length < g.capacity || carrier === "raw") {
+    payload = new Uint8Array(g.capacity);
+    payload.set(data);
+    fillRandom(payload.subarray(data.length));
+  }
   if (carrier === "raw") return payload;
   if (carrier === "png") {
+    if (dense) return writePng(g, payload);
     const pixels = new Uint8Array(g.frameSize);
     landscape(pixels, carrier, g, payload);
     return writePng(g, pixels);
@@ -243,14 +258,19 @@ export function encodePart(carrier: Carrier, target: number, data: Uint8Array): 
     bitmapInfo(view, 14, g);
   } else if (carrier === "avi") avi(out, g);
   else pdf(out, g);
-  landscape(out, carrier, g, payload);
+  if (dense) {
+    // Copy only pixel bytes, skipping the frame headers in AVI.
+    for (let f = 0; f < g.frames; f++) {
+      out.set(payload.subarray(f * g.frameSize, (f + 1) * g.frameSize), pixelOffset(carrier, g, f));
+    }
+  } else landscape(out, carrier, g, payload);
   return out;
 }
 
 /** Pixels are addressed solely by the authenticated catalog. Never interpret
  * arbitrary provider-controlled dimensions, PDF operators or RIFF offsets. */
-export function decodePart(carrier: Carrier, target: number, bytes: Uint8Array, length: number): Uint8Array {
-  const g = geometry(carrier, target);
+export function decodePart(carrier: Carrier, target: number, bytes: Uint8Array, length: number, dense = false): Uint8Array {
+  const g = geometry(carrier, target, dense);
   if (bytes.length !== g.size || !Number.isSafeInteger(length) || length < 1 || length > g.capacity) {
     throw new Error("Invalid storage piece size.");
   }
@@ -273,6 +293,12 @@ export function decodePart(carrier: Carrier, target: number, bytes: Uint8Array, 
     const start = pixelOffset(carrier, g, f);
     if (carrier === "avi" && (!matches(start - 8, "00db") || view.getUint32(start - 4, true) !== g.frameSize)) {
       throw new Error("Invalid video frame.");
+    }
+    if (dense) {
+      const used = Math.min(g.frameSize, length - offset);
+      out.set(bytes.subarray(start, start + used), offset);
+      offset += used;
+      continue;
     }
     for (let i = start; i < start + g.frameSize && offset < length; i += 2) {
       out[offset++] = ((bytes[i] & 15) << 4) | (bytes[i + 1] & 15);

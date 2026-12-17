@@ -182,7 +182,7 @@ export async function testConnection(config: ExternalConfig, signal?: AbortSigna
   const name = `dfx-test-${newContentId()}${extension(carrier)}`;
   const object = target({ ...config }, "probe", name, carrier);
   const bytes = crypto.getRandomValues(new Uint8Array(32));
-  const sample = carrier === "raw" ? bytes : encodePart(carrier, 64 * 1024, bytes);
+  const sample = carrier === "raw" ? bytes : encodePart(carrier, 64 * 1024, bytes, config.decoration?.dense);
   function probeSignal() {
     const timeout = AbortSignal.timeout(20_000);
     return signal ? AbortSignal.any([signal, timeout]) : timeout;

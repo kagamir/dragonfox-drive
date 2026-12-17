@@ -59,6 +59,7 @@ function sameConnection(a: ExternalConfig, b: ExternalConfig) {
     ? ["username", "password"] : ["bucket", "region", "prefix", "accessKeyId", "secretAccessKey"];
   return a.protocol === b.protocol && a.mode === b.mode && a.endpoint === b.endpoint
     && (a.decoration?.carrier ?? "raw") === (b.decoration?.carrier ?? "raw")
+    && (a.decoration?.dense ?? false) === (b.decoration?.dense ?? false)
     && keys.every(key => (a[key] ?? "") === (b[key] ?? ""));
 }
 

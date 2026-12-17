@@ -86,6 +86,14 @@ class ServerInteropTest {
             val png = blobs.listFiles()!!.single { it.extension == "png" }
             assertTrue(png.length() in 64000L..65536L)
             assertEquals("PNG", String(png.readBytes(), 1, 3, Charsets.US_ASCII))
+            val dense = policy.copy(carrier = "png", dense = true)
+            assertEquals(dense, peer.storageDecoration(dense))
+            assertEquals(dense, client.storageDecoration())
+            val denseImage = peer.createTextFile(child.id, "dense.txt", original)
+            assertEquals(2, blobs.listFiles()!!.count { it.extension == "png" && it != png })
+            peer.storageDecoration(DecorationPolicy())
+            assertEquals(original, peer.openHomeText(denseImage).text)
+            assertEquals("PNG", peer.openHomeText(image).text)
             peer.deleteFolder(folder.id)
             assertTrue(blobs.listFiles()!!.isEmpty())
         }

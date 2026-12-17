@@ -31,6 +31,9 @@ pub struct Policy {
     #[serde(rename = "stdKiB")]
     pub std_kib: u32,
     pub carrier: Carrier,
+    // Old policies and immutable object maps use the low nibble of each sample.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dense: bool,
 }
 
 impl Default for Policy {
@@ -40,6 +43,7 @@ impl Default for Policy {
             mean_kib: 1024,
             std_kib: 256,
             carrier: Carrier::Raw,
+            dense: false,
         }
     }
 }
@@ -49,6 +53,10 @@ impl Policy {
         ensure!(
             (64..=4096).contains(&self.mean_kib) && self.std_kib <= 2048,
             "invalid storage size distribution"
+        );
+        ensure!(
+            !self.dense || self.carrier != Carrier::Raw,
+            "dense encoding requires a media carrier"
         );
         Ok(())
     }
@@ -87,6 +95,7 @@ impl Policy {
         }
         let mut parts = Vec::new();
         let mut rng = thread_rng();
+        let samples_per_byte = if self.dense { 1 } else { 2 };
         loop {
             let budget = if self.shape {
                 self.sample(&mut rng)
@@ -94,19 +103,21 @@ impl Policy {
                 // Reserve a complete row per frame plus the container.
                 input
                     .len()
-                    .saturating_mul(2)
+                    .saturating_mul(samples_per_byte)
                     .saturating_add(16384)
                     .clamp(MIN, MAX)
             };
             let raster = (self.carrier != Carrier::Raw).then(|| self.carrier.raster(budget));
-            let capacity = raster.as_ref().map_or(budget, |r| r.pixel_bytes() / 2);
+            let capacity = raster
+                .as_ref()
+                .map_or(budget, |r| r.pixel_bytes() / samples_per_byte);
             let used = input.len().min(capacity);
             let mut payload = vec![0; capacity];
             payload[..used].copy_from_slice(&input[..used]);
             rng.fill(&mut payload[used..]);
             parts.push(match raster {
                 None => payload,
-                Some(r) => r.embed(&payload, &mut rng),
+                Some(r) => r.embed(&payload, self.dense, &mut rng),
             });
             input = &input[used..];
             if input.is_empty() {
@@ -148,7 +159,7 @@ impl Policy {
             } else {
                 self.carrier
                     .raster(budget)
-                    .extract(part, &mut output, expected)?;
+                    .extract(part, &mut output, expected, self.dense)?;
             }
         }
         ensure!(output.len() == expected, "incomplete storage objects");
@@ -279,15 +290,23 @@ impl Raster {
         }
     }
 
-    fn embed(&self, payload: &[u8], rng: &mut impl Rng) -> Vec<u8> {
+    fn embed(&self, payload: &[u8], dense: bool, rng: &mut impl Rng) -> Vec<u8> {
+        // No cover to render when every bit of every RGB sample is used.
+        if dense && self.carrier == Carrier::Png {
+            return png::encode(self.width, self.height, payload);
+        }
         let (mut out, frame_header, trailer) = self.container();
         out.reserve(
             self.pixel_bytes() + frame_header.len() * self.carrier.frames() + trailer.len(),
         );
         let seed: [u8; 3] = rng.gen();
-        let frame_bytes = self.width * self.height * 3;
-        for (index, data) in payload.chunks_exact(frame_bytes / 2).enumerate() {
+        let frame_capacity = payload.len() / self.carrier.frames();
+        for (index, data) in payload.chunks_exact(frame_capacity).enumerate() {
             out.extend_from_slice(&frame_header);
+            if dense {
+                out.extend_from_slice(data);
+                continue;
+            }
             let offset = out.len();
             self.landscape(&mut out, seed, index);
             // Exactly two channels per byte, high nibble first.
@@ -304,13 +323,19 @@ impl Raster {
         }
     }
 
-    fn extract(&self, part: &[u8], output: &mut Vec<u8>, expected: usize) -> Result<()> {
+    fn extract(
+        &self,
+        part: &[u8],
+        output: &mut Vec<u8>,
+        expected: usize,
+        dense: bool,
+    ) -> Result<()> {
         // Never use unchecked dimensions, offsets or lengths from storage.
         if self.carrier == Carrier::Png {
             let rows = png::decode(self.width, self.height, part)?;
             for row in rows.chunks_exact(3 * self.width + 1) {
                 ensure!(row[0] == 0, "unsupported PNG row filter");
-                extract_pixels(&row[1..], output, expected);
+                extract_pixels(&row[1..], output, expected, dense);
             }
             return Ok(());
         }
@@ -324,17 +349,22 @@ impl Raster {
         );
         for frame in part[header.len()..part.len() - trailer.len()].chunks_exact(stride) {
             ensure!(frame.starts_with(&frame_header), "invalid frame header");
-            extract_pixels(&frame[frame_header.len()..], output, expected);
+            extract_pixels(&frame[frame_header.len()..], output, expected, dense);
         }
         Ok(())
     }
 }
 
-fn extract_pixels(pixels: &[u8], output: &mut Vec<u8>, expected: usize) {
+fn extract_pixels(pixels: &[u8], output: &mut Vec<u8>, expected: usize, dense: bool) {
+    let remaining = expected - output.len();
+    if dense {
+        output.extend_from_slice(&pixels[..pixels.len().min(remaining)]);
+        return;
+    }
     output.extend(
         pixels
             .chunks(2)
-            .take(expected - output.len())
+            .take(remaining)
             .map(|p| (p[0] << 4) | (p[1] & 15)),
     );
 }
@@ -558,6 +588,22 @@ mod tests {
             "shape":false, "meanKiB":1024, "stdKiB":256, "carrier":"raw"
         });
         assert_eq!(serde_json::to_value(Policy::default()).unwrap(), json);
+        assert_eq!(
+            serde_json::from_value::<Policy>(json.clone()).unwrap(),
+            Policy::default()
+        );
+        let mut dense = json.clone();
+        dense["dense"] = true.into();
+        assert!(serde_json::from_value::<Policy>(dense.clone())
+            .unwrap()
+            .validate()
+            .is_err());
+        dense["carrier"] = "png".into();
+        let policy: Policy = serde_json::from_value(dense.clone()).unwrap();
+        assert!(policy.dense);
+        assert_eq!(serde_json::to_value(policy).unwrap(), dense);
+        dense["dense"] = "true".into();
+        assert!(serde_json::from_value::<Policy>(dense).is_err());
         for (mean_kib, std_kib) in [(63, 0), (4097, 0), (512, 2049)] {
             let policy = Policy {
                 mean_kib,
@@ -605,6 +651,7 @@ mod tests {
                     shape,
                     mean_kib: 64,
                     std_kib,
+                    dense: false,
                 };
                 for bytes in [&data[..0], &data[..16], &data[..]] {
                     let parts = policy.encode(bytes).unwrap();
@@ -620,6 +667,53 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dense_uses_every_sample_at_fixed_budget_and_slices_at_capacity() {
+        for (carrier, start, size, capacity) in [
+            (Carrier::Bmp, 54, 65286, 65232),
+            (Carrier::Png, 49, 65451, 65232),
+            (Carrier::Avi, 232, 65320, 64896),
+            (Carrier::Pdf, 1024, 65216, 63936),
+        ] {
+            let policy = Policy {
+                carrier,
+                dense: true,
+                shape: true,
+                mean_kib: 64,
+                std_kib: 0,
+            };
+            let data: Vec<u8> = (0..=255).cycle().take(capacity + 1).collect();
+            for n in [capacity, capacity + 1] {
+                let parts = policy.encode(&data[..n]).unwrap();
+                assert_eq!(parts.len(), n.div_ceil(capacity));
+                assert!(parts.iter().all(|part| part.len() == size));
+                assert_eq!(&parts[0][start..start + 256], &data[..256]);
+                assert_eq!(policy.decode(&parts, n).unwrap(), &data[..n]);
+            }
+        }
+    }
+
+    #[test]
+    fn dense_unshaped_and_random_targets_reassemble_without_extra_cover_space() {
+        let data: Vec<u8> = (0..=255).cycle().take(300_017).collect();
+        for carrier in [Carrier::Bmp, Carrier::Png, Carrier::Avi, Carrier::Pdf] {
+            let mut policy = Policy {
+                carrier,
+                dense: true,
+                shape: false,
+                mean_kib: 96,
+                std_kib: 16,
+            };
+            let parts = policy.encode(&data).unwrap();
+            assert_eq!(parts.len(), 1);
+            assert!(parts[0].len() <= data.len() + 16384);
+            assert_eq!(policy.decode(&parts, data.len()).unwrap(), data);
+            policy.shape = true;
+            let parts = policy.encode(&data).unwrap();
+            assert_eq!(policy.decode(&parts, data.len()).unwrap(), data);
         }
     }
 
@@ -644,6 +738,7 @@ mod tests {
             shape: true,
             mean_kib: 128,
             std_kib: 0,
+            dense: false,
         };
         let data: Vec<u8> = (0..=255).cycle().take(60_000).collect();
         let parts = policy.encode(&data).unwrap();

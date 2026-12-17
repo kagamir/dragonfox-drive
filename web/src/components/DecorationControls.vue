@@ -2,7 +2,9 @@
 import { computed, useId } from "vue";
 import { useI18n } from "vue-i18n";
 import { FileLock2, FileText, Film, FolderTree, Image, Images } from "lucide-vue-next";
-import { defaultPolicy, validatePolicy, MIN_KIB, MAX_KIB, MAX_STD_KIB, type DecorationPolicy } from "@/storage/decoration";
+import {
+  defaultPolicy, geometry, validatePolicy, MIN_KIB, MAX_KIB, MAX_STD_KIB, type Carrier, type DecorationPolicy,
+} from "@/storage/decoration";
 
 const { t } = useI18n();
 const uid = useId();
@@ -25,6 +27,30 @@ const valid = computed(() => {
   try { validatePolicy(policy.value); return true; }
   catch { return false; }
 });
+
+const estimateKiB = computed(() => {
+  const { shape, meanKiB } = policy.value;
+  return shape && Number.isInteger(meanKiB) && meanKiB >= MIN_KIB && meanKiB <= MAX_KIB
+    ? meanKiB : defaultPolicy().meanKiB;
+});
+
+function payloadShare(carrier: Carrier) {
+  if (carrier === "raw") return "100%";
+  const { size, capacity } = geometry(carrier, estimateKiB.value * 1024, policy.value.dense);
+  // Even a large bitmap has a header. Avoid rounding it up to 100%.
+  const tenths = Math.round(1000 * capacity / size);
+  return tenths === 1000 ? ">99.9%" : `≈${(tenths / 10).toFixed(1)}%`;
+}
+
+function selectCarrier(carrier: Carrier) {
+  policy.value.carrier = carrier;
+  if (carrier === "raw") delete policy.value.dense;
+}
+
+function toggleDense() {
+  if (policy.value.dense) delete policy.value.dense;
+  else policy.value.dense = true;
+}
 
 function toggleShape() {
   // An invalid number must not keep a now-hidden form field from saving.
@@ -108,17 +134,36 @@ const chart = computed(() => {
       <legend class="mb-2 font-medium">{{ t("decoration.carrier") }}</legend>
       <div class="grid grid-cols-2 gap-2 sm:grid-cols-5">
         <label v-for="{ value, icon } in formats" :key="value"
-          class="col-span-1 flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-1 first:col-span-2 sm:first:col-span-1 py-2.5 text-xs font-medium has-focus-visible:outline-2 has-focus-visible:outline-brand"
+          class="flex cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border px-1 first:col-span-2 sm:first:col-span-1 py-2.5 text-xs font-medium has-focus-visible:outline-2 has-focus-visible:outline-brand"
           :class="policy.carrier === value ? 'border-brand bg-brand-soft text-brand' : 'border-border hover:bg-bg'">
-          <input v-model="policy.carrier" :name="uid + '-carrier'" type="radio" :value="value" class="sr-only" />
-          <component :is="icon" class="size-4 shrink-0" aria-hidden="true" />
-          {{ t("decoration." + value) }}
+          <input :checked="policy.carrier === value" :name="uid + '-carrier'" type="radio" :value="value"
+            class="sr-only" @change="selectCarrier(value)" />
+          <span class="flex items-center gap-1.5">
+            <component :is="icon" class="size-4 shrink-0" aria-hidden="true" />
+            {{ t("decoration." + value) }}
+          </span>
+          <span class="tabular-nums" :class="{ 'text-fg-muted': policy.carrier !== value }">{{ payloadShare(value) }}</span>
         </label>
       </div>
-      <p v-if="policy.carrier !== 'raw'" class="mt-2 text-xs text-fg-muted">
-        {{ t("decoration.carrierHint") }}
-        <span v-if="policy.shape">{{ t("decoration.rounding") }}</span>
-      </p>
+      <p class="mt-2 text-xs text-fg-muted">{{ t("decoration.share", { size: estimateKiB }) }}</p>
+      <div v-if="policy.carrier !== 'raw'" class="mt-3 grid gap-2">
+        <label class="flex cursor-pointer items-center justify-between gap-3 rounded-lg bg-bg p-3">
+          <span>
+            <span class="font-medium">{{ t("decoration.dense") }}</span>
+            <span class="mt-0.5 block text-xs text-fg-muted">{{ t("decoration.denseHint") }}</span>
+          </span>
+          <input :checked="policy.dense" type="checkbox" role="switch" name="dense" class="peer sr-only"
+            :aria-label="t('decoration.dense')" @change="toggleDense" />
+          <span aria-hidden="true" class="flex h-5 w-9 shrink-0 items-center rounded-full bg-fg-muted p-0.5 transition-colors peer-checked:bg-brand peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-brand">
+            <span class="size-4 rounded-full bg-white shadow-sm transition-transform" :class="{ 'translate-x-4': policy.dense }" />
+          </span>
+        </label>
+        <p class="text-xs text-fg-muted">
+          <span v-if="external && policy.dense">{{ t("decoration.denseUpgrade") }}</span>
+          {{ t("decoration.carrierHint") }}
+          <span v-if="policy.shape">{{ t("decoration.rounding") }}</span>
+        </p>
+      </div>
     </fieldset>
   </div>
 </template>

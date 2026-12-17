@@ -52,15 +52,20 @@ class ExternalDecorationTest {
     private val initial = ExternalLibrary("Test", "https://store.example/root", mode = "relay", decoration = policy)
 
     @Test fun readsWebCatalogAndWebPixelSamples() {
-        val fixture = javaClass.getResourceAsStream("/external-library-v2.json")!!.bufferedReader().use { JSONObject(it.readText()) }
+        readFixture(version = 2, dense = false)
+        readFixture(version = 3, dense = true)
+    }
+
+    private fun readFixture(version: Int, dense: Boolean) {
+        val fixture = javaClass.getResourceAsStream("/external-library-v$version.json")!!.bufferedReader().use { JSONObject(it.readText()) }
         val target = fixture.getInt("target")
         val carrier = fixture.getString("carrier")
         val cipher = WireCrypto.unb64(fixture.getString("chunk"))
         // Supply the original Web pixels with an Android-generated AVI shell and unused pixels.
-        val video = Decoration.encodePart(carrier, target, ByteArray(cipher.size))
+        val video = Decoration.encodePart(carrier, target, ByteArray(cipher.size), dense)
         assertEquals(fixture.getInt("mediaSize"), video.size)
         WireCrypto.unb64(fixture.getString("firstPixels")).copyInto(video, 232)
-        assertArrayEquals(cipher, Decoration.decodePart(carrier, target, video, cipher.size))
+        assertArrayEquals(cipher, Decoration.decodePart(carrier, target, video, cipher.size, dense))
         MockWebServer().use { server ->
             val relay = Relay()
             relay.row = fixture.getJSONObject("row")
@@ -69,7 +74,7 @@ class ExternalDecorationTest {
             server.dispatcher = relay
             val api = ExternalLibraries(client(server, fixture.getString("masterKey")))
             val (library, files) = api.snapshot().entries.single()
-            assertEquals(policy.copy(carrier = "avi"), library.decoration)
+            assertEquals(policy.copy(carrier = "avi", dense = dense), library.decoration)
             assertEquals(listOf("Trips", "京都"), library.folders.map { it.name })
             val file = files.single()
             assertEquals(fixture.getString("parentId"), file.parentId)
@@ -77,6 +82,59 @@ class ExternalDecorationTest {
             val output = ByteArrayOutputStream()
             api.download(library, file, output)
             assertArrayEquals(WireCrypto.unb64(fixture.getString("plain")), output.toByteArray())
+        }
+    }
+
+    @Test fun denseAndClassicUploadsRemainReadableAfterDisablingDecoration() {
+        MockWebServer().use { server ->
+            val relay = Relay()
+            server.dispatcher = relay
+            val api = ExternalLibraries(client(server))
+            fun latest() = api.snapshot().keys.single()
+            val aad = "dragonfox.external.v1:${initial.id}".toByteArray()
+            fun catalog(): JSONObject {
+                val row = relay.row!!
+                return JSONObject(WireCrypto.open(key, WireCrypto.unb64(row.getString("ciphertext")),
+                    WireCrypto.unb64(row.getString("nonce")), aad).decodeToString())
+            }
+            fun checkVersionGuard() {
+                assertEquals(3, catalog().getInt("version"))
+                val actual = relay.row!!
+                for (version in 1..2) {
+                    val changed = catalog().put("version", version)
+                    val sealed = WireCrypto.seal(key, changed.toString().toByteArray(), aad)
+                    relay.row = JSONObject(actual.toString()).put("nonce", WireCrypto.b64(sealed.iv))
+                        .put("ciphertext", WireCrypto.b64(sealed.bytes))
+                    assertThrows(IllegalArgumentException::class.java) { api.snapshot() }
+                    relay.row = actual
+                }
+            }
+            val classic = policy.copy(carrier = "png")
+            val bytes = ByteArray(100000) { (it % 251).toByte() }
+            api.save(initial.copy(decoration = classic))
+            api.upload(latest(), "classic", "text/plain", bytes.inputStream())
+            assertEquals(4, relay.objects.size)
+            api.save(latest().copy(decoration = classic.copy(dense = true)))
+            checkVersionGuard() // The policy requires v3 before the first dense upload.
+            api.upload(latest(), "dense", "text/plain", bytes.inputStream())
+            assertEquals(6, relay.objects.size)
+            api.save(latest().copy(decoration = null))
+            checkVersionGuard() // The stored file alone still requires v3.
+            val rows = catalog().getJSONArray("files")
+            assertFalse(rows.getJSONObject(0).getJSONObject("layout").has("dense"))
+            assertTrue(rows.getJSONObject(1).getJSONObject("layout").getBoolean("dense"))
+            val (library, files) = api.snapshot().entries.single()
+            for (file in files) {
+                val output = ByteArrayOutputStream()
+                api.download(library, file, output)
+                assertArrayEquals(bytes, output.toByteArray())
+            }
+            api.delete(library, files.single { it.name == "dense" })
+            assertEquals(4, relay.objects.size)
+            assertEquals(2, catalog().getInt("version"))
+            api.delete(latest(), files.single { it.name == "classic" })
+            assertEquals(1, catalog().getInt("version"))
+            assertTrue(relay.objects.isEmpty())
         }
     }
 
@@ -211,6 +269,10 @@ class ExternalDecorationTest {
     }
 
     @Test fun malformedLayoutsAndFolderCyclesAreRejected() {
+        for ((carrier, dense) in listOf("raw" to true, "png" to 1, "png" to "false", "png" to JSONObject.NULL)) {
+            val layout = JSONObject().put("carrier", carrier).put("dense", dense).put("targets", JSONArray().put(65536))
+            assertThrows(IllegalArgumentException::class.java) { ExternalLayout.read(JSONObject().put("layout", layout), 0) }
+        }
         fun read(size: Long, vararg sizes: Number) = ExternalLayout.read(JSONObject().put("layout",
             JSONObject().put("carrier", "raw").put("targets", JSONArray(sizes.toList()))), size)
         assertThrows(IllegalArgumentException::class.java) { read(0) }

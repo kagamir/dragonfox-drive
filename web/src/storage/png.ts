@@ -12,13 +12,13 @@ function pngSize(width: number, height: number) {
   return 63 + filtered + 5 * Math.ceil(filtered / MAX_BLOCK);
 }
 
-export function pngGeometry(target: number) {
+export function pngGeometry(target: number, dense = false) {
   let width = Math.floor(Math.sqrt((target - 63) / 3) / 4) * 4;
   while (pngSize(width, width) > target) width -= 4;
   let height = Math.floor((target - 63) / (3 * width + 1));
   while (pngSize(width, height) > target) height--;
   const frameSize = width * height * 3;
-  return { width, height, frameSize, frames: 1, capacity: frameSize / 2, size: pngSize(width, height) };
+  return { width, height, frameSize, frames: 1, capacity: dense ? frameSize : frameSize / 2, size: pngSize(width, height) };
 }
 
 const crcTable = Uint32Array.from({ length: 256 }, (_, n) => {

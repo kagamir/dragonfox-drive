@@ -25,7 +25,7 @@ export async function uploadFile(
   }
   const policy = library.config.decoration;
   const layout: ExternalLayout | undefined = policy && (policy.shape || policy.carrier !== "raw")
-    ? { carrier: policy.carrier, targets: [] } : undefined;
+    ? { carrier: policy.carrier, ...(policy.dense && { dense: true }), targets: [] } : undefined;
   const count = chunksFor(file.size);
   const id = newContentId();
   const key = generateFileKey();
@@ -48,9 +48,9 @@ export async function uploadFile(
       while (cursor < ciphertext.length) {
         ensureActive(sameSession, signal);
         const target = sampleTarget(policy, ciphertext.length - cursor);
-        const { capacity } = geometry(layout.carrier, target);
+        const { capacity } = geometry(layout.carrier, target, layout.dense);
         const slice = ciphertext.subarray(cursor, cursor + capacity);
-        const object = encodePart(layout.carrier, target, slice);
+        const object = encodePart(layout.carrier, target, slice, layout.dense);
         layout.targets.push(target);
         await putChunk(library, id, attempted++, object, signal, layout.carrier);
         cursor += slice.length;
@@ -97,7 +97,7 @@ export async function downloadFile(
       for (const part of chunkPieces(layout, next, bytes)) {
         ensureActive(sameSession, signal);
         const object = await getChunk(library, file.id, part.index, part.size, signal, layout.carrier);
-        ciphertext.set(decodePart(layout.carrier, part.target, object, part.length), part.offset);
+        ciphertext.set(decodePart(layout.carrier, part.target, object, part.length, layout.dense), part.offset);
         next = part.index + 1;
         if (part.offset + part.length < bytes) onProgress?.((index + (part.offset + part.length) / bytes) / count);
       }

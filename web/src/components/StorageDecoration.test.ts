@@ -35,6 +35,46 @@ beforeEach(() => {
 });
 
 describe("local storage decoration", () => {
+  it("shows the full-object payload share on every option and clears density when turned off", async () => {
+    const page = mount(LocalStorageSettings, { global });
+    await flushPromises();
+    const labels = () => page.findAll('input[type="radio"]').map(input =>
+      input.element.closest("label")?.textContent?.match(/[≈>]?\d+(?:\.\d+)?%/)?.[0]);
+    expect(labels()).toEqual(["100%", "≈50.0%", "≈50.0%", "≈50.0%", "≈49.9%"]);
+    expect(page.find("[name=dense]").exists()).toBe(false);
+    await page.get('input[value="png"]').setValue(true);
+    await page.get("[name=dense]").setValue(true);
+    expect(labels()).toEqual(["100%", "≈99.9%", ">99.9%", ">99.9%", "≈99.9%"]);
+    await page.get("[name=shape]").setValue(true);
+    await page.get("[name=meanKiB]").setValue(64);
+    expect(labels()).toEqual(["100%", "≈99.7%", "≈99.9%", "≈99.4%", "≈98.0%"]);
+    await page.get('input[value="pdf"]').setValue(true);
+    await page.get("form").trigger("submit");
+    await flushPromises();
+    expect(http.put).toHaveBeenCalledWith(endpoint,
+      { shape: true, meanKiB: 64, stdKiB: 256, carrier: "pdf", dense: true });
+    await page.get('input[value="raw"]').setValue(true);
+    expect(page.find("[name=dense]").exists()).toBe(false);
+    expect(labels()).toEqual(["100%", "≈49.8%", "≈50.0%", "≈49.7%", "≈49.0%"]);
+    await page.get("form").trigger("submit");
+    expect(http.put).toHaveBeenLastCalledWith(endpoint,
+      { shape: true, meanKiB: 64, stdKiB: 256, carrier: "raw" });
+  });
+
+  it("round-trips a saved dense policy and handles an incomplete target while editing", async () => {
+    vi.mocked(http.get).mockResolvedValue({ ...defaultPolicy(), shape: true, carrier: "avi", dense: true });
+    const page = mount(LocalStorageSettings, { global });
+    await flushPromises();
+    expect(page.get<HTMLInputElement>("[name=dense]").element.checked).toBe(true);
+    await page.get("[name=meanKiB]").setValue("");
+    expect(page.text()).toContain(t("decoration.invalid"));
+    expect(page.text()).not.toContain("NaN");
+    await page.get("[name=shape]").setValue(false);
+    await page.get("[name=dense]").setValue(false);
+    await page.get("form").trigger("submit");
+    expect(http.put).toHaveBeenCalledWith(endpoint, { ...defaultPolicy(), carrier: "avi" });
+  });
+
   it("previews density, handles a zero spread, and saves the account policy", async () => {
     const page = mount(LocalStorageSettings, { global });
     await flushPromises();

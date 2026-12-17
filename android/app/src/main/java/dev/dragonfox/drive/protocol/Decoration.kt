@@ -15,15 +15,21 @@ private const val MIN_TARGET = 64 * 1024
 private const val MAX_TARGET = 4096 * 1024
 private val random = SecureRandom()
 
+// A missing flag is the original nibble layout. Never coerce strings or null
+// to a fallback mode, since that would change the capacity of every part.
+internal fun JSONObject.readDense(): Boolean = if (has("dense")) requireNotNull(get("dense") as? Boolean) else false
+
 data class DecorationPolicy(
     val shape: Boolean = false,
     val meanKiB: Int = 1024,
     val stdKiB: Int = 256,
     val carrier: String = "raw",
+    val dense: Boolean = false,
 ) {
     init {
         require(meanKiB in 64..4096 && stdKiB in 0..2048)
         require(carrier in setOf("raw", "bmp", "png", "avi", "pdf"))
+        require(!dense || carrier != "raw")
     }
 
     val active get() = shape || carrier != "raw"
@@ -32,7 +38,8 @@ data class DecorationPolicy(
         require(remaining > 0)
         if (!shape) {
             if (!active) return remaining.coerceIn(MIN_TARGET, MAX_TARGET)
-            return (remaining * 2L + 16384).coerceIn(MIN_TARGET.toLong(), MAX_TARGET.toLong()).toInt()
+            val samples = remaining * if (dense) 1L else 2L
+            return (samples + 16384).coerceIn(MIN_TARGET.toLong(), MAX_TARGET.toLong()).toInt()
         }
         if (stdKiB == 0) return meanKiB * 1024
         // Reject outliers instead of clipping them into spikes at either size limit.
@@ -44,6 +51,7 @@ data class DecorationPolicy(
 
     fun toJson(): JSONObject = JSONObject().put("shape", shape)
         .put("meanKiB", meanKiB).put("stdKiB", stdKiB).put("carrier", carrier)
+        .apply { if (dense) put("dense", true) }
 
     companion object {
         fun fromJson(obj: JSONObject): DecorationPolicy {
@@ -57,6 +65,7 @@ data class DecorationPolicy(
                 shape = requireNotNull(obj.get("shape") as? Boolean),
                 meanKiB = integer("meanKiB"), stdKiB = integer("stdKiB"),
                 carrier = obj.getString("carrier"),
+                dense = obj.readDense(),
             )
         }
     }
@@ -91,11 +100,13 @@ object Decoration {
         val frameBytes get() = width * height * 3
     }
 
-    fun geometry(carrier: String, target: Int): Geometry {
+    fun geometry(carrier: String, target: Int, dense: Boolean = false): Geometry {
         require(target in MIN_TARGET..MAX_TARGET)
+        require(!dense || carrier != "raw")
+        val samplesPerByte = if (dense) 1 else 2
         val overhead = when (carrier) {
             "raw" -> return Geometry(target, target, 0, 0, 0)
-            "png" -> return Png.geometry(target)
+            "png" -> return Png.geometry(target, samplesPerByte)
             "bmp" -> 54
             "pdf" -> PDF_START + PDF_END
             "avi" -> AVI_START + VIDEO_FRAMES * 8 + 8 + VIDEO_FRAMES * 16
@@ -107,11 +118,11 @@ object Decoration {
         val width = 4 * (sqrt(available.toDouble() / (3 * frames)) / 4).toInt()
         val height = available / (width * 3 * frames)
         val pixels = width * height * 3 * frames
-        return Geometry(overhead + pixels, pixels / 2, width, height, frames)
+        return Geometry(overhead + pixels, pixels / samplesPerByte, width, height, frames)
     }
 
-    fun encodePart(carrier: String, target: Int, data: ByteArray): ByteArray {
-        val g = geometry(carrier, target)
+    fun encodePart(carrier: String, target: Int, data: ByteArray, dense: Boolean = false): ByteArray {
+        val g = geometry(carrier, target, dense)
         require(data.size in 1..g.capacity)
         val padded = if (data.size == g.capacity) data else ByteArray(g.capacity).also {
             random.nextBytes(it)
@@ -129,10 +140,16 @@ object Decoration {
             "avi" -> buffer.avi(g)
         }
 
-        val phase = random.nextDouble() * PI * 2
+        val phase = if (dense) 0.0 else random.nextDouble() * PI * 2
         var src = 0
         repeat(g.frames) { frame ->
             val start = startOfPixels(carrier, g, frame)
+            if (dense) {
+                // All eight bits of each channel are payload. Leave frame headers intact.
+                padded.copyInto(bytes, start, src, src + g.frameBytes)
+                src += g.frameBytes
+                return@repeat
+            }
             paint(bytes, start, g, carrier == "pdf" || carrier == "png", phase + 2 * PI * frame / VIDEO_FRAMES)
             for (i in start until start + g.frameBytes step 2) {
                 val value = padded[src++].toInt() and 255
@@ -151,8 +168,8 @@ object Decoration {
         else -> throw IllegalArgumentException("Invalid carrier")
     }
 
-    fun decodePart(carrier: String, target: Int, bytes: ByteArray, length: Int): ByteArray {
-        val g = geometry(carrier, target)
+    fun decodePart(carrier: String, target: Int, bytes: ByteArray, length: Int, dense: Boolean = false): ByteArray {
+        val g = geometry(carrier, target, dense)
         require(bytes.size == g.size && length in 1..g.capacity)
         val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         fun tag(at: Int, value: String) = value.indices.all { bytes[at + it].toInt() == value[it].code }
@@ -169,6 +186,12 @@ object Decoration {
         repeat(g.frames) { frame ->
             val start = startOfPixels(carrier, g, frame)
             if (carrier == "avi") require(tag(start - 8, "00db") && buffer.getInt(start - 4) == g.frameBytes)
+            if (dense) {
+                val n = minOf(g.frameBytes, length - dest)
+                pixels.copyInto(data, dest, start, start + n)
+                dest += n
+                return@repeat
+            }
             val end = start + minOf(g.frameBytes, 2 * (length - dest))
             for (i in start until end step 2) {
                 data[dest++] = ((pixels[i].toInt() shl 4) or (pixels[i + 1].toInt() and 15)).toByte()
@@ -218,12 +241,12 @@ object Decoration {
             return OVERHEAD + n + 5 * ((n + BLOCK - 1) / BLOCK)
         }
 
-        fun geometry(target: Int): Geometry {
+        fun geometry(target: Int, samplesPerByte: Int): Geometry {
             var w = 4 * (sqrt((target - OVERHEAD) / 3.0) / 4).toInt()
             while (size(w, w) > target) w -= 4
             var h = (target - OVERHEAD) / (3 * w + 1)
             while (size(w, h) > target) h--
-            return Geometry(size(w, h), 3 * w * h / 2, w, h, 1)
+            return Geometry(size(w, h), 3 * w * h / samplesPerByte, w, h, 1)
         }
 
         private fun ByteArray.crc(start: Int, length: Int) =

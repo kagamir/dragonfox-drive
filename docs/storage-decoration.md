@@ -16,6 +16,7 @@ the connection editor.
 | `meanKiB` | integer 64–4096 | Mean of the normal distribution before truncation. Defaults to 1024. |
 | `stdKiB` | integer 0–2048 | Standard deviation before truncation. Defaults to 256. Zero gives a fixed budget. |
 | `carrier` | `raw`, `png`, `bmp`, `avi`, `pdf` | Raw bytes or ciphertext embedded in a generated raster. |
+| `dense` | optional boolean, defaults to false | Use all 8 bits of each color sample. Only valid for media when true. |
 
 The graph shows relative probability density. With shaping enabled, the writer
 rounds a normal sample to bytes and redraws outside 65,536–4,194,304 bytes.
@@ -24,21 +25,28 @@ round down to complete scanlines within the target. The targets include all
 headers and indexes. For example, a fixed 1024 KiB target gives the following
 sizes on disk.
 
-| Format | Object bytes | Ciphertext capacity in bytes |
-| --- | ---: | ---: |
-| Raw | 1,048,576 | 1,048,576 |
-| PNG | 1,048,553 | 523,908 |
-| BMP | 1,047,870 | 523,908 |
-| AVI | 1,043,752 | 521,664 |
-| PDF | 1,047,332 | 523,026 |
+| Format | Object bytes | Standard capacity (bytes) | Dense capacity (bytes) |
+| --- | ---: | ---: | ---: |
+| Raw | 1,048,576 | 1,048,576 | — |
+| PNG | 1,048,553 | 523,908 | 1,047,816 |
+| BMP | 1,047,870 | 523,908 | 1,047,816 |
+| AVI | 1,043,752 | 521,664 | 1,043,328 |
+| PDF | 1,047,332 | 523,026 | 1,046,052 |
+
+Each format button shows its full ciphertext capacity divided by the final
+object size, including all format overhead. The estimate uses the configured
+mean when shaping is enabled and 1024 KiB otherwise. Padding reduces actual
+utilization. Choosing Raw clears the dense setting. Changes apply to new
+uploads, so old and new objects can coexist.
 
 Each logical 4 MiB chunk includes its 16-byte GCM tag. Slice it independently
 and fill the last piece before starting the next chunk. This preserves
 independent reads and retries. Empty files still have one authenticated
 chunk. Padding can be substantial for small files and when a tag spills over
 a fixed boundary. With shaping off, raw storage keeps the original bytes.
-Media uses a budget of twice the remaining ciphertext length plus 16 KiB,
-bounded to the same target interval.
+Without shaping, media uses a budget of two bytes per remaining ciphertext
+byte in standard mode or one in dense mode, plus 16 KiB in both cases.
+The same target interval applies.
 
 ## Local lifecycle
 
@@ -70,22 +78,25 @@ including cascaded folder deletes. Interrupted cleanup is retried on startup.
 The download and public share endpoints return the original encrypted chunk.
 Back up the database and blobs from the same point in time.
 
-## External catalog v2
+## External catalog versions
 
 The client performs decoration before either direct or relayed transfers.
 The existing authenticated catalog envelope, AAD and revision checks are
 unchanged. A catalog using folders, decoration settings or any decorated files
-carries `version: 2`. A library with none of these fields can still use v1.
-Upgrade all clients before using v2. Older clients reject it to avoid losing
-mappings when editing the catalog.
+carries `version: 2` unless it needs v3. A library with none of these fields
+can still use v1. A dense policy or any dense file, including one pending
+deletion, requires `version: 3`. Turning dense mode off preserves v3 while
+such files remain. Upgrade all clients before enabling dense mode. Older
+clients cannot open a v3 catalog.
 
 - `config.decoration` stores the optional policy for future uploads.
 - `folders` contains objects with `id`, `name` and optional `parentId`. Each
   ID is 32 lowercase hex digits. File entries can also have a `parentId`.
   Omitting the parent puts an item at the root. Only empty folders can be
   removed. A folder name never becomes a component of an object URL.
-- A file's optional `layout` contains `carrier` and `targets`, an ordered list
-  of byte budgets. Object numbering starts at zero and continues across
+- A file's optional `layout` contains `carrier`, an optional `dense` flag
+  (absent means false), and `targets`, an ordered list of byte budgets.
+  Object numbering starts at zero and continues across
   encrypted chunks. For every chunk, consume successive piece capacities
   until the original ciphertext length is reached. Check that all targets
   were used. An absent layout means the original one-object-per-chunk format.
@@ -96,10 +107,13 @@ mappings when editing the catalog.
 
 ## Carrier layout
 
-The writer generates an independent landscape. Each byte occupies the low
+In standard mode the writer generates a landscape. Each byte occupies the low
 four bits of two successive color samples, high nibble first, in file order.
-Unused payload space contains random bytes. The upper four bits draw the
-cover. No ciphertext goes into metadata, PDF attachments, unreferenced
+The upper four bits draw the cover. In dense mode each byte occupies all
+eight bits of a single color sample in file order. The image, video frames
+or PDF page look like colored noise. Headers, frame indexes, filter bytes
+and checksums stay in their usual positions. In both modes, unused payload
+space contains random bytes. No ciphertext goes into metadata, PDF attachments, unreferenced
 streams or a trailing payload.
 
 | Carrier | Frames | Fixed overhead | Sample positions |
@@ -120,7 +134,8 @@ PNG chunk checksums when reading.
 For BMP, AVI and PDF let `A = (target - overhead) / (3 * frames)`. Use
 `width = 4 * floor(sqrt(A) / 4)` and `height = floor(A / width)`.
 Four-pixel alignment removes row padding. Ciphertext capacity is
-`width * height * 3 * frames / 2`. Decoders derive bounds from the stored map
+`width * height * 3 * frames / 2` in standard mode and twice that in dense
+mode. Decoders derive bounds from the stored map
 without executing or rendering media from the provider.
 
 Keep every object byte-for-byte intact. Recompression, optimization or

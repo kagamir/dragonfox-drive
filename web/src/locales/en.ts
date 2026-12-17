@@ -155,7 +155,11 @@ export default {
     zero: "A standard deviation of zero gives every part the same target size.",
     invalid: "Use whole KiB values. Enter 64–4096 for the mean and 0–2048 for the standard deviation.",
     carrier: "Steganography", raw: "Off", png: "PNG image", bmp: "BMP image", avi: "AVI video", pdf: "PDF",
-    carrierHint: "Each pixel stores encrypted data in the low four bits of each color channel. Allow twice the space before padding. Transcoding or recompressing files can make them unreadable.",
+    share: "Estimated share of each full {size} KiB object available for encrypted data. Padding reduces this share for small files and final parts.",
+    dense: "Dense data format",
+    denseHint: "Each color channel normally stores 4 bits. Using all 8 bits doubles capacity and turns the image into colored noise.",
+    denseUpgrade: "Update all clients first. Older versions cannot open this library once enabled.",
+    carrierHint: "Transcoding or recompressing files can make them unreadable.",
     rounding: "Sizes round down to whole pixel rows.",
   },
   settings: {

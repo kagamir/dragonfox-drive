@@ -101,7 +101,10 @@ The two settings work independently.
   rounding down to whole pixel rows. The app writes no payload after the end
   of the file. Keep the original bytes, since conversion can destroy the data.
 
-Pixel storage takes about twice the ciphertext size before padding. Even a
+Each format button estimates how much of a full object can hold ciphertext.
+Standard pixel storage takes about twice the ciphertext size before padding.
+**Dense data format** uses all eight bits of every color channel and doubles
+capacity. The image or video will look like colored noise. Even a
 tiny file uses a whole object, and the last object of each 4 MiB encrypted
 chunk can contain padding. A mean of 1024 KiB and a deviation of 256 KiB
 are the initial values when you enable shaping.

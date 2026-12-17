@@ -11,20 +11,37 @@ const text = (data: Uint8Array, from: number, size: number) =>
 
 describe("physical storage layout", () => {
   it("rejects malformed settings and unauthenticated allocation sizes", () => {
-    for (const change of [{ shape: 0 }, { carrier: "toString" }, { meanKiB: 63 },
+    for (const change of [{ shape: 0 }, { carrier: "toString" }, { meanKiB: 63 }, { dense: true },
+      { carrier: "png", dense: null }, { carrier: "bmp", dense: 0 }, { carrier: "pdf", dense: "false" },
       { stdKiB: NaN }, { stdKiB: 2049 }, { meanKiB: 0.5 }, { meanKiB: 4097 }]) {
       expect(() => validatePolicy({ ...defaultPolicy(), ...change } as ReturnType<typeof defaultPolicy>)).toThrow();
     }
     for (const n of [0, 65535, NaN, Infinity, 65536.2, 4194305]) expect(() => geometry("raw", n)).toThrow();
     expect(() => geometry("constructor" as Carrier, 65536)).toThrow();
+    expect(() => geometry("raw", 65536, true)).toThrow();
     expect(() => encodePart("bmp", 65536, new Uint8Array(65536))).toThrow();
+  });
+
+  it("reduces unshaped dense budgets and preserves fixed targets", () => {
+    const policy = { ...defaultPolicy(), carrier: "png" as const };
+    const dense = { ...policy, dense: true };
+    expect(sampleTarget(policy, 100000)).toBe(216384);
+    expect(sampleTarget(dense, 100000)).toBe(116384);
+    expect(sampleTarget(dense, 1)).toBe(65536);
+    expect(sampleTarget(dense, 4194320)).toBe(4194304);
+    expect(sampleTarget({ ...dense, shape: true, stdKiB: 0 }, 100000)).toBe(1048576);
   });
 
   it("uses rejection sampling at the boundaries and supports a zero standard deviation", () => {
     const p = { ...defaultPolicy(), shape: true, meanKiB: 64, stdKiB: 256 };
+    const pair = (angle: number) => (array: ArrayBufferView | null) => {
+      if (!(array instanceof Uint32Array)) throw new Error("Expected a pair of 32-bit samples.");
+      array.set([2 ** 31 - 1, angle]);
+      return array;
+    };
     const mock = vi.spyOn(crypto, "getRandomValues")
-      .mockImplementationOnce((a: Uint32Array) => { a.set([2 ** 31 - 1, 2 ** 31]); return a; })
-      .mockImplementationOnce((a: Uint32Array) => { a.set([2 ** 31 - 1, 0]); return a; });
+      .mockImplementationOnce(pair(2 ** 31))
+      .mockImplementationOnce(pair(0));
     try {
       expect(sampleTarget(p, 128)).toBe(Math.round(65536 + 256 * 1024 * Math.sqrt(2 * Math.log(2))));
       expect(sampleTarget({ ...p, stdKiB: 0 }, 128)).toBe(65536);
@@ -60,6 +77,43 @@ describe("physical storage layout", () => {
       const padded = encodePart(carrier, target, one);
       expect(padded.length).toBe(g.size);
       expect(decodePart(carrier, target, padded, 1)).toEqual(one);
+    }
+  });
+
+  it.each(["png", "bmp", "avi", "pdf"] as const)("fills every %s color sample in dense mode", carrier => {
+    for (const target of [65536, 1000003, 4194304]) {
+      const normal = geometry(carrier, target);
+      const g = geometry(carrier, target, true);
+      expect(g).toEqual({ ...normal, capacity: normal.capacity * 2 });
+      expect(g.capacity).toBe(g.width * g.height * 3 * g.frames);
+      const source = new Uint8Array(g.capacity);
+      for (let i = 0; i < source.length; i++) source[i] = i * 177 + (i >> 8);
+      const bytes = encodePart(carrier, target, source, true);
+      expect(bytes.length).toBe(g.size);
+      expect(Buffer.compare(source, decodePart(carrier, target, bytes, source.length, true))).toBe(0);
+      expect(() => decodePart(carrier, target, bytes, source.length)).toThrow();
+      expect(() => encodePart(carrier, target, source)).toThrow();
+      // Check the entire raster independently of the storage decoder.
+      if (carrier === "png") {
+        const raster = inflateSync(bytes.subarray(41, 41 + new DataView(bytes.buffer).getUint32(33)));
+        const stride = g.width * 3;
+        for (let row = 0; row < g.height; row++) {
+          const pos = row * (stride + 1);
+          expect(raster[pos]).toBe(0);
+          expect(raster.compare(source, row * stride, (row + 1) * stride, pos + 1, pos + 1 + stride)).toBe(0);
+        }
+      } else {
+        for (let f = 0; f < g.frames; f++) {
+          const pos = carrier === "bmp" ? 54 : carrier === "pdf" ? 1024 : 232 + f * (8 + g.frameSize);
+          expect(Buffer.compare(bytes.subarray(pos, pos + g.frameSize), source.subarray(f * g.frameSize, (f + 1) * g.frameSize))).toBe(0);
+        }
+      }
+      const partial = source.subarray(0, Math.floor(g.capacity / 2) + 1);
+      const padded = encodePart(carrier, target, partial, true);
+      expect(padded.length).toBe(g.size);
+      expect(Buffer.compare(partial, decodePart(carrier, target, padded, partial.length, true))).toBe(0);
+      padded[0] ^= 1;
+      expect(() => decodePart(carrier, target, padded, partial.length, true)).toThrow();
     }
   });
 

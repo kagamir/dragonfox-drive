@@ -104,6 +104,23 @@ it.each([
   expect(objects.size).toBe(0);
 });
 
+it.each(["png", "bmp", "avi", "pdf"] as const)("preserves mixed %s densities after a policy change", async carrier => {
+  const decoration = { shape: true, carrier, meanKiB: 64, stdKiB: 0 };
+  const source = new File(["z".repeat(120_000)], "payload");
+  const standard = { ...library, config: { ...library.config, decoration } };
+  const dense = { ...library, config: { ...library.config, decoration: { ...decoration, dense: true } } };
+  const original = await uploadFile(standard, source);
+  const compact = await uploadFile(dense, source);
+  expect(original.layout?.targets).toHaveLength(4);
+  expect(compact.layout).toEqual({ carrier, dense: true, targets: [65536, 65536] });
+  expect(await (await downloadFile(standard, compact)).text()).toBe(await source.text());
+  await deleteFileObjects(standard, compact);
+  expect(objects.size).toBe(4);
+  expect(await (await downloadFile(dense, original)).text()).toBe(await source.text());
+  await deleteFileObjects(dense, original);
+  expect(objects.size).toBe(0);
+});
+
 it("preserves authentication boundaries and fills the last piece of each GCM chunk", async () => {
   const decoration = { carrier: "raw" as const, shape: true, meanKiB: 1024, stdKiB: 0 };
   const data = new Uint8Array(FILE_CHUNK_SIZE + 17).fill(31);
@@ -137,11 +154,20 @@ it("performs no transfer for malformed layouts or missing destinations", async (
     await expect(downloadFile(library, bad)).rejects.toThrow();
     await expect(deleteFileObjects(library, bad)).rejects.toThrow();
   }
+  for (const layout of [
+    { carrier: "raw", dense: true }, { carrier: "png", dense: "false" }, { carrier: "pdf", dense: null },
+  ] as const) {
+    const bad = { ...entry, layout: { ...layout, targets: [65536] } as never };
+    await expect(downloadFile(library, bad)).rejects.toThrow();
+    await expect(deleteFileObjects(library, bad)).rejects.toThrow();
+  }
   expect(directFetch).not.toHaveBeenCalled();
 });
 
-it("reads the shared v2 catalog and recovers a nested file from recorded AVI pixels", async () => {
-  const { default: fixture } = await import("../../../docs/fixtures/external-library-v2.json");
+it.each([2, 3])("reads shared v%d catalog and recovers a nested file from recorded AVI pixels", async version => {
+  const { default: fixture } = version === 3
+    ? await import("../../../docs/fixtures/external-library-v3.json")
+    : await import("../../../docs/fixtures/external-library-v2.json");
   const { fromBase64 } = await import("@/crypto/file");
   const { encodePart } = await import("@/storage/decoration");
   const { openLibrary } = await import("./catalog");
@@ -150,7 +176,9 @@ it("reads the shared v2 catalog and recovers a nested file from recorded AVI pix
   expect(entry).toMatchObject({ name: fixture.name, parentId: fixture.parentId,
     layout: { carrier: fixture.carrier, targets: [fixture.target] } });
   expect(decoded.folders?.find(folder => folder.id === entry.parentId)?.name).toBe("京都");
-  const media = encodePart("avi", fixture.target, new Uint8Array([0]));
+  expect(entry.layout?.dense ?? false).toBe(version === 3);
+  expect(decoded.config.decoration?.dense ?? false).toBe(version === 3);
+  const media = encodePart("avi", fixture.target, new Uint8Array([0]), version === 3);
   expect(media.length).toBe(fixture.mediaSize);
   media.set(fromBase64(fixture.firstPixels), 232);
   vi.mocked(directFetch).mockResolvedValue(new Response(media));
@@ -158,11 +186,11 @@ it("reads the shared v2 catalog and recovers a nested file from recorded AVI pix
   expect(new Uint8Array(await plain.arrayBuffer())).toEqual(fromBase64(fixture.plain));
 });
 
-it("round-trips a PNG across multiple deflate blocks through signed S3 relay requests", async () => {
+it.each([false, true])("round-trips a PNG across deflate blocks through signed S3 relay (dense=%s)", async dense => {
   const remote: ExternalLibrary = { ...library, config: {
     name: "Bucket", protocol: "s3", endpoint: "https://s3.example", mode: "relay",
     bucket: "images", prefix: "flat", accessKeyId: "example", secretAccessKey: "test",
-    decoration: { shape: false, carrier: "png", meanKiB: 512, stdKiB: 0 },
+    decoration: { shape: false, carrier: "png", meanKiB: 512, stdKiB: 0, dense },
   } };
   const relay = vi.fn(async (path: string, init: RequestInit) => {
     const headers = new Headers(init.headers);
@@ -178,6 +206,7 @@ it("round-trips a PNG across multiple deflate blocks through signed S3 relay req
     const data = "z".repeat(90_000);
     const entry = await uploadFile(remote, new File([data], "test.txt"));
     expect(objects.size).toBe(1);
+    expect(entry.layout?.targets).toEqual([(data.length + 16) * (dense ? 1 : 2) + 16384]);
     expect(await (await downloadFile(remote, entry)).text()).toBe(data);
     await deleteFileObjects(remote, entry);
     expect(objects.size).toBe(0);

@@ -18,12 +18,19 @@ class DecorationTest {
     @Test fun validatesPoliciesAndRejectsCoercions() {
         val policy = DecorationPolicy(shape = true, meanKiB = 128, stdKiB = 0, carrier = "pdf")
         assertEquals(policy, DecorationPolicy.fromJson(policy.toJson()))
+        assertFalse(policy.toJson().has("dense"))
+        assertEquals(policy, DecorationPolicy.fromJson(policy.toJson().put("dense", false)))
+        val dense = policy.copy(dense = true)
+        assertEquals(dense, DecorationPolicy.fromJson(dense.toJson()))
+        assertThrows(IllegalArgumentException::class.java) { dense.copy(carrier = "raw") }
+        assertThrows(IllegalArgumentException::class.java) { Decoration.geometry("raw", target, dense = true) }
         assertFalse(DecorationPolicy().active)
         assertTrue(DecorationPolicy(carrier = "avi").active)
         assertEquals("image/png", Decoration.contentType("png"))
         assertEquals(".png", Decoration.extension("png"))
         for ((key, value) in listOf("carrier" to "exe", "meanKiB" to 63, "meanKiB" to 4097,
-            "meanKiB" to "256", "stdKiB" to 0.1, "stdKiB" to 2049, "stdKiB" to -1, "shape" to 1)) {
+            "meanKiB" to "256", "stdKiB" to 0.1, "stdKiB" to 2049, "stdKiB" to -1, "shape" to 1,
+            "dense" to "false", "dense" to 1, "dense" to org.json.JSONObject.NULL)) {
             assertThrows(IllegalArgumentException::class.java) {
                 DecorationPolicy.fromJson(policy.toJson().put(key, value))
             }
@@ -36,6 +43,8 @@ class DecorationTest {
         assertEquals(256 * 1024, policy.sampleTarget(Int.MAX_VALUE))
         val unshaped = DecorationPolicy(carrier = "bmp")
         assertEquals(target, unshaped.sampleTarget(16))
+        assertEquals(216384, unshaped.sampleTarget(100000))
+        assertEquals(116384, unshaped.copy(dense = true).sampleTarget(100000))
         assertEquals(4 * 1024 * 1024, unshaped.sampleTarget(Int.MAX_VALUE))
         for (mean in listOf(64, 4096)) {
             val extreme = policy.copy(meanKiB = mean, stdKiB = 2048)
@@ -91,6 +100,47 @@ class DecorationTest {
                         assertEquals(data[src].toInt() and 15, bytes[offset + 1].toInt() and 15)
                     }
                 }
+            }
+        }
+    }
+
+    @Test fun densePiecesFillAllChannelsWithoutChangingTheContainerSize() {
+        for (kind in listOf("pdf", "bmp", "png", "avi")) {
+            val budget = 256 * 1024
+            val legacy = Decoration.geometry(kind, budget)
+            val g = Decoration.geometry(kind, budget, dense = true)
+            assertEquals(legacy.size, g.size)
+            assertEquals(2 * legacy.capacity, g.capacity)
+            assertEquals(g.frameBytes * g.frames, g.capacity)
+            for (size in listOf(17, g.capacity / 2 + 1, g.capacity)) {
+                val data = ByteArray(size) { (it * 177 + 89).toByte() }
+                val bytes = Decoration.encodePart(kind, budget, data, dense = true)
+                assertEquals(g.size, bytes.size)
+                assertArrayEquals(data, Decoration.decodePart(kind, budget, bytes, size, dense = true))
+                if (size != g.capacity) continue
+                val recovered = when (kind) {
+                    "png" -> {
+                        val idatLength = ByteBuffer.wrap(bytes).getInt(33)
+                        val rows = InflaterInputStream(bytes.inputStream(41, idatLength)).use { it.readBytes() }
+                        val stride = 3 * g.width
+                        ByteArray(size).also {
+                            repeat(g.height) { y ->
+                                val row = y * (stride + 1)
+                                assertEquals(0, rows[row].toInt())
+                                rows.copyInto(it, y * stride, row + 1, row + 1 + stride)
+                            }
+                        }
+                    }
+                    "avi" -> ByteArray(size).also {
+                        repeat(g.frames) { frame ->
+                            val start = 232 + frame * (g.frameBytes + 8)
+                            bytes.copyInto(it, frame * g.frameBytes, start, start + g.frameBytes)
+                        }
+                    }
+                    "pdf" -> bytes.copyOfRange(1024, 1024 + size)
+                    else -> bytes.copyOfRange(54, 54 + size)
+                }
+                assertArrayEquals(data, recovered)
             }
         }
     }

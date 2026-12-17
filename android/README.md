@@ -41,7 +41,10 @@ In **Account → Local storage**, choose the layout for new uploads, including
 automatic backups. In **Account → External libraries**, edit a WebDAV or S3
 connection to set its own size distribution or media carrier. You can create
 folders inside an external library without creating provider directories.
-Update the server and all clients before enabling these options.
+Format buttons estimate how much of a full object can hold encrypted data.
+**Dense data format** doubles pixel capacity and produces colored noise.
+Update the server and all clients first. A dense setting or file requires
+an external catalog that older clients cannot open.
 See [storage layout and limits](../docs/storage-decoration.md).
 
 ## Publishing APKs

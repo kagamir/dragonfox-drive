@@ -947,10 +947,10 @@ mod tests {
         }
     }
 
-    async fn create_decorated(state: &AppState, carrier: storage::decoration::Carrier) -> String {
+    async fn create_decorated(state: &AppState, carrier: storage::decoration::Carrier, dense: bool) -> String {
         use crate::api::storage_decoration;
         let policy = storage::decoration::Policy {
-            shape: true, mean_kib: 64, std_kib: 0, carrier,
+            shape: true, mean_kib: 64, std_kib: 0, carrier, dense,
         };
         let saved = storage_decoration::put(State(state.clone()), auth("u1"), Json(policy.clone())).await.unwrap();
         assert_eq!(saved.0, policy);
@@ -970,12 +970,17 @@ mod tests {
 
     #[tokio::test]
     async fn decoration_snapshot_survives_retry_share_edit_and_cascade_delete() {
+        check_decoration_snapshot(false).await;
+        check_decoration_snapshot(true).await;
+    }
+
+    async fn check_decoration_snapshot(dense: bool) {
         use crate::api::{folders, shares, storage_decoration};
         use storage::decoration::{Carrier, Policy};
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
         seed_user(&state, "u2").await;
-        let id = create_decorated(&state, Carrier::Png).await;
+        let id = create_decorated(&state, Carrier::Png, dense).await;
         let other = storage_decoration::get(State(state.clone()), auth("u2")).await.unwrap();
         assert_eq!(other.0, Policy::default());
         let invalid = Policy { std_kib: 2049, ..Policy::default() };
@@ -983,6 +988,7 @@ mod tests {
             Err(ApiError::BadRequest(_))));
         let saved = storage_decoration::get(State(state.clone()), auth("u1")).await.unwrap();
         assert_eq!(saved.0.carrier, Carrier::Png);
+        assert_eq!(saved.0.dense, dense);
         // Neither a resumed upload nor an edit consults the new user policy.
         let _ = storage_decoration::put(State(state.clone()), auth("u1"), Json(Policy::default())).await.unwrap();
         let payload = Bytes::from(vec![41; 80_016]);
@@ -990,14 +996,14 @@ mod tests {
         assert!(matches!(upload(1, payload.clone()).await, Err(ApiError::BadRequest(_))));
         let _ = upload(0, payload.clone()).await.unwrap();
         let first = blob_entries(&state);
-        assert_eq!(first.len(), 3);
+        assert_eq!(first.len(), if dense { 2 } else { 3 });
         for path in &first {
             assert!(path.is_file() && path.extension().unwrap() == "png");
             assert!(std::fs::read(path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
         }
         let _ = upload(0, payload.clone()).await.unwrap();
         let second = blob_entries(&state);
-        assert_eq!(second.len(), 3);
+        assert_eq!(second.len(), first.len());
         assert!(first.is_disjoint(&second));
         let _ = finalize(State(state.clone()), auth("u1"), Path(id.clone())).await.unwrap();
         assert!(upload(0, Bytes::from_static(b"stale")).await.is_err());
@@ -1029,7 +1035,7 @@ mod tests {
         use storage::decoration::Carrier;
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        let id = create_decorated(&state, Carrier::Raw).await;
+        let id = create_decorated(&state, Carrier::Raw, false).await;
         let blob = blob_id(&id).unwrap();
         let payload = Bytes::from_static(b"stored");
         let _ = put_chunk(State(state.clone()), auth("u1"), Path((id.clone(), 0)), payload.clone()).await.unwrap();
@@ -1051,7 +1057,7 @@ mod tests {
         assert_eq!(blob_entries(&state), live);
         assert_eq!(storage::read_chunk(&state, blob, 0).await.unwrap().unwrap(), payload);
 
-        let sibling = create_decorated(&state, Carrier::Pdf).await;
+        let sibling = create_decorated(&state, Carrier::Pdf, false).await;
         let _ = put_chunk(State(state.clone()), auth("u1"), Path((sibling.clone(), 0)), payload.clone()).await.unwrap();
         let _ = delete(State(state.clone()), auth("u1"), Path(id)).await.unwrap();
         assert!(blob_entries(&state).is_disjoint(&live));
@@ -1105,7 +1111,7 @@ mod tests {
     async fn decorated_files_support_concurrent_retries_and_deletion() {
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
-        let id = create_decorated(&state, storage::decoration::Carrier::Avi).await;
+        let id = create_decorated(&state, storage::decoration::Carrier::Avi, false).await;
         let blob = blob_id(&id).unwrap();
         let left = Bytes::from(vec![1; 80_016]);
         let right = Bytes::from(vec![2; 80_016]);

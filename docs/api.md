@@ -212,6 +212,7 @@ PUT accepts the complete policy and returns the saved value. Defaults are
 
 - `shape` samples each physical size independently from a normal distribution truncated to 64–4096 KiB. Use integer `meanKiB` from 64 to 4096 and integer `stdKiB` from 0 to 2048. Zero requests a fixed target. Media sizes round down to whole rows or frames.
 - `carrier` accepts `raw`, `png`, `bmp`, `avi` or `pdf`. Media carriers embed ciphertext and any random padding in pixel samples. Store objects byte for byte. Image optimization and video transcoding can destroy data.
+- `dense` is an optional boolean. Omission means false, including for old policies. Set it to true to use 8 bits per color sample for media. The server rejects true with `raw` and omits the field when false.
 
 All accounts store objects directly under `<data_dir>/blobs/`. The API has
 no directory-layout setting. Encrypted folders and logical moves never affect

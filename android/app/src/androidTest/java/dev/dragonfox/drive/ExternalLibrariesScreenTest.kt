@@ -63,7 +63,15 @@ class ExternalLibrariesScreenTest {
                 screen.onNodeWithText(context.getString(R.string.ext_relay)).performScrollTo().performClick()
                 screen.onNodeWithText(context.getString(R.string.storage_title)).performScrollTo()
                 screen.onNodeWithText(context.getString(R.string.ext_dav_relay_hint)).assertIsDisplayed()
-                screen.onNodeWithText("PNG").performScrollTo().performClick()
+                val dense = context.getString(R.string.storage_dense)
+                screen.onNodeWithText(dense).assertDoesNotExist()
+                screen.onNodeWithText("PNG").assertTextContains("≈50.0%").performScrollTo().performClick()
+                val upgrade = context.getString(R.string.storage_dense_upgrade)
+                screen.onNodeWithText(upgrade).assertDoesNotExist()
+                screen.onNodeWithText(dense).performScrollTo().assertIsOff().performClick().assertIsOn()
+                screen.onNodeWithText(upgrade).assertExists()
+                screen.onNodeWithText("PNG").assertTextContains("≈99.9%")
+                screen.onNodeWithText("BMP").assertTextContains(">99.9%")
                 field(R.string.df_home_name, "Archive")
                 field(R.string.ext_dav_endpoint, "https://127.0.0.1/dav/")
                 dismissKeyboard()
@@ -83,7 +91,7 @@ class ExternalLibrariesScreenTest {
 
                 // A name-only edit of an existing library must still work while the provider is offline.
                 api.save(ExternalLibrary("Old archive", "https://127.0.0.1/dav/", mode = "relay",
-                    decoration = DecorationPolicy(carrier = "png")))
+                    decoration = DecorationPolicy(carrier = "png", dense = true)))
                 screen.onNodeWithContentDescription(context.getString(R.string.df_back)).performClick()
                 screen.waitUntil(30_000) { screen.onAllNodesWithText("Old archive").fetchSemanticsNodes().isNotEmpty() }
                 screen.onNodeWithContentDescription(context.getString(R.string.df_home_actions_for, "Old archive")).performClick()
@@ -98,6 +106,7 @@ class ExternalLibrariesScreenTest {
                 assertEquals("relay", stored.mode)
                 assertEquals("webdav", stored.protocol)
                 assertEquals("png", stored.decoration?.carrier)
+                assertEquals(true, stored.decoration?.dense)
 
                 screen.onNodeWithContentDescription(context.getString(R.string.df_back)).performClick()
                 screen.onNodeWithTag("tab-home").performClick()

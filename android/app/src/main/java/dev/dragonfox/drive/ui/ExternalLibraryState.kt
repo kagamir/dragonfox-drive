@@ -34,7 +34,8 @@ import java.nio.channels.Channels
 // The library name, folder tree and padding settings do not affect the storage request.
 internal fun ExternalLibrary.sameConnection(other: ExternalLibrary?): Boolean {
     if (other == null || id != other.id || protocol != other.protocol || mode != other.mode ||
-        endpoint != other.endpoint || (decoration?.carrier ?: "raw") != (other.decoration?.carrier ?: "raw")) return false
+        endpoint != other.endpoint || (decoration?.carrier ?: "raw") != (other.decoration?.carrier ?: "raw") ||
+        (decoration?.dense == true) != (other.decoration?.dense == true)) return false
     return if (protocol == "s3") bucket == other.bucket && prefix == other.prefix && region == other.region &&
         accessKey == other.accessKey && secretKey == other.secretKey
     else username == other.username && password == other.password

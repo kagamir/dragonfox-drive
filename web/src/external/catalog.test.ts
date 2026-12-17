@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { http } from "@/api/client";
+import { decrypt, encrypt } from "@/crypto/symmetric";
+import { fromBase64, toBase64 } from "@/crypto/file";
 import { listLibraries, openLibrary, removeLibrary, saveLibrary, type ExternalLibrary } from "./catalog";
 
 const library: ExternalLibrary = {
@@ -48,8 +50,6 @@ describe("encrypted external tree", () => {
   };
 
   it("seals logical folders, object maps and independent future settings in a v2 catalog", async () => {
-    const { decrypt } = await import("@/crypto/symmetric");
-    const { fromBase64 } = await import("@/crypto/file");
     const decoration = { shape: true, carrier: "avi" as const, meanKiB: 512, stdKiB: 128 };
     const source = { ...library, folders: [nested, folder], files: [file], config: { ...library.config, decoration } };
     const put = vi.spyOn(http, "put").mockResolvedValue(Response.json({ revision: 7 }));
@@ -61,6 +61,32 @@ describe("encrypted external tree", () => {
     const plain = await decrypt(key, fromBase64(row.ciphertext), fromBase64(row.nonce), aad);
     expect(JSON.parse(new TextDecoder().decode(plain)).version).toBe(2);
     await expect(openLibrary(key, row)).resolves.toEqual(updated);
+  });
+
+  it("requires v3 for a dense policy or any dense file, even during deletion", async () => {
+    const put = vi.spyOn(http, "put");
+    const aad = new TextEncoder().encode(`dragonfox.external.v1:${library.id}`);
+    const decoration = { shape: false, carrier: "png" as const, meanKiB: 512, stdKiB: 0, dense: true };
+    const denseFile = { ...file, deleting: true, layout: { ...file.layout, dense: true, targets: [65536] } };
+    for (const source of [
+      { ...library, config: { ...library.config, decoration } },
+      { ...library, folders: [nested, folder], files: [denseFile] },
+    ]) {
+      put.mockResolvedValueOnce(Response.json({ revision: 7 }));
+      const updated = await saveLibrary(key, source);
+      const body = put.mock.calls.at(-1)![1] as { nonce: string; ciphertext: string };
+      const row = { ...body, id: library.id, revision: 7 };
+      const plain = await decrypt(key, fromBase64(row.ciphertext), fromBase64(row.nonce), aad);
+      const catalog = JSON.parse(new TextDecoder().decode(plain));
+      expect(catalog.version).toBe(3);
+      await expect(openLibrary(key, row)).resolves.toEqual(updated);
+      for (const version of [1, 2]) {
+        const invalid = await encrypt(key, new TextEncoder().encode(JSON.stringify({ ...catalog, version })), aad);
+        await expect(openLibrary(key, {
+          ...row, nonce: toBase64(invalid.iv), ciphertext: toBase64(invalid.ciphertext),
+        })).rejects.toThrow("v3");
+      }
+    }
   });
 
   it("rejects orphaned files, cycles, invalid layouts and removal of folders", async () => {

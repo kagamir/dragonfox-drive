@@ -166,7 +166,8 @@ internal class ExternalTransport(private val client: DriveClient) {
         }
         if (library.mode !in setOf("direct", "relay")) throw ExternalStorageException("PUT", "config")
         val sample = WireCrypto.random(32)
-        val data = if (carrier == "raw") sample else Decoration.encodePart(carrier, 64 * 1024, sample)
+        val data = if (carrier == "raw") sample else
+            Decoration.encodePart(carrier, 64 * 1024, sample, library.decoration?.dense == true)
         var failure: Exception? = null
         var cleanup = false
         try {

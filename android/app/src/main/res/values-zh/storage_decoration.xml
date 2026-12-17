@@ -10,5 +10,9 @@
     <string name="storage_curve">目标大小按正态分布在 64–4096 KiB 之间取样。标准差为 0 时目标大小固定。每个加密块的最后一片会填充至目标大小。</string>
     <string name="storage_carrier">像素隐写</string>
     <string name="storage_none">关闭</string>
-    <string name="storage_media">生成图片、视频帧或 PDF 页面，填充前约占两倍空间。实际大小按完整像素行向下取整。编辑或转码可能破坏数据。</string>
+    <string name="storage_data_share">按 %1$d KiB 估算满载时的有效数据占比。填充会降低实际占比。</string>
+    <string name="storage_dense">稠密数据格式</string>
+    <string name="storage_dense_hint">开启后，RGB 各通道的 8 位全部用于存储，容量翻倍，画面会变成彩色噪点。</string>
+    <string name="storage_dense_upgrade">开启前请更新所有客户端，旧版将无法打开此库。</string>
+    <string name="storage_media">实际大小按完整像素行向下取整。编辑或转码可能破坏数据。</string>
 </resources>
