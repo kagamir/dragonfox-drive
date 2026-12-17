@@ -2,6 +2,9 @@ package dev.dragonfox.drive.integration
 
 import dev.dragonfox.drive.protocol.DecorationPolicy
 import dev.dragonfox.drive.protocol.DriveClient
+import dev.dragonfox.drive.protocol.ExternalLibraries
+import dev.dragonfox.drive.protocol.ExternalLibrary
+import dev.dragonfox.drive.protocol.ExternalStorageException
 import dev.dragonfox.drive.protocol.FolderType
 import dev.dragonfox.drive.protocol.DriveSession
 import dev.dragonfox.drive.protocol.openHomeText
@@ -29,6 +32,22 @@ import java.util.concurrent.TimeUnit
 /** Set DRAGONFOX_TEST_BINARY to the built Rust server to exercise the production HTTP path. */
 class ServerInteropTest {
     @get:Rule val temp = TemporaryFolder()
+
+    @Test fun relayRejectsPrivateProbeTargetsWithoutPublishingOrAttemptingCleanup() {
+        withTestServer(temp.newFolder("relay")) { server ->
+            val client = DriveClient.register(server, "relay_probe", UUID.randomUUID().toString()) {}
+            val libraries = ExternalLibraries(client)
+            for (carrier in listOf("raw", "png", "bmp", "avi", "pdf")) {
+                val config = ExternalLibrary("Archive", "https://127.0.0.1/dav/", mode = "relay",
+                    decoration = DecorationPolicy(carrier = carrier))
+                val error = assertThrows(ExternalStorageException::class.java) { libraries.testConnection(config) }
+                assertEquals(carrier, "target", error.code)
+                assertEquals("PUT", error.method)
+                assertEquals(null, error.leftover)
+            }
+            assertTrue(libraries.snapshot().isEmpty())
+        }
+    }
 
     @Test fun decoratedLocalChunksSurviveFolderMovesAndChangesToUploadDefaults() {
         val work = temp.newFolder("decoration")

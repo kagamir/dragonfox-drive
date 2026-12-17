@@ -645,7 +645,8 @@ for the following failures. Upstream response bodies and credentials are omitted
 
 | Status | `storage_error` | Meaning |
 | --- | --- | --- |
-| 400 | `target` | Invalid or disallowed target URL |
+| 400 | `target`, `network` | Invalid or disallowed target URL, or an interrupted probe upload |
+| 408 | `timeout` | Probe upload timed out |
 | 404 | `library_missing` | The saved library is absent or unavailable to this user |
 | 404 | `missing` | Upstream GET or DELETE returned 404 |
 | 413 | `too_large` | Relay upload limit exceeded |

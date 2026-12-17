@@ -289,6 +289,31 @@ async fn relay(
             return Ok(storage_error(StatusCode::NOT_FOUND, "library_missing"));
         }
     }
+    let limit = if probe { MAX_PROBE } else { MAX_OBJECT };
+    let max =
+        limit.min(usize::try_from(state.settings.limits.max_chunk_bytes).unwrap_or(usize::MAX));
+    // A reply while the caller is still writing a PUT may reset the connection
+    // and hide the diagnosis from OkHttp. Consume the small probe before any
+    // target rejection or early upstream reply. Regular chunks still stream.
+    let request = if probe && method == Method::PUT {
+        let (parts, body) = request.into_parts();
+        let bytes = match tokio::time::timeout(Duration::from_secs(20), to_bytes(body, max)).await {
+            Err(_) => return Ok(storage_error(StatusCode::REQUEST_TIMEOUT, "timeout")),
+            Ok(Err(e)) => {
+                use std::error::Error;
+                if e.source()
+                    .is_some_and(|err| err.is::<http_body_util::LengthLimitError>())
+                {
+                    return Ok(storage_error(StatusCode::PAYLOAD_TOO_LARGE, "too_large"));
+                }
+                return Ok(storage_error(StatusCode::BAD_REQUEST, "network"));
+            }
+            Ok(Ok(bytes)) => bytes,
+        };
+        Request::from_parts(parts, Body::from(bytes))
+    } else {
+        request
+    };
     let valid_name = if probe {
         valid_probe_name
     } else {
@@ -300,9 +325,6 @@ async fn relay(
     let Ok(client) = CLIENT.as_ref() else {
         return Ok(storage_error(StatusCode::BAD_GATEWAY, "network"));
     };
-    let limit = if probe { MAX_PROBE } else { MAX_OBJECT };
-    let max =
-        limit.min(usize::try_from(state.settings.limits.max_chunk_bytes).unwrap_or(usize::MAX));
     match forward(client, url, request, max, limit).await {
         Err(ApiError::PayloadTooLarge) => {
             Ok(storage_error(StatusCode::PAYLOAD_TOO_LARGE, "too_large"))
@@ -489,12 +511,11 @@ mod tests {
         }
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
         let state = AppState::new(Arc::new(crate::config::Settings::default()), pool);
-        let attempt = |url: String| {
+        let attempt = |url: String, body: Body| {
             let request = Request::builder()
                 .method(Method::PUT)
                 .header("x-df-target", url)
-                .header(header::CONTENT_LENGTH, MAX_PROBE + 1)
-                .body(Body::empty())
+                .body(body)
                 .unwrap();
             relay(
                 State(state.clone()),
@@ -512,13 +533,24 @@ mod tests {
             format!("http://storage.example/{name}"),
             format!("https://storage.example/{name}?query"),
         ] {
-            let rejected = attempt(url).await.unwrap();
+            let (sent, received) = tokio::sync::oneshot::channel();
+            let body = Body::from_stream(futures::stream::once(async move {
+                sent.send(()).unwrap();
+                Ok::<_, io::Error>(vec![0xab; MAX_PROBE])
+            }));
+            let rejected = attempt(url, body).await.unwrap();
+            received
+                .await
+                .expect("probe body must be read before responding");
             assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
             assert_storage_error(rejected, "target").await;
         }
-        let oversized = attempt(format!("https://storage.example/dav/{name}.png"))
-            .await
-            .unwrap();
+        let oversized = attempt(
+            format!("https://storage.example/dav/{name}.png"),
+            Body::from(vec![0; MAX_PROBE + 1]),
+        )
+        .await
+        .unwrap();
         assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_storage_error(oversized, "too_large").await;
     }
