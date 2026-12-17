@@ -40,7 +40,7 @@ private enum class Preference { THEME, INTERVAL, DEPTH, ABOUT, SIGN_OUT }
 @Composable
 internal fun AccountTab(username: String, server: String, theme: ThemeChoice,
     selectTheme: (ThemeChoice) -> Unit, config: SyncConfig, setInterval: (Int) -> Unit,
-    setDepth: (Int) -> Unit, openExternal: () -> Unit, signOut: () -> Unit) {
+    setDepth: (Int) -> Unit, openExternal: () -> Unit, openStorage: () -> Unit, signOut: () -> Unit) {
     val version = BuildConfig.VERSION_NAME
     var dialog by rememberSaveable { mutableStateOf<Preference?>(null) }
     val colors = MaterialTheme.colorScheme
@@ -83,6 +83,8 @@ internal fun AccountTab(username: String, server: String, theme: ThemeChoice,
             }
             item {
                 SettingsGroup {
+                    PreferenceRow(R.string.storage_local, label(R.string.storage_summary), "account-storage", openStorage)
+                    HorizontalDivider(color = colors.outlineVariant)
                     PreferenceRow(R.string.ext_libraries, label(R.string.ext_manage_connections),
                         "account-external-libraries", openExternal)
                 }

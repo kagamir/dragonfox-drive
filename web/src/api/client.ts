@@ -287,7 +287,14 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
   }
 
   const text = await res.text();
-  const parsed = text ? (JSON.parse(text) as unknown) : null;
+  let parsed: unknown = null;
+  try {
+    if (text) parsed = JSON.parse(text);
+  } catch (error) {
+    // Axum can reject an invalid request before the handler runs and send
+    // plain text. Preserve its HTTP status for the caller's recovery path.
+    if (res.ok) throw error;
+  }
 
   if (!res.ok) {
     const message =

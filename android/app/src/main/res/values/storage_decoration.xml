@@ -1,0 +1,14 @@
+<resources>
+    <string name="storage_local">Local storage</string>
+    <string name="storage_summary">Object sizes and media carriers</string>
+    <string name="storage_title">Encrypted file storage</string>
+    <string name="storage_scope">Applies to new uploads across your devices. Existing files keep their original layout.</string>
+    <string name="storage_save">Save settings</string>
+    <string name="storage_shape">Shape object sizes</string>
+    <string name="storage_mean">Mean</string>
+    <string name="storage_std">Std. deviation</string>
+    <string name="storage_curve">Target sizes follow a normal distribution limited to 64–4096 KiB. Set deviation to 0 for a fixed target. The last part of each encrypted chunk is padded.</string>
+    <string name="storage_carrier">Hide data in pixels</string>
+    <string name="storage_none">Off</string>
+    <string name="storage_media">Generated images, video frames or PDF pages take about twice the space before padding. Sizes round down to whole pixel rows. Editing or converting these files can destroy the data.</string>
+</resources>

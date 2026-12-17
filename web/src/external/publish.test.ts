@@ -58,3 +58,13 @@ describe("publishing uploaded ciphertext", () => {
     expect(deleteFileObjects).toHaveBeenCalledOnce();
   });
 });
+
+it("never merges an upload into a folder that a concurrent edit removed", async () => {
+  const ops = options();
+  const folder = { id: "ff".repeat(16), name: "Trip" };
+  ops.save.mockRejectedValueOnce(conflict);
+  vi.mocked(deleteFileObjects).mockClear();
+  await expect(publishUpload({ ...library, folders: [folder] }, { ...entry, parentId: folder.id }, ops)).rejects.toThrow("Conflict");
+  expect(ops.save).toHaveBeenCalledTimes(1);
+  expect(deleteFileObjects).toHaveBeenCalledOnce();
+});

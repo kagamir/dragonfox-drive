@@ -50,12 +50,14 @@ class ExternalLibrariesScreenTest {
                 field(R.string.ext_dav_endpoint, "https://storage.example.org/dav/")
                 screen.onNodeWithText(context.getString(R.string.ext_relay)).performScrollTo().performClick()
                 screen.onNodeWithText(context.getString(R.string.ext_dav_relay_hint)).performScrollTo().assertIsDisplayed()
+                screen.onNodeWithText("PNG").performScrollTo().performClick()
                 screen.onNodeWithText(context.getString(R.string.ext_save)).performScrollTo().performClick()
                 screen.waitUntil(30_000) { screen.onAllNodesWithText("Archive").fetchSemanticsNodes().isNotEmpty() &&
                     screen.onAllNodesWithText(context.getString(R.string.ext_save)).fetchSemanticsNodes().isEmpty() }
                 val stored = ExternalLibraries(client).snapshot().keys.single()
                 assertEquals("relay", stored.mode)
                 assertEquals("webdav", stored.protocol)
+                assertEquals("png", stored.decoration?.carrier)
 
                 screen.onNodeWithContentDescription(context.getString(R.string.df_back)).performClick()
                 screen.onNodeWithTag("tab-home").performClick()
@@ -67,6 +69,16 @@ class ExternalLibrariesScreenTest {
                 scenario.recreate()
                 screen.waitUntil(30_000) { screen.onAllNodesWithText(empty).fetchSemanticsNodes().isNotEmpty() }
                 screen.onNodeWithText("Archive").assertIsDisplayed()
+
+                // The provider is deliberately unreachable. Creating a folder only updates the encrypted catalog.
+                screen.onNodeWithContentDescription(context.getString(R.string.df_home_new_folder)).performClick()
+                screen.onNode(hasSetTextAction()).performTextReplacement("Trips")
+                screen.onNodeWithText(context.getString(R.string.df_home_create)).performClick()
+                val trips = hasText("Trips") and hasClickAction() and isEnabled()
+                screen.waitUntil(30_000) { screen.onAllNodes(trips).fetchSemanticsNodes().isNotEmpty() }
+                screen.onNode(trips).performClick()
+                screen.onNodeWithText(context.getString(R.string.df_empty_drive_folder)).assertIsDisplayed()
+                assertEquals("Trips", ExternalLibraries(client).snapshot().keys.single().folders.single().name)
             }
         } finally {
             if (original == null) vault.clear() else vault.save(original)

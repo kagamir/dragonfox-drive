@@ -15,6 +15,7 @@ import DfCard from "@/components/ui/DfCard.vue";
 import DfButton from "@/components/ui/DfButton.vue";
 import DfBadge from "@/components/ui/DfBadge.vue";
 import DfSegmented from "@/components/ui/DfSegmented.vue";
+import LocalStorageSettings from "@/components/LocalStorageSettings.vue";
 import ExternalLibrarySettings from "@/components/ExternalLibrarySettings.vue";
 import { Laptop } from "lucide-vue-next";
 
@@ -27,7 +28,7 @@ const integrity = useIntegrityStore();
 const { enabled: integrityEnabled, pinned, lastChecked, updateAvailable, swScriptHash } = storeToRefs(integrity);
 
 const props = defineProps<{ openLibraries?: boolean }>();
-const tab = ref<"account" | "devices" | "integrity" | "libraries">(props.openLibraries ? "libraries" : "account");
+const tab = ref<"account" | "devices" | "integrity" | "local" | "libraries">(props.openLibraries ? "libraries" : "account");
 const devices = ref<DeviceItem[]>([]);
 const devicesError = ref<string | null>(null);
 const busyId = ref<string | null>(null);
@@ -94,6 +95,7 @@ onMounted(async () => {
           { value: 'account', label: t('settings.account') },
           { value: 'devices', label: t('settings.devices') },
           { value: 'integrity', label: t('integrity.tab') },
+          { value: 'local', label: t('decoration.local') },
           { value: 'libraries', label: t('external.title') },
         ]"
         class="mb-4 flex-wrap"
@@ -165,6 +167,7 @@ onMounted(async () => {
         </ul>
       </DfCard>
 
+      <LocalStorageSettings v-if="tab === 'local'" />
       <ExternalLibrarySettings v-if="tab === 'libraries'" />
 
       <div v-if="tab === 'integrity'">

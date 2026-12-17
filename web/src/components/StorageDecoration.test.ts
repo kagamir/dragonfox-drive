@@ -1,0 +1,117 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { flushPromises, mount } from "@vue/test-utils";
+import { ref, shallowRef } from "vue";
+import { i18n } from "@/locales";
+import { http } from "@/api/client";
+import { defaultPolicy } from "@/storage/decoration";
+import type { ExternalLibrary } from "@/external/catalog";
+import ExternalLibrarySettings from "./ExternalLibrarySettings.vue";
+import LocalStorageSettings from "./LocalStorageSettings.vue";
+
+vi.mock("@/api/client", () => ({ http: { get: vi.fn(), put: vi.fn() }, trackSession: () => () => true }));
+const save = vi.fn();
+const libraries = shallowRef<ExternalLibrary[]>([]);
+vi.mock("@/composables/useExternalLibraries", () => ({
+  useExternalLibraries: () => ({
+    libraries, loading: ref(false), loadError: ref(false), unreadable: ref(0), refresh: vi.fn(),
+    save, explain: () => "unable to save",
+  }),
+}));
+
+const global = {
+  plugins: [i18n],
+  stubs: { RouterLink: true, DfModal: { template: "<div><slot /></div>" } },
+};
+const t = i18n.global.t;
+const endpoint = "/api/storage-decoration";
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(http.get).mockResolvedValue(defaultPolicy());
+  vi.mocked(http.put).mockImplementation(async (_, policy) => policy);
+});
+
+describe("local storage decoration", () => {
+  it("previews density, handles a zero spread, and saves the account policy", async () => {
+    const page = mount(LocalStorageSettings, { global });
+    await flushPromises();
+    expect(http.get).toHaveBeenCalledWith(endpoint);
+    expect(page.find('svg[role="img"]').exists()).toBe(false);
+    expect(page.find("[name=flat]").exists()).toBe(false);
+    expect(page.text()).toContain(t("decoration.localLayout"));
+    await page.get("[name=shape]").setValue(true);
+    const plot = () => page.get('svg[role="img"] path[fill="none"]').attributes("d");
+    const initial = plot();
+    await page.get("[name=meanKiB]").setValue(4000);
+    expect(plot()).not.toBe(initial);
+    await page.get("[name=stdKiB]").setValue(0);
+    expect(page.text()).toContain(t("decoration.zero"));
+    expect(page.get('svg[role="img"]').html()).not.toMatch(/Infinity|NaN/);
+    expect(page.findAll('input[type="radio"]').map(el => el.attributes("value"))).toEqual(["raw", "png", "bmp", "avi", "pdf"]);
+    await page.get('input[value="png"]').setValue(true);
+    expect(page.text()).toContain(t("decoration.rounding"));
+    await page.get("form").trigger("submit");
+    await flushPromises();
+    expect(http.put).toHaveBeenCalledWith(endpoint,
+      { shape: true, meanKiB: 4000, stdKiB: 0, carrier: "png" });
+    await page.findAll("button").find(b => b.text() === t("decoration.reset"))!.trigger("click");
+    await page.get("form").trigger("submit");
+    expect(http.put).toHaveBeenLastCalledWith(endpoint, defaultPolicy());
+  });
+
+  it("only allows editing after a successful load and blocks invalid settings", async () => {
+    vi.mocked(http.get).mockRejectedValueOnce(new Error("network"));
+    const page = mount(LocalStorageSettings, { global });
+    await flushPromises();
+    expect(page.find("form").exists()).toBe(false);
+    await page.get("button").trigger("click");
+    await flushPromises();
+    await page.get("[name=shape]").setValue(true);
+    await page.get("[name=stdKiB]").setValue(-1);
+    expect(page.get('[role="alert"]').text()).toBe(t("decoration.invalid"));
+    await page.get("form").trigger("submit");
+    expect(http.put).not.toHaveBeenCalled();
+    // Invalid hidden inputs do not prevent saving when shaping is switched off.
+    await page.get("[name=shape]").setValue(false);
+    await page.get("form").trigger("submit");
+    expect(http.put).toHaveBeenCalledWith(endpoint, defaultPolicy());
+  });
+});
+
+describe("external storage decoration", () => {
+  it("does not add a layout policy to a new library when decoration is off", async () => {
+    libraries.value = [];
+    const page = mount(ExternalLibrarySettings, { global });
+    await page.get("button").trigger("click");
+    await page.get("input[maxlength='200']").setValue("Archive");
+    await page.get("input[type=url]").setValue("https://example.test/dav/");
+    await page.get("form").trigger("submit");
+    await flushPromises();
+    expect(save).toHaveBeenCalledOnce();
+    expect(save.mock.calls[0][0].config.decoration).toBeUndefined();
+  });
+
+  it("edits a draft without altering the live catalog and keeps folders intact", async () => {
+    const decoration = { ...defaultPolicy(), carrier: "bmp" as const };
+    const library: ExternalLibrary = {
+      id: crypto.randomUUID(), revision: 3, files: [], folders: [{ id: "ab".repeat(16), name: "summer" }],
+      config: { name: "Backup", mode: "direct", protocol: "webdav", endpoint: "https://storage.test/", decoration },
+    };
+    libraries.value = [library];
+    const page = mount(ExternalLibrarySettings, { global });
+    expect(page.findAll("button").find(b => b.text() === t("external.remove"))!.attributes("disabled")).toBeDefined();
+    await page.findAll("button").find(b => b.text() === t("drive.edit"))!.trigger("click");
+    expect(page.find("[name=flat]").exists()).toBe(false);
+    expect(page.text()).toContain(t("decoration.externalLayout"));
+    expect(page.get<HTMLInputElement>('input[value="bmp"]').element.checked).toBe(true);
+    await page.get("[name=shape]").setValue(true);
+    await page.get('input[value="png"]').setValue(true);
+    expect(decoration.carrier).toBe("bmp");
+    expect(decoration.shape).toBe(false);
+    await page.get("form").trigger("submit");
+    await flushPromises();
+    expect(save).toHaveBeenCalledWith({
+      ...library, config: { ...library.config, decoration: { ...decoration, shape: true, carrier: "png" } },
+    });
+  });
+});

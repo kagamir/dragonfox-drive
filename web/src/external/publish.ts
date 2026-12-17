@@ -36,7 +36,10 @@ export async function publishUpload(
           knownUnpublished = false;
           throw e;
         }
-        if (!fresh || destinationFields.some(field => (fresh.config[field] ?? "") !== (original.config[field] ?? ""))) throw e;
+        // Never publish an orphan if someone removed the destination folder
+        // during the upload. The original provider still owns the cleanup.
+        if (!fresh || (entry.parentId && !fresh.folders?.some(folder => folder.id === entry.parentId)) ||
+            destinationFields.some(field => (fresh.config[field] ?? "") !== (original.config[field] ?? ""))) throw e;
         library = fresh;
       }
     }

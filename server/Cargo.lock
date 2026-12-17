@@ -526,6 +526,7 @@ dependencies = [
  "bytes",
  "chrono",
  "config",
+ "crc",
  "dotenvy",
  "futures",
  "hex",

@@ -11,6 +11,7 @@ import dev.dragonfox.drive.background.AccountTransfers
 import dev.dragonfox.drive.background.TransferRuntime
 import dev.dragonfox.drive.R
 import dev.dragonfox.drive.gallery.PhotoLoader
+import dev.dragonfox.drive.protocol.DecorationPolicy
 import dev.dragonfox.drive.protocol.CloudFile
 import dev.dragonfox.drive.protocol.FolderType
 import dev.dragonfox.drive.protocol.CloudFolder
@@ -157,6 +158,9 @@ internal class DriveModel(private val app: Application) : AndroidViewModel(app),
             throw e
         }
     }
+
+    suspend fun storageDecoration(policy: DecorationPolicy? = null) =
+        onServer(currentApi()) { it.storageDecoration(policy) }
 
     suspend fun <T> homeRead(request: (DriveClient) -> T): T = onServer(currentApi(), request)
 

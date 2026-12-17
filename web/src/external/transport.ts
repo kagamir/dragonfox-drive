@@ -1,5 +1,6 @@
 import { ApiError, request } from "@/api/client";
 import { FILE_CHUNK_SIZE, toBase64 } from "@/crypto/file";
+import { contentType, extension, validatePolicy, type Carrier } from "@/storage/decoration";
 import type { ExternalConfig, ExternalLibrary } from "./catalog";
 import { directFetch } from "./directFetch";
 import { signS3, uriSegment } from "./signature";
@@ -36,6 +37,7 @@ function endpointUrl(endpoint: string): URL {
 }
 
 export function validateConfig(config: ExternalConfig): void {
+  if (config.decoration !== undefined) validatePolicy(config.decoration);
   if (!config.name.trim()) throw new Error("Enter a library name.");
   if (config.mode !== "relay" && config.mode !== "direct") throw new Error("Unknown transfer mode.");
   endpointUrl(config.endpoint);
@@ -56,14 +58,14 @@ export function validateConfig(config: ExternalConfig): void {
   }
 }
 
-function objectUrl(config: ExternalConfig, fileId: string, index: number): URL {
+function objectUrl(config: ExternalConfig, fileId: string, index: number, carrier: Carrier): URL {
   validateConfig(config);
   if (!/^[a-f0-9]{32}$/.test(fileId) || !Number.isInteger(index) || index < 0 || index > 0xffffffff) {
     throw new Error("Invalid external object identity.");
   }
   const url = endpointUrl(config.endpoint);
   const components = config.protocol === "s3" ? [config.bucket!, ...prefixSegments(config.prefix)] : [];
-  components.push(`dfx-${fileId}-${index}`);
+  components.push(`dfx-${fileId}-${index}${extension(carrier)}`);
   const base = url.pathname.replace(/\/+$/, "").split("/").map(s => uriSegment(decodeURIComponent(s))).join("/");
   url.pathname = base + "/" + components.map(uriSegment).join("/");
   return url;
@@ -71,10 +73,10 @@ function objectUrl(config: ExternalConfig, fileId: string, index: number): URL {
 
 async function objectRequest(
   library: Connection, fileId: string, index: number,
-  method: Method, data?: Uint8Array, signal?: AbortSignal,
+  method: Method, data?: Uint8Array, signal?: AbortSignal, carrier: Carrier = "raw",
 ): Promise<Response | undefined> {
   const config = library.config;
-  const url = objectUrl(config, fileId, index);
+  const url = objectUrl(config, fileId, index, carrier);
   const headers: Record<string, string> = {};
   if (config.protocol === "s3") {
     Object.assign(headers, await signS3(method, url, data, config.region || "us-east-1", config.accessKeyId!, config.secretAccessKey!));
@@ -82,7 +84,7 @@ async function objectRequest(
     const credentials = new TextEncoder().encode(`${config.username}:${config.password ?? ""}`);
     headers.Authorization = "Basic " + toBase64(credentials);
   }
-  if (data) headers["Content-Type"] = "application/octet-stream";
+  if (data) headers["Content-Type"] = contentType(carrier);
 
   if (config.mode === "direct") {
     const res = await directFetch(url.href, {
@@ -108,19 +110,19 @@ async function objectRequest(
 }
 
 export async function putChunk(
-  library: Connection, id: string, index: number, ciphertext: Uint8Array, signal?: AbortSignal,
+  library: Connection, id: string, index: number, ciphertext: Uint8Array, signal?: AbortSignal, carrier: Carrier = "raw",
 ): Promise<void> {
   if (ciphertext.length < 16 || ciphertext.length > FILE_CHUNK_SIZE + 16) throw new Error("Invalid encrypted chunk length.");
-  await objectRequest(library, id, index, "PUT", ciphertext, signal);
+  await objectRequest(library, id, index, "PUT", ciphertext, signal, carrier);
 }
 
 export async function getChunk(
-  library: Connection, id: string, index: number, expectedSize: number, signal?: AbortSignal,
+  library: Connection, id: string, index: number, expectedSize: number, signal?: AbortSignal, carrier: Carrier = "raw",
 ): Promise<Uint8Array> {
   if (!Number.isInteger(expectedSize) || expectedSize < 16 || expectedSize > FILE_CHUNK_SIZE + 16) {
     throw new Error("Invalid encrypted chunk length.");
   }
-  const res = await objectRequest(library, id, index, "GET", undefined, signal);
+  const res = await objectRequest(library, id, index, "GET", undefined, signal, carrier);
   const reader = res?.body?.getReader();
   if (!reader) throw new Error("Storage returned an empty response.");
   const ciphertext = new Uint8Array(expectedSize);
@@ -144,10 +146,10 @@ export async function getChunk(
 }
 
 export async function deleteChunk(
-  library: Connection, id: string, index: number, signal?: AbortSignal,
+  library: Connection, id: string, index: number, signal?: AbortSignal, carrier: Carrier = "raw",
 ): Promise<void> {
   try {
-    await objectRequest(library, id, index, "DELETE", undefined, signal);
+    await objectRequest(library, id, index, "DELETE", undefined, signal, carrier);
   } catch (error) {
     if (!(error instanceof ApiError && error.status === 404)) throw error;
   }

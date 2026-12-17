@@ -16,7 +16,7 @@ function provider(url: string, init: RequestInit): Promise<Response> {
   if (init.method === "DELETE") objects.delete(url);
   return Promise.resolve(new Response(null, { status: 204 }));
 }
-beforeEach(() => vi.mocked(directFetch).mockImplementation(provider));
+beforeEach(() => { vi.mocked(directFetch).mockImplementation(provider); });
 afterEach(() => { objects.clear(); vi.resetAllMocks(); });
 
 it("round-trips an empty file as an authenticated object", async () => {
@@ -67,4 +67,123 @@ it("reads the shared Android and Web catalog and ciphertext fixture", async () =
   vi.mocked(directFetch).mockResolvedValue(new Response(fromBase64(fixture.chunk)));
   const plain = await downloadFile({ ...decoded, config: { ...decoded.config, mode: "direct" } }, entry);
   expect(new Uint8Array(await plain.arrayBuffer())).toEqual(fromBase64(fixture.plain));
+});
+
+it.each([
+  ["raw", "", "application/octet-stream", 0],
+  ["bmp", ".bmp", "image/bmp", 54],
+  ["png", ".png", "image/png", 49],
+  ["avi", ".avi", "video/x-msvideo", 232],
+  ["pdf", ".pdf", "application/pdf", 1024],
+] as const)("stores shaped %s pieces in a flat collection and reads using the saved layout", async (carrier, ext, mime, payloadOffset) => {
+  const folder = { id: "de".repeat(16), name: "Private folder" };
+  const decoration = { shape: true, carrier, meanKiB: 64, stdKiB: 0 };
+  const decorated = { ...library, config: { ...library.config, decoration }, folders: [folder] };
+  const data = new Uint8Array(150_000).fill(42);
+  const file = new File([data], "private name.txt");
+  const entry = await uploadFile(decorated, file, undefined, undefined, folder.id);
+  expect(entry.parentId).toBe(folder.id);
+  expect(objects.size).toBeGreaterThan(1);
+  expect(entry.layout).toEqual({ carrier, targets: Array(objects.size).fill(65_536) });
+  let index = 0;
+  for (const [url, bytes] of objects) {
+    expect(url).toBe(`${library.config.endpoint}/dfx-${entry.id}-${index}${ext}`);
+    expect(vi.mocked(directFetch).mock.calls[index++]![1].headers).toMatchObject({ "Content-Type": mime });
+    expect(bytes.length).toBeLessThanOrEqual(65_536);
+    expect(bytes.length).toBeGreaterThan(63_000);
+  }
+
+  // Reset the upload policy. Existing objects still use their recorded format.
+  const recovered = new Uint8Array(await (await downloadFile(library, entry)).arrayBuffer());
+  expect(recovered.length).toBe(data.length);
+  expect(recovered.every(x => x === 42)).toBe(true);
+  const last = [...objects.values()].pop()!;
+  last[payloadOffset] ^= 1;
+  await expect(downloadFile(library, entry)).rejects.toThrow();
+  await deleteFileObjects(library, entry);
+  expect(objects.size).toBe(0);
+});
+
+it("preserves authentication boundaries and fills the last piece of each GCM chunk", async () => {
+  const decoration = { carrier: "raw" as const, shape: true, meanKiB: 1024, stdKiB: 0 };
+  const data = new Uint8Array(FILE_CHUNK_SIZE + 17).fill(31);
+  data[FILE_CHUNK_SIZE] = 12;
+  const entry = await uploadFile({ ...library, config: { ...library.config, decoration } }, new File([data], "a"));
+  expect(entry.layout?.targets).toEqual(new Array(6).fill(1024 * 1024));
+  const recovered = new Uint8Array(await (await downloadFile(library, entry)).arrayBuffer());
+  expect(recovered.length).toBe(data.length);
+  expect(recovered[FILE_CHUNK_SIZE]).toBe(12);
+  expect(recovered[FILE_CHUNK_SIZE - 1]).toBe(31);
+});
+
+it("cleans up every attempted carrier after a lost response", async () => {
+  const decoration = { carrier: "avi" as const, shape: true, meanKiB: 64, stdKiB: 0 };
+  vi.mocked(directFetch).mockImplementation(async (url, init) => {
+    const response = await provider(url, init);
+    if (init.method === "PUT" && url.endsWith("-1.avi")) throw new Error("lost response");
+    return response;
+  });
+  await expect(uploadFile({ ...library, config: { ...library.config, decoration } },
+    new File([new Uint8Array(100_000)], "notes.md"))).rejects.toThrow("lost response");
+  expect(objects.size).toBe(0);
+});
+
+it("performs no transfer for malformed layouts or missing destinations", async () => {
+  await expect(uploadFile(library, new File([], "empty"), undefined, undefined, "ab".repeat(16))).rejects.toThrow();
+  const entry = await uploadFile(library, new File([], "empty"));
+  vi.mocked(directFetch).mockClear();
+  for (const targets of [[], [1], [65536, 65536], [Infinity]]) {
+    const bad = { ...entry, layout: { carrier: "pdf" as const, targets } };
+    await expect(downloadFile(library, bad)).rejects.toThrow();
+    await expect(deleteFileObjects(library, bad)).rejects.toThrow();
+  }
+  expect(directFetch).not.toHaveBeenCalled();
+});
+
+it("reads the shared v2 catalog and recovers a nested file from recorded AVI pixels", async () => {
+  const { default: fixture } = await import("../../../docs/fixtures/external-library-v2.json");
+  const { fromBase64 } = await import("@/crypto/file");
+  const { encodePart } = await import("@/storage/decoration");
+  const { openLibrary } = await import("./catalog");
+  const decoded = await openLibrary(fromBase64(fixture.masterKey), fixture.row);
+  const entry = decoded.files.find(f => f.id === fixture.fileId)!;
+  expect(entry).toMatchObject({ name: fixture.name, parentId: fixture.parentId,
+    layout: { carrier: fixture.carrier, targets: [fixture.target] } });
+  expect(decoded.folders?.find(folder => folder.id === entry.parentId)?.name).toBe("京都");
+  const media = encodePart("avi", fixture.target, new Uint8Array([0]));
+  expect(media.length).toBe(fixture.mediaSize);
+  media.set(fromBase64(fixture.firstPixels), 232);
+  vi.mocked(directFetch).mockResolvedValue(new Response(media));
+  const plain = await downloadFile({ ...decoded, config: { ...decoded.config, mode: "direct" } }, entry);
+  expect(new Uint8Array(await plain.arrayBuffer())).toEqual(fromBase64(fixture.plain));
+});
+
+it("round-trips a PNG across multiple deflate blocks through signed S3 relay requests", async () => {
+  const remote: ExternalLibrary = { ...library, config: {
+    name: "Bucket", protocol: "s3", endpoint: "https://s3.example", mode: "relay",
+    bucket: "images", prefix: "flat", accessKeyId: "example", secretAccessKey: "test",
+    decoration: { shape: false, carrier: "png", meanKiB: 512, stdKiB: 0 },
+  } };
+  const relay = vi.fn(async (path: string, init: RequestInit) => {
+    const headers = new Headers(init.headers);
+    expect(path).toBe(`/api/external-libraries/${remote.id}/object`);
+    expect(headers.get("X-DF-Authorization")).toMatch(/^AWS4-HMAC-SHA256 /);
+    if (init.method === "PUT") expect(headers.get("Content-Type")).toBe("image/png");
+    const url = headers.get("X-DF-Target")!;
+    expect(url).toMatch(/^https:\/\/s3\.example\/images\/flat\/dfx-[0-9a-f]{32}-0\.png$/);
+    return provider(url, init);
+  });
+  vi.stubGlobal("fetch", relay);
+  try {
+    const data = "z".repeat(90_000);
+    const entry = await uploadFile(remote, new File([data], "test.txt"));
+    expect(objects.size).toBe(1);
+    expect(await (await downloadFile(remote, entry)).text()).toBe(data);
+    await deleteFileObjects(remote, entry);
+    expect(objects.size).toBe(0);
+    expect(relay).toHaveBeenCalledTimes(3);
+    expect(directFetch).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

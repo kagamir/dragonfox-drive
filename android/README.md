@@ -35,6 +35,15 @@ While the app is visible, automatic sync uses the interval in **Account**. In th
 
 Open **Account** to change the theme, scan interval or maximum folder depth, check the app version, or sign out.
 
+## Storage settings
+
+In **Account → Local storage**, choose the layout for new uploads, including
+automatic backups. In **Account → External libraries**, edit a WebDAV or S3
+connection to set its own size distribution or media carrier. You can create
+folders inside an external library without creating provider directories.
+Update the server and all clients before enabling these options.
+See [storage layout and limits](../docs/storage-decoration.md).
+
 ## Publishing APKs
 
 The version shown under **Account → About** and reported to the server comes from the installed APK. CI derives its `versionName` from the GitHub release tag, including prerelease and build suffixes, and checks the packaged manifest before publishing.

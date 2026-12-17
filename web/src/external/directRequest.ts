@@ -1,5 +1,5 @@
 const MAX_OBJECT_BYTES = 4 * 1024 * 1024 + 16;
-const OBJECT_PATH = /\/dfx-[0-9a-f]{32}-(?:0|[1-9][0-9]*)$/;
+const OBJECT_PATH = /\/dfx-[0-9a-f]{32}-(0|[1-9][0-9]{0,9})(?:\.(?:bmp|png|avi|pdf))?$/;
 const PROVIDER_HEADERS = new Set(["authorization", "content-type", "x-amz-date", "x-amz-content-sha256"]);
 
 interface ObjectRequest {
@@ -11,8 +11,9 @@ interface ObjectRequest {
 
 export async function directObjectRequest(input: ObjectRequest): Promise<{ status: number; body?: ArrayBuffer }> {
   const url = new URL(input.url);
+  const object = OBJECT_PATH.exec(url.pathname);
   if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash
-    || !OBJECT_PATH.test(url.pathname) || !["GET", "PUT", "DELETE"].includes(input.method)) {
+    || !object || Number(object[1]) > 0xffffffff || !["GET", "PUT", "DELETE"].includes(input.method)) {
     throw new Error("Invalid external object request");
   }
   const headers = new Headers(input.headers);

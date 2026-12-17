@@ -231,6 +231,11 @@ class DriveClient internal constructor(session: DriveSession, private val clock:
 
     fun logout() { json("POST", "/api/auth/logout") }
 
+    /** The server applies this account preference only when allocating new local files. */
+    fun storageDecoration(policy: DecorationPolicy? = null): DecorationPolicy = DecorationPolicy.fromJson(
+        json(if (policy == null) "GET" else "PUT", "/api/storage-decoration", policy?.toJson())
+    )
+
     private fun parentOf(row: JSONObject): String? =
         if (row.isNull("encrypted_parent_id")) null else row.decryptField("encrypted_parent_id", master).decodeToString()
 

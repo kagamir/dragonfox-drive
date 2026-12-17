@@ -43,7 +43,7 @@ private fun encodeSegment(segment: String): String {
     }
 }
 
-internal fun externalUrl(library: ExternalLibrary, fileId: String, index: Int): HttpUrl {
+internal fun externalUrl(library: ExternalLibrary, fileId: String, index: Int, carrier: String = "raw"): HttpUrl {
     require(externalFileId.matches(fileId) && index >= 0)
     val uri = URI(library.endpoint)
     require(uri.scheme.equals("https", ignoreCase = true) && uri.rawAuthority != null &&
@@ -74,7 +74,7 @@ internal fun externalUrl(library: ExternalLibrary, fileId: String, index: Int): 
         }
         else -> throw IllegalArgumentException("未知的存储协议")
     }
-    path += "dfx-$fileId-$index"
+    path += "dfx-$fileId-$index" + Decoration.extension(carrier)
     return endpoint.newBuilder().encodedPath(path.joinToString("/", prefix = "/", transform = ::encodeSegment)).build()
 }
 
@@ -114,9 +114,9 @@ internal fun externalHeaders(library: ExternalLibrary, url: HttpUrl, method: Str
 internal class ExternalTransport(private val client: DriveClient) {
     fun transfer(
         library: ExternalLibrary, method: String, fileId: String, index: Int,
-        body: ByteArray? = null, expectedBytes: Int = 0
+        body: ByteArray? = null, expectedBytes: Int = 0, carrier: String = "raw"
     ): ByteArray {
-        val url = externalUrl(library, fileId, index)
+        val url = externalUrl(library, fileId, index, carrier)
         val headers = externalHeaders(library, url, method, body, Instant.now())
         if (library.mode == "relay") {
             val forwarded = headers.toMutableMap()
@@ -133,7 +133,7 @@ internal class ExternalTransport(private val client: DriveClient) {
         require(library.mode == "direct")
         val builder = Request.Builder().url(url)
         headers.forEach { (name, value) -> builder.header(name, value) }
-        val payload = body?.toRequestBody("application/octet-stream".toMediaType())
+        val payload = body?.toRequestBody(Decoration.contentType(carrier).toMediaType())
         providerHttp.newCall(builder.method(method, payload).build()).execute().use { response ->
             if (!response.isSuccessful && !(method == "DELETE" && response.code == 404)) {
                 // Only DragonFox API 401s should invalidate the account session.

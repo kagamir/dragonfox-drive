@@ -262,6 +262,16 @@ This is paid on register/login; subsequent visits use `device_wrap` and skip
 Argon2 entirely.
 
 
+## Physical decoration of local ciphertext
+
+The server sees the account policy, logical byte counts and the physical map
+for each local chunk. It converts only the bytes already encrypted by the
+client. Reading a local object reconstructs the original AES-GCM ciphertext.
+Pixel embedding is reversible without a secret. It does not hide the use of
+DragonFox from someone with the database or provide additional authentication.
+Changes to payload bits are detected by the existing client-side GCM check.
+Cover colors and unused padding are outside its scope.
+
 ## External library encryption
 
 Each library has a random UUID and a revisioned catalog. The web and Android
@@ -276,8 +286,13 @@ recorded here so another device can resume it.
 Clients divide plaintext into 4 MiB chunks. Each uses the existing chunk IV
 derivation and additional authenticated data `<lowercase hex file ID>:<decimal index>`.
 An empty file still has one authenticated empty chunk. The storage object name
-is `dfx-<file ID>-<index>`. The receiver verifies the expected length and
-GCM tag for each chunk. The provider can observe object sizes, counts, timing
+is `dfx-<file ID>-<physical index>` with an optional `.png`, `.bmp`, `.avi` or `.pdf`
+suffix. Plain v1 objects have one physical index per encrypted chunk.
+Version 2 retains the AAD and key hierarchy and adds encrypted logical folders,
+an optional per-library policy and per-file physical layouts. The client
+reassembles each chunk from the recorded layout, discards padding and
+verifies the expected length and GCM tag before releasing its plaintext.
+See [physical storage](storage-decoration.md) for the v2 layout. The provider can observe object sizes, counts, timing
 and which chunks belong to the same file. The encrypted catalog and account
 key material are required to recover names and decrypt the objects.
 

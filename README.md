@@ -27,10 +27,9 @@ A self-hosted, end-to-end encrypted cloud drive. Organize files, share links, an
 
 ## Features and security
 
-- All encryption happens in the browser. The **storage provider** (the host of
-  the blobs + database, including backups and any DB/disk leak) only ever sees
-  opaque ciphertext — never plaintext, file names, folder names, the folder
-  tree, or keys. See [docs/crypto-design.md](docs/crypto-design.md) for the
+- File encryption happens on the client. A **storage provider** with access to
+  the blobs and database can see sizes and operational metadata. File contents,
+  names, folder relationships and keys remain encrypted. See [docs/crypto-design.md](docs/crypto-design.md) for the
   exact guarantee.
 - Trust boundary: because the client code is served by the same server on every
   visit (no SRI / code signing), the guarantee holds against a *passive /
@@ -59,6 +58,39 @@ keeps an encrypted catalog containing the connection settings, filenames and
 file keys. Include the DragonFox database as well as the provider's objects in
 backups. Each library lists files uploaded through DragonFox. Existing ordinary
 files in the bucket or WebDAV collection stay outside its catalog.
+
+## Encrypted file storage
+
+Open **Settings → Local storage** on the web or **Account → Local storage** on
+Android. For WebDAV and S3, edit the connection in **External libraries**.
+Each location has its own size and media settings. Changes apply to new uploads
+across devices. Existing files, resumed uploads and in-place edits keep their
+original encoding.
+
+All local objects live directly in `blobs/`. Each external library uses one
+collection or prefix. Create nested folders in the app as usual. The first
+startup after upgrading moves older sharded chunks into the flat directory.
+Back up the database and blobs together before upgrading.
+
+The two settings work independently.
+
+- **Shape object sizes** by setting the mean and standard deviation in KiB.
+  The graph previews the target distribution. Targets are sampled between
+  64 and 4096 KiB. A standard deviation of zero fixes the target size.
+- **Hide ciphertext in pixels** using generated PNG or BMP images, uncompressed AVI
+  videos or the image on a PDF page. Each final object fits its target after
+  rounding down to whole pixel rows. The app writes no payload after the end
+  of the file. Keep the original bytes, since conversion can destroy the data.
+
+Pixel storage takes about twice the ciphertext size before padding. Even a
+tiny file uses a whole object, and the last object of each 4 MiB encrypted
+chunk can contain padding. A mean of 1024 KiB and a deviation of 256 KiB
+are the initial values when you enable shaping.
+
+Upgrade the server and clients before using external folders or decoration.
+Older clients cannot open upgraded external catalogs. Back up the database
+and storage together. Decoration can be detected, and the local server still
+knows file sizes. See [storage layout and limits](docs/storage-decoration.md).
 
 ## Architecture in one paragraph
 

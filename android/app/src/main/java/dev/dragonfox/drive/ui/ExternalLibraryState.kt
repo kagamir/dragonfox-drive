@@ -41,6 +41,9 @@ internal class ExternalLibraryState(
     var selectedId by mutableStateOf<String?>(null)
         private set
     val selected get() = libraries.find { it.id == selectedId }
+    var folderId by mutableStateOf<String?>(null)
+        private set
+    val folder get() = selected?.folders?.find { it.id == folderId }
     var files by mutableStateOf(emptyList<ExternalFile>())
         private set
     var draft by mutableStateOf<ExternalLibrary?>(null)
@@ -98,6 +101,7 @@ internal class ExternalLibraryState(
         libraries = snapshot.keys.toList()
         files = selected?.let { snapshot.getValue(it) }.orEmpty()
         if (selected == null) selectedId = null
+        if (folder == null) folderId = null
     }
 
     fun refresh() = run { reload() }
@@ -112,8 +116,26 @@ internal class ExternalLibraryState(
 
     fun open(library: ExternalLibrary) {
         selectedId = library.id
+        folderId = null
         files = emptyList()
         refresh()
+    }
+
+    fun enterFolder(id: String) {
+        if (busy || selected?.folders?.any { it.id == id && it.parentId == folderId } != true) return
+        error = null
+        folderId = id
+    }
+
+    fun createFolder(library: ExternalLibrary, name: String) = run {
+        val parent = folderId
+        withContext(Dispatchers.IO) { api.createFolder(library, name, parent) }
+        reload()
+    }
+
+    fun deleteFolder(library: ExternalLibrary, id: String) = run {
+        withContext(Dispatchers.IO) { api.deleteFolder(library, id) }
+        reload()
     }
 
     fun back(exit: () -> Unit) {
@@ -124,6 +146,7 @@ internal class ExternalLibraryState(
                 draft = null
                 refresh()
             }
+            folderId != null -> folderId = folder?.parentId
             selectedId != null -> {
                 selectedId = null
                 files = emptyList()
@@ -148,12 +171,14 @@ internal class ExternalLibraryState(
     }
 
     fun upload(library: ExternalLibrary, uris: List<Uri>) = run(grants = transferUriGrants(uris)) {
+        // Keep the destination fixed even if another client deletes it between files.
+        val parent = folderId
         for (uri in uris.distinct()) {
             withContext(Dispatchers.IO) {
                 val task = currentCoroutineContext()
                 val file = documents.file(uri)
                 documents.input(uri).use { input ->
-                    api.upload(library, file.name, file.mime, input) { task.ensureActive() }
+                    api.upload(library, file.name, file.mime, input, parent) { task.ensureActive() }
                 }
             }
             // A later document in a batch may fail after earlier files have already been committed.

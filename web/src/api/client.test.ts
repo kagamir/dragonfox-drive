@@ -45,6 +45,11 @@ describe("auth token accessors", () => {
 });
 
 describe("request", () => {
+  it("preserves HTTP status for a rejected storage policy with a plain text response", async () => {
+    fetchMock.mockResolvedValueOnce(new Response("Failed to deserialize the JSON body", { status: 422 }));
+    await expect(httpApi.put("/api/storage-decoration", { flat: false })).rejects.toMatchObject({ status: 422 });
+  });
+
   it("parses a JSON success response", async () => {
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify({ ok: true, n: 42 }), { status: 200 }),

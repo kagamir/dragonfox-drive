@@ -10,6 +10,7 @@ pub mod folders;
 pub mod health;
 pub mod public;
 pub mod shares;
+mod storage_decoration;
 mod tree_snapshot;
 
 use axum::{
@@ -32,6 +33,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/devices", get(devices::list))
         .route("/api/devices/:id", axum::routing::delete(devices::revoke))
+        .route(
+            "/api/storage-decoration",
+            get(storage_decoration::get).put(storage_decoration::put),
+        )
         .route("/api/files", get(files::list).post(files::create))
         .route(
             "/api/files/:id/manifest",

@@ -80,3 +80,13 @@ describe("external object transports", () => {
     expect(directFetch).not.toHaveBeenCalled();
   });
 });
+
+it("signs each S3 carrier path including its suffix and sends its media type", async () => {
+  const local = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+  vi.stubGlobal("fetch", local);
+  await putChunk(signed, fileId, 7, new Uint8Array(65_000), undefined, "pdf");
+  const headers = local.mock.calls[0]![1].headers;
+  expect(headers["X-DF-Target"]).toMatch(/-7\.pdf$/);
+  expect(headers["Content-Type"]).toBe("application/pdf");
+  expect(headers["X-DF-Authorization"]).toMatch(/^AWS4-HMAC-SHA256 /);
+});

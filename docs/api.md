@@ -112,7 +112,7 @@ record is retained.
 ### Per-request device revocation check
 
 Every authenticated endpoint (`/api/files*`, `/api/folders*`, `/api/shares*`
-auth scopes, `/api/devices*`, `/api/auth/logout`) verifies the JWT signature
+auth scopes, `/api/devices*`, `/api/storage-decoration`, `/api/auth/logout`) verifies the JWT signature
 **and** that the `dev` claim references a `devices` row that still exists and
 is owned by the `sub` user. A deleted device receives `401` on its next
 authenticated request or refresh.
@@ -199,6 +199,34 @@ is not owned by the caller.
 
 Response: `{ "ok": true }`.
 
+## Local storage decoration
+
+### `GET /api/storage-decoration` and `PUT /api/storage-decoration`
+
+Both routes require a device bearer token. GET returns the account's policy.
+PUT accepts the complete policy and returns the saved value. Defaults are
+
+```json
+{ "shape": false, "meanKiB": 1024, "stdKiB": 256, "carrier": "raw" }
+```
+
+- `shape` samples each physical size independently from a normal distribution truncated to 64–4096 KiB. Use integer `meanKiB` from 64 to 4096 and integer `stdKiB` from 0 to 2048. Zero requests a fixed target. Media sizes round down to whole rows or frames.
+- `carrier` accepts `raw`, `png`, `bmp`, `avi` or `pdf`. Media carriers embed ciphertext and any random padding in pixel samples. Store objects byte for byte. Image optimization and video transcoding can destroy data.
+
+All accounts store objects directly under `<data_dir>/blobs/`. The API has
+no directory-layout setting. Encrypted folders and logical moves never affect
+physical paths. On startup, the server moves old sharded chunks into this
+directory without changing ciphertext. A hard link or a verified copy and
+a durable database commit precede removal of the old name. Failed migrations
+leave the source in place and log a warning for retry at the next startup.
+
+File creation snapshots the policy. A later change affects future files only,
+including uploads from Android. Resume and in-place edits use the original
+policy. Storage settings, mapping and lengths are visible to the server.
+Back up the database and blob directory together. The server reconstructs the
+same AES-GCM ciphertext for normal downloads and public shares. External
+libraries use their own client-side settings in their encrypted catalogs.
+
 ## Files
 
 All `/api/files*` endpoints require `Authorization: Bearer <access_token>`.
@@ -277,14 +305,16 @@ Returns `404` for an unknown id or a non-owner.
 ### `PUT /api/files/:id/chunks/:idx`
 
 `Content-Type: application/octet-stream`. The request body is the raw
-encrypted chunk bytes (single whole-file chunk in P1). Server stores it as an
-opaque blob at `<data_dir>/blobs/<shard1>/<shard2>/<file_id>/chunk_<idx>`.
+encrypted chunk bytes. The server writes one or more immutable objects
+with opaque names directly under `<data_dir>/blobs/` and
+publishes their ordered mapping in SQLite. The index must be within the
+pending file's declared chunk count. A finalized file rejects further PUTs.
 Responds `413` if the body exceeds `limits.max_chunk_bytes` (default 8 MiB).
 
 ### `GET /api/files/:id/chunks/:idx`
 
-Returns the raw encrypted bytes. Supports standard `Range` headers for
-partial chunk fetches.
+Returns the full encrypted chunk after reassembly. The client can request
+individual chunks by index to satisfy a range read.
 
 ### `POST /api/files/:id/finalize`
 
@@ -319,9 +349,9 @@ Errors: `404` unknown/non-owned id; `400` file not ready, not single-chunk,
 matches (edited elsewhere — reload and retry); `413` `total_size` over the
 2 MiB replace cap or ciphertext over `max_chunk_bytes`.
 
-The server stages the new ciphertext beside the live chunk, swaps the DB row
-in one transaction, then renames the staged file over the live chunk — a
-failure at any step leaves the previous content fully readable.
+The server writes the new immutable objects first. Their mapping
+and the new encrypted manifest are committed in one transaction. The server
+then removes retired objects and retries interrupted cleanup at startup.
 
 ### `DELETE /api/files/:id`
 
@@ -585,3 +615,11 @@ or SigV4 header in `X-DF-Authorization`. For S3 it also forwards
 address and rejects redirects. Missing upstream objects return 404. Other
 upstream failures return 502. A 401 from DragonFox concerns the device
 session. Direct mode sends provider headers straight to the configured endpoint.
+
+The final URL component must be `dfx-<id>-<index>` with an optional lowercase
+`.png`, `.bmp`, `.avi` or `.pdf` suffix. The ID is 32 lowercase hex digits and the
+physical index is a canonical unsigned 32-bit decimal. The relay derives the
+upstream PUT content type from the suffix. Download responses to the app
+remain `application/octet-stream`. Both transfer modes use the same
+[encrypted catalog and object layout](storage-decoration.md). External settings
+and logical folder edits use the existing revision-checked catalog PUT.

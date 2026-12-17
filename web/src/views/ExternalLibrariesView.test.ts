@@ -67,3 +67,57 @@ describe("external file deletion", () => {
     expect(save.mock.calls.map(([row]) => [row.revision, row.files])).toEqual([[2, []]]);
   });
 });
+
+describe("external logical folders", () => {
+  const folder = { id: "ab".repeat(16), name: "Travel" };
+  beforeEach(() => {
+    save.mockReset().mockImplementation(async row => {
+      const next = { ...row, revision: row.revision + 1 };
+      libraries.value = [next];
+      return next;
+    });
+    libraries.value = [{ ...library, folders: [folder] }];
+  });
+
+  function browser() {
+    const page = mount(ExternalLibrariesView, { props: { id: library.id }, global: {
+      plugins: [i18n], stubs: { AppHeader: true, RouterLink: true, DfModal: { template: "<section><slot /></section>" } },
+    } });
+    const button = (text: string) => page.findAll("button").find(b => b.text() === text)!;
+    return { page, button };
+  }
+
+  it("creates nested folders and rejects duplicate names without touching storage", async () => {
+    const { usePrompt } = await import("@/composables/usePrompt");
+    const { page, button } = browser();
+    await button(folder.name).trigger("click");
+    expect(page.text()).not.toContain(file.name);
+    for (let i = 0; i < 2; i++) {
+      await button(i18n.global.t("drive.newFolder")).trigger("click");
+      usePrompt()._submit("Kyoto");
+      await flushPromises();
+    }
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(libraries.value[0]!.folders).toEqual([folder, {
+      id: expect.stringMatching(/^[a-f0-9]{32}$/), name: "Kyoto", parentId: folder.id,
+    }]);
+    expect(page.get('[role="alert"]').text()).toBe(i18n.global.t("external.invalidFolder"));
+    await button(i18n.global.t("drive.root")).trigger("click");
+    expect(page.text()).toContain(file.name);
+    expect(button(i18n.global.t("common.delete")).attributes("disabled")).toBeDefined();
+    page.unmount();
+  });
+
+  it("moves a file by updating its encrypted parent only", async () => {
+    const { page, button } = browser();
+    await button(i18n.global.t("drive.move")).trigger("click");
+    await page.get("section button").trigger("click");
+    await page.get("section").findAll("button").at(-1)!.trigger("click");
+    await flushPromises();
+    expect(save).toHaveBeenCalledWith({ ...library, folders: [folder], files: [{ ...file, parentId: folder.id }] });
+    expect(page.text()).not.toContain(file.name);
+    await button(folder.name).trigger("click");
+    expect(page.text()).toContain(file.name);
+    page.unmount();
+  });
+});

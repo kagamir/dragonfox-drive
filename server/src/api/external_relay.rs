@@ -109,7 +109,23 @@ static CLIENT: Lazy<Result<reqwest::Client, reqwest::Error>> = Lazy::new(|| {
         .build()
 });
 
+// Only the canonical generated suffixes may pass the relay. Derive the PUT
+// content type from that suffix instead of forwarding arbitrary client headers.
+fn object_type(name: &str) -> Option<(&str, &'static str)> {
+    match name.split_once('.') {
+        None => Some((name, "application/octet-stream")),
+        Some((stem, "png")) => Some((stem, "image/png")),
+        Some((stem, "bmp")) => Some((stem, "image/bmp")),
+        Some((stem, "avi")) => Some((stem, "video/x-msvideo")),
+        Some((stem, "pdf")) => Some((stem, "application/pdf")),
+        _ => None,
+    }
+}
+
 fn valid_object_name(name: &str) -> bool {
+    let Some((name, _)) = object_type(name) else {
+        return false;
+    };
     let Some((file_id, index)) = name.strip_prefix("dfx-").and_then(|s| s.split_once('-')) else {
         return false;
     };
@@ -235,12 +251,18 @@ async fn forward(
     max: usize,
 ) -> Result<Response, ApiError> {
     let method = request.method().clone();
+    let mime = url
+        .path_segments()
+        .and_then(|mut parts| parts.next_back())
+        .and_then(object_type)
+        .map(|(_, mime)| mime)
+        .ok_or_else(|| ApiError::BadRequest("invalid object type".into()))?;
     let mut upstream = client
         .request(method.clone(), url)
         .headers(storage_headers(request.headers())?);
 
     if method == Method::PUT {
-        upstream = upstream.header(header::CONTENT_TYPE, "application/octet-stream");
+        upstream = upstream.header(header::CONTENT_TYPE, mime);
         if let Some(length) = request.headers().get(header::CONTENT_LENGTH) {
             let length = length
                 .to_str()
@@ -345,6 +367,12 @@ mod tests {
         let file_id = "a0123456789bcdef0123456789abcdef";
         let name = format!("dfx-{file_id}-0");
         assert!(valid_object_name(&format!("dfx-{file_id}-4294967295")));
+        for ext in ["bmp", "png", "avi", "pdf"] {
+            assert!(valid_object_name(&format!("{name}.{ext}")));
+        }
+        for ext in ["", "jpg", "PDF", "pdf.exe", "bmp/0", "%2epdf", "avi.avi"] {
+            assert!(!valid_object_name(&format!("{name}.{ext}")));
+        }
         for index in ["", "00", "+1", "1/2", "4294967296"] {
             assert!(!valid_object_name(&format!("dfx-{file_id}-{index}")));
         }
@@ -381,6 +409,13 @@ mod tests {
         // validates external destinations and selects the HTTPS-only client.
         let cipher = vec![0xab; 4096];
         let origin = Router::new()
+            .route(
+                "/object.pdf",
+                put(|headers: HeaderMap, _: Bytes| async move {
+                    assert_eq!(headers[header::CONTENT_TYPE], "application/pdf");
+                    StatusCode::CREATED
+                }),
+            )
             .route(
                 "/object",
                 put(|headers: HeaderMap, data: Bytes| async move {
@@ -430,6 +465,15 @@ mod tests {
         let empty = || Request::new(Body::empty());
 
         // Both Content-Length and lengthless browser/proxy uploads must work.
+        let document = Request::builder()
+            .method(Method::PUT)
+            .header(header::CONTENT_TYPE, "text/html")
+            .body(Body::from(cipher.clone()))
+            .unwrap();
+        let result = forward(&client, url("object.pdf"), document, MAX_OBJECT)
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::NO_CONTENT);
         for length in [Some("4096"), None] {
             let mut put = Request::builder()
                 .method(Method::PUT)

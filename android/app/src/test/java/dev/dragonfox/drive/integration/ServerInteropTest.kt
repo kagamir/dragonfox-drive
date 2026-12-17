@@ -1,8 +1,11 @@
 package dev.dragonfox.drive.integration
 
+import dev.dragonfox.drive.protocol.DecorationPolicy
 import dev.dragonfox.drive.protocol.DriveClient
 import dev.dragonfox.drive.protocol.FolderType
 import dev.dragonfox.drive.protocol.DriveSession
+import dev.dragonfox.drive.protocol.openHomeText
+import dev.dragonfox.drive.protocol.saveHomeText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertThrows
@@ -26,6 +29,48 @@ import java.util.concurrent.TimeUnit
 /** Set DRAGONFOX_TEST_BINARY to the built Rust server to exercise the production HTTP path. */
 class ServerInteropTest {
     @get:Rule val temp = TemporaryFolder()
+
+    @Test fun decoratedLocalChunksSurviveFolderMovesAndChangesToUploadDefaults() {
+        val work = temp.newFolder("decoration")
+        withTestServer(work) { server ->
+            val client = DriveClient.register(server, "android_decoration", UUID.randomUUID().toString()) {}
+            val folder = client.createFolder(null, "Archive")
+            val child = client.createFolder(folder.id, "Nested")
+            val policy = DecorationPolicy(shape = true, meanKiB = 64, stdKiB = 0, carrier = "bmp")
+            assertEquals(DecorationPolicy(), client.storageDecoration())
+            assertEquals(policy, client.storageDecoration(policy))
+            val original = "hello".repeat(15000)
+            val file = client.createTextFile(child.id, "note.txt", original)
+            val blobs = File(work, "data/blobs")
+            val objects = blobs.listFiles()!!.toList()
+            assertEquals(3, objects.size)
+            assertTrue(objects.all { it.isFile && it.extension == "bmp" && it.length() in 64000L..65536L })
+            val peer = DriveClient(client.session) {}
+            assertEquals(policy, peer.storageDecoration())
+            peer.storageDecoration(DecorationPolicy())
+            peer.moveFile(file.id, folder.id)
+            assertEquals(objects.toSet(), blobs.listFiles()!!.toSet())
+            val moved = peer.listFiles().single()
+            assertEquals(folder.id, moved.parentId)
+            val editor = peer.openHomeText(moved)
+            assertEquals(original, editor.text)
+            peer.saveHomeText(editor, "new")
+            assertEquals("new", peer.openHomeText(peer.listFiles().single()).text)
+            assertEquals("bmp", blobs.listFiles()!!.single().extension)
+            // The default raw representation also lives in the single physical directory.
+            peer.createTextFile(child.id, "plain-layout.txt", "test")
+            assertTrue(blobs.listFiles()!!.all { it.isFile })
+            assertEquals(2, blobs.listFiles()!!.size)
+            peer.storageDecoration(policy.copy(carrier = "png"))
+            val image = peer.createTextFile(child.id, "encoded.txt", "PNG")
+            assertEquals("PNG", peer.openHomeText(image).text)
+            val png = blobs.listFiles()!!.single { it.extension == "png" }
+            assertTrue(png.length() in 64000L..65536L)
+            assertEquals("PNG", String(png.readBytes(), 1, 3, Charsets.US_ASCII))
+            peer.deleteFolder(folder.id)
+            assertTrue(blobs.listFiles()!!.isEmpty())
+        }
+    }
 
     @Test fun registerLoginUploadAndDecryptAcrossSessions() {
         withTestServer(temp.newFolder("server")) { server ->

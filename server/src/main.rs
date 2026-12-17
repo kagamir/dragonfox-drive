@@ -58,6 +58,10 @@ async fn main() -> Result<()> {
     );
 
     let state = AppState::new(Arc::new(settings), pool);
+    // Recover interrupted writes and deletions before accepting new uploads.
+    if let Err(error) = storage::recover(&state).await {
+        tracing::warn!(?error, "storage recovery or migration incomplete, retrying on next startup");
+    }
     let app = build_router(state);
 
     let addr: SocketAddr = format!("{host}:{port}")

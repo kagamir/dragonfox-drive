@@ -2,6 +2,8 @@ import { http, request, trackSession } from "@/api/client";
 import { fromBase64, toBase64 } from "@/crypto/file";
 import type { RawKey } from "@/crypto/kdf";
 import { decrypt, encrypt } from "@/crypto/symmetric";
+import { validatePolicy, type DecorationPolicy } from "@/storage/decoration";
+import { validateLayout, type ExternalLayout } from "./layout";
 
 export interface ExternalConfig {
   name: string;
@@ -15,6 +17,7 @@ export interface ExternalConfig {
   prefix?: string;
   accessKeyId?: string;
   secretAccessKey?: string;
+  decoration?: DecorationPolicy;
 }
 
 export interface ExternalFile {
@@ -26,6 +29,14 @@ export interface ExternalFile {
   key: string;
   iv: string;
   deleting?: boolean;
+  layout?: ExternalLayout;
+  parentId?: string;
+}
+
+export interface ExternalFolder {
+  id: string;
+  name: string;
+  parentId?: string;
 }
 
 export interface ExternalLibrary {
@@ -33,6 +44,7 @@ export interface ExternalLibrary {
   revision: number;
   config: ExternalConfig;
   files: ExternalFile[];
+  folders?: ExternalFolder[];
 }
 
 interface SealedRecord {
@@ -51,13 +63,42 @@ function recordContext(id: string): Uint8Array {
   return encoder.encode(`dragonfox.external.v1:${id}`);
 }
 
+export function validFolderName(name: string): boolean {
+  return typeof name === "string" && name.length >= 1 && name.length <= 255 && name.trim() === name &&
+    name !== "." && name !== ".." && !/[/\\\u0000-\u001f\u007f-\u009f]/.test(name);
+}
+
+// Every folder has a single parent. A walk from the root must visit them all,
+// even for very deep catalogs. Unreachable folders are orphans or cycles.
+function validateTree(files: ExternalFile[], folders: ExternalFolder[] = []) {
+  if (!Array.isArray(folders)) throw new Error("Invalid external folders.");
+  const children = new Map<string | undefined, Map<string, string>>();
+  const ids = new Set(files.map(file => file.id));
+  for (const folder of folders) {
+    if (!folder || typeof folder.id !== "string" || !/^[0-9a-f]{32}$/.test(folder.id) ||
+        ids.has(folder.id) || !validFolderName(folder.name)) throw new Error("Invalid external folder.");
+    ids.add(folder.id);
+    const siblings = children.get(folder.parentId) ?? new Map<string, string>();
+    if (siblings.has(folder.name)) throw new Error("Duplicate folder name.");
+    siblings.set(folder.name, folder.id);
+    children.set(folder.parentId, siblings);
+  }
+  const reachable = new Set<string | undefined>([undefined]);
+  for (const parent of reachable) {
+    children.get(parent)?.forEach(id => reachable.add(id));
+  }
+  if (reachable.size !== folders.length + 1 || files.some(file => !reachable.has(file.parentId))) {
+    throw new Error("Invalid external folder tree.");
+  }
+}
+
 export async function openLibrary(key: RawKey, row: SealedRecord): Promise<ExternalLibrary> {
   const plaintext = await decrypt(key, fromBase64(row.ciphertext), fromBase64(row.nonce), recordContext(row.id));
-  const { version, config, files } = JSON.parse(new TextDecoder().decode(plaintext));
-  if (version !== 1 || !Number.isSafeInteger(row.revision) || row.revision < 1 ||
+  const { version, config, files, folders } = JSON.parse(new TextDecoder().decode(plaintext));
+  if ((version !== 1 && version !== 2) || !Number.isSafeInteger(row.revision) || row.revision < 1 ||
       !config || typeof config.name !== "string" || typeof config.endpoint !== "string" ||
       !["webdav", "s3"].includes(config.protocol) || !["direct", "relay"].includes(config.mode) ||
-      !Array.isArray(files) || files.some((f: ExternalFile) => !f || !/^[0-9a-f]{32}$/.test(f.id) ||
+      !Array.isArray(files) || files.some((f: ExternalFile) => !f || typeof f.id !== "string" || !/^[0-9a-f]{32}$/.test(f.id) ||
         !Number.isSafeInteger(f.size) || f.size < 0 || typeof f.name !== "string" ||
         typeof f.mime !== "string" || typeof f.createdAt !== "string" ||
         (f.deleting !== undefined && typeof f.deleting !== "boolean") ||
@@ -65,7 +106,10 @@ export async function openLibrary(key: RawKey, row: SealedRecord): Promise<Exter
       new Set(files.map((f: ExternalFile) => f.id)).size !== files.length) {
     throw new Error("Invalid external library catalog");
   }
-  return { id: row.id, revision: row.revision, config, files };
+  if (config.decoration !== undefined) validatePolicy(config.decoration);
+  for (const file of files) validateLayout(file.size, file.layout);
+  validateTree(files, folders);
+  return { id: row.id, revision: row.revision, config, files, folders };
 }
 
 export async function listLibraries(key: RawKey) {
@@ -77,7 +121,13 @@ export async function listLibraries(key: RawKey) {
 
 export async function saveLibrary(key: RawKey, library: ExternalLibrary): Promise<ExternalLibrary> {
   const sameSession = trackSession();
-  const plaintext = encoder.encode(JSON.stringify({ version: 1, config: library.config, files: library.files }));
+  const { config, files, folders } = library;
+  if (config.decoration !== undefined) validatePolicy(config.decoration);
+  for (const file of files) validateLayout(file.size, file.layout);
+  validateTree(files, folders);
+  // Old clients must not rewrite a catalog whose layout they cannot preserve.
+  const version = config.decoration || folders?.length || files.some(file => file.layout) ? 2 : 1;
+  const plaintext = encoder.encode(JSON.stringify({ version, config, files, folders: folders?.length ? folders : undefined }));
   const sealed = await encrypt(key, plaintext, recordContext(library.id));
   if (!sameSession()) throw new Error("Account changed");
   const response = await http.put<Response>(`${collection}/${library.id}`, {
@@ -89,7 +139,7 @@ export async function saveLibrary(key: RawKey, library: ExternalLibrary): Promis
 }
 
 export async function removeLibrary(library: ExternalLibrary): Promise<void> {
-  if (library.files.length) throw new Error("The library contains files");
+  if (library.files.length || library.folders?.length) throw new Error("The library contains files or folders");
   recordContext(library.id);
   await request(`${collection}/${library.id}?revision=${library.revision}`, { method: "DELETE" });
 }

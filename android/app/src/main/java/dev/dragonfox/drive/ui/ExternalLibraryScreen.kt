@@ -33,6 +33,9 @@ import androidx.compose.ui.unit.dp
 import dev.dragonfox.drive.R
 import dev.dragonfox.drive.protocol.ExternalFile
 import dev.dragonfox.drive.protocol.ExternalLibrary
+import dev.dragonfox.drive.protocol.ExternalFolder
+import dev.dragonfox.drive.protocol.DecorationPolicy
+import dev.dragonfox.drive.protocol.validExternalFolderName
 
 @Composable
 internal fun ExternalLibraryScreen(state: ExternalLibraryState, onExit: () -> Unit) {
@@ -43,10 +46,14 @@ internal fun ExternalLibraryScreen(state: ExternalLibraryState, onExit: () -> Un
     var removeLibrary by remember { mutableStateOf<ExternalLibrary?>(null) }
     var deleteFile by remember { mutableStateOf<ExternalFile?>(null) }
     var pickerLibrary by rememberSaveable { mutableStateOf<String?>(null) }
+    var pickerFolder by rememberSaveable { mutableStateOf<String?>(null) }
+    var createFolder by rememberSaveable { mutableStateOf(false) }
+    var deleteFolder by remember { mutableStateOf<ExternalFolder?>(null) }
     var pickerFile by rememberSaveable { mutableStateOf<String?>(null) }
     val upload = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
-            if (library != null && library.id == pickerLibrary && !state.busy) state.upload(library, uris)
+            if (library != null && library.id == pickerLibrary && pickerFolder == state.folderId && !state.busy)
+                state.upload(library, uris)
             else state.report(context.getString(R.string.ext_pick_again))
         }
         pickerLibrary = null
@@ -63,6 +70,7 @@ internal fun ExternalLibraryScreen(state: ExternalLibraryState, onExit: () -> Un
     }
     fun launchPicker(libraryId: String, file: ExternalFile? = null) {
         pickerLibrary = libraryId
+        pickerFolder = state.folderId
         pickerFile = file?.id
         try {
             if (file == null) upload.launch(arrayOf("*/*")) else download.launch(file.name)
@@ -76,7 +84,7 @@ internal fun ExternalLibraryScreen(state: ExternalLibraryState, onExit: () -> Un
     BackHandler(onBack = back)
     Column(Modifier.fillMaxSize()) {
         HomeHeader(draft?.let { label(if (it.revision == 0L) R.string.ext_add else R.string.ext_edit) }
-            ?: library?.name ?: label(R.string.ext_libraries), back) {
+            ?: state.folder?.name ?: library?.name ?: label(R.string.ext_libraries), back) {
             if (draft == null) {
                 IconButton(onClick = state::refresh, enabled = !state.busy) {
                     Icon(Icons.Outlined.Refresh, label(R.string.df_gallery_refresh))
@@ -86,6 +94,9 @@ internal fun ExternalLibraryScreen(state: ExternalLibraryState, onExit: () -> Un
                         Icon(Icons.Outlined.Add, label(R.string.ext_add))
                     }
                 } else {
+                    IconButton(onClick = { createFolder = true }, enabled = !state.busy && pickerLibrary == null) {
+                        Icon(Icons.Outlined.Add, label(R.string.df_home_new_folder))
+                    }
                     TextButton(onClick = { launchPicker(library.id) }, enabled = !state.busy && pickerLibrary == null) {
                         Text(label(R.string.ext_upload))
                     }
@@ -109,10 +120,27 @@ internal fun ExternalLibraryScreen(state: ExternalLibraryState, onExit: () -> Un
         when {
             draft != null -> LibraryEditor(draft, state.busy || state.conflictingEdit, state::update, state::save)
             library != null -> {
-                if (state.files.isEmpty() && !state.busy && state.error == null) {
-                    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) { Text(label(R.string.ext_no_files)) }
+                val children = library.folders.filter { it.parentId == state.folderId }
+                val files = state.files.filter { it.parentId == state.folderId }
+                val occupied = remember(library.folders, state.files) {
+                    (library.folders.mapNotNull { it.parentId } + state.files.mapNotNull { it.parentId }).toSet()
+                }
+                if (files.isEmpty() && children.isEmpty() && !state.busy && state.error == null) {
+                    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                        Text(label(if (state.folderId == null) R.string.ext_no_files else R.string.df_empty_drive_folder))
+                    }
                 } else LazyColumn {
-                    items(state.files, key = { it.id }) { file ->
+                    items(children, key = { "folder-" + it.id }) { child ->
+                        ListItem(modifier = Modifier.clickable(enabled = !state.busy) { state.enterFolder(child.id) },
+                            headlineContent = { Text(child.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                            leadingContent = { Icon(painterResource(R.drawable.df_folder), null, tint = MaterialTheme.colorScheme.primary) },
+                            trailingContent = {
+                                if (child.id !in occupied) TextButton(enabled = !state.busy, onClick = { deleteFolder = child }) {
+                                    Text(label(R.string.df_home_delete), color = MaterialTheme.colorScheme.error)
+                                }
+                            })
+                    }
+                    items(files, key = { it.id }) { file ->
                         var menu by remember { mutableStateOf(false) }
                         ListItem(headlineContent = { Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
                             supportingContent = { Text(if (file.deleting) label(R.string.ext_deleting)
@@ -159,13 +187,34 @@ internal fun ExternalLibraryScreen(state: ExternalLibraryState, onExit: () -> Un
                                     DropdownMenuItem(text = { Text(label(R.string.df_edit)) },
                                         onClick = { menu = false; state.edit(entry) })
                                     DropdownMenuItem(text = { Text(label(R.string.ext_disconnect)) },
-                                        enabled = entry.fileCount == 0, onClick = { menu = false; removeLibrary = entry })
+                                        enabled = entry.fileCount == 0 && entry.folders.isEmpty(), onClick = { menu = false; removeLibrary = entry })
                                 }
                             }
                         })
                 }
             }
         }
+    }
+    if (library != null && createFolder) {
+        var name by rememberSaveable { mutableStateOf("") }
+        val clean = name.trim()
+        val valid = validExternalFolderName(clean) && library.folders.none { it.parentId == state.folderId && it.name == clean }
+        AlertDialog(onDismissRequest = { createFolder = false }, title = { Text(label(R.string.df_home_new_folder)) },
+            text = {
+                OutlinedTextField(name, { name = it }, label = { Text(label(R.string.df_home_name)) }, singleLine = true,
+                    isError = name.isNotBlank() && !valid)
+            },
+            confirmButton = {
+                TextButton(enabled = !state.busy && valid, onClick = {
+                    createFolder = false
+                    state.createFolder(library, clean)
+                }) { Text(label(R.string.df_home_create)) }
+            },
+            dismissButton = { TextButton(onClick = { createFolder = false }) { Text(label(R.string.df_cancel)) } })
+    }
+    deleteFolder?.let { folder ->
+        if (library != null) ConfirmExternal(label(R.string.df_home_delete_one, folder.name), R.string.df_home_delete,
+            { deleteFolder = null }) { deleteFolder = null; state.deleteFolder(library, folder.id) }
     }
     removeLibrary?.let { entry ->
         ConfirmExternal(label(R.string.ext_disconnect_name, entry.name), R.string.ext_disconnect, { removeLibrary = null }) {
@@ -189,7 +238,8 @@ private fun ConfirmExternal(title: String, verb: Int, dismiss: () -> Unit, confi
 @Composable
 private fun LibraryEditor(draft: ExternalLibrary, busy: Boolean, update: (ExternalLibrary) -> Unit, save: (ExternalLibrary) -> Unit) {
     val s3 = draft.protocol == "s3"
-    val targetEditable = !busy && draft.fileCount == 0
+    val targetEditable = !busy && draft.fileCount == 0 && draft.folders.isEmpty()
+    val decoration = rememberDecorationForm(draft.decoration ?: DecorationPolicy(), draft.id, draft.revision)
     val valid = draft.name.isNotBlank() && draft.endpoint.isNotBlank() &&
         (!s3 || (draft.accessKey.isNotBlank() && draft.secretKey.isNotBlank() && draft.bucket.isNotBlank()))
     Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -226,8 +276,10 @@ private fun LibraryEditor(draft: ExternalLibrary, busy: Boolean, update: (Extern
             s3 -> R.string.ext_s3_relay_hint
             else -> R.string.ext_dav_relay_hint
         }), style = MaterialTheme.typography.bodyMedium)
-        Button(enabled = valid && !busy, onClick = {
-            save(draft.copy(name = draft.name.trim(), endpoint = draft.endpoint.trim(), bucket = if (s3) draft.bucket.trim() else "",
+        HorizontalDivider()
+        DecorationFields(decoration, enabled = !busy)
+        Button(enabled = valid && decoration.valid && !busy, onClick = {
+            save(draft.copy(decoration = decoration.policy().takeIf { it.active }, name = draft.name.trim(), endpoint = draft.endpoint.trim(), bucket = if (s3) draft.bucket.trim() else "",
                 prefix = if (s3) draft.prefix else "", region = if (s3) draft.region.trim().ifEmpty { "us-east-1" } else "",
                 username = if (s3) "" else draft.username, password = if (s3) "" else draft.password,
                 accessKey = if (s3) draft.accessKey else "", secretKey = if (s3) draft.secretKey else ""))

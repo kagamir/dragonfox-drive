@@ -1,19 +1,14 @@
 import { trackSession } from "@/api/client";
-import { FILE_CHUNK_SIZE, chunkAad, chunkCount, fromBase64, manifestCreatedAt, newContentId, toBase64 } from "@/crypto/file";
+import { FILE_CHUNK_SIZE, chunkAad, fromBase64, manifestCreatedAt, newContentId, toBase64 } from "@/crypto/file";
 import { randomBytes } from "@/crypto/kdf";
 import { generateFileKey } from "@/crypto/keys";
 import { chunkIv, decryptChunk, encryptChunk } from "@/crypto/symmetric";
+import { decodePart, encodePart, geometry, sampleTarget } from "@/storage/decoration";
+import { chunkPieces, chunksFor, cipherSize, validateLayout, type ExternalLayout } from "./layout";
 import type { ExternalFile, ExternalLibrary } from "./catalog";
 import { deleteChunk, getChunk, putChunk, validateConfig } from "./transport";
 
 type Progress = (ratio: number) => void;
-
-function chunksFor(size: number): number {
-  if (!Number.isSafeInteger(size) || size < 0 || chunkCount(size) > 0x1_0000_0000) {
-    throw new Error("Invalid file size.");
-  }
-  return chunkCount(size);
-}
 
 function ensureActive(sameSession: () => boolean, signal?: AbortSignal) {
   signal?.throwIfAborted();
@@ -22,9 +17,15 @@ function ensureActive(sameSession: () => boolean, signal?: AbortSignal) {
 
 /** Upload ciphertext first. The caller publishes the returned entry with a catalog CAS. */
 export async function uploadFile(
-  library: ExternalLibrary, file: File, signal?: AbortSignal, onProgress?: Progress,
+  library: ExternalLibrary, file: File, signal?: AbortSignal, onProgress?: Progress, parentId?: string,
 ): Promise<ExternalFile> {
   validateConfig(library.config);
+  if (parentId !== undefined && !library.folders?.some(folder => folder.id === parentId)) {
+    throw new Error("Destination folder no longer exists.");
+  }
+  const policy = library.config.decoration;
+  const layout: ExternalLayout | undefined = policy && (policy.shape || policy.carrier !== "raw")
+    ? { carrier: policy.carrier, targets: [] } : undefined;
   const count = chunksFor(file.size);
   const id = newContentId();
   const key = generateFileKey();
@@ -38,14 +39,28 @@ export async function uploadFile(
       const plain = new Uint8Array(await file.slice(offset, offset + FILE_CHUNK_SIZE).arrayBuffer());
       const ciphertext = await encryptChunk(key, chunkIv(ivBase, index), plain, chunkAad(id, index));
       ensureActive(sameSession, signal);
-      attempted = index + 1;
-      await putChunk(library, id, index, ciphertext, signal);
-      onProgress?.((index + 1) / count);
+      if (!layout || !policy) {
+        await putChunk(library, id, attempted++, ciphertext, signal);
+        onProgress?.((index + 1) / count);
+        continue;
+      }
+      let cursor = 0;
+      while (cursor < ciphertext.length) {
+        ensureActive(sameSession, signal);
+        const target = sampleTarget(policy, ciphertext.length - cursor);
+        const { capacity } = geometry(layout.carrier, target);
+        const slice = ciphertext.subarray(cursor, cursor + capacity);
+        const object = encodePart(layout.carrier, target, slice);
+        layout.targets.push(target);
+        await putChunk(library, id, attempted++, object, signal, layout.carrier);
+        cursor += slice.length;
+        onProgress?.((index + cursor / ciphertext.length) / count);
+      }
     }
     ensureActive(sameSession, signal);
     return {
       // Marking a deletion must still fit when the catalog is at its size limit.
-      id, name: file.name, mime: file.type || "application/octet-stream", deleting: false,
+      id, parentId, layout, name: file.name, mime: file.type || "application/octet-stream", deleting: false,
       size: file.size, createdAt: manifestCreatedAt(file.lastModified), key: toBase64(key), iv: toBase64(ivBase),
     };
   } catch (error) {
@@ -53,7 +68,7 @@ export async function uploadFile(
     // its response was lost. Clean up the entire attempted range when reachable.
     const timeout = AbortSignal.timeout(10_000);
     for (let index = 0; index < attempted && sameSession() && !timeout.aborted; index++) {
-      try { await deleteChunk(library, id, index, timeout); }
+      try { await deleteChunk(library, id, index, timeout, layout?.carrier); }
       catch { break; }
     }
     throw error;
@@ -70,10 +85,25 @@ export async function downloadFile(
   if (key.length !== 32 || ivBase.length !== 12) throw new Error("Invalid encrypted file metadata.");
   const sameSession = trackSession();
   const parts: Blob[] = [];
+  const { layout } = file;
+  validateLayout(file.size, layout);
+  let next = 0;
   for (let index = 0; index < count; index++) {
     ensureActive(sameSession, signal);
-    const size = Math.min(FILE_CHUNK_SIZE, file.size - index * FILE_CHUNK_SIZE);
-    const ciphertext = await getChunk(library, file.id, index, size + 16, signal);
+    const bytes = cipherSize(file.size, index);
+    let ciphertext: Uint8Array;
+    if (layout) {
+      ciphertext = new Uint8Array(bytes);
+      for (const part of chunkPieces(layout, next, bytes)) {
+        ensureActive(sameSession, signal);
+        const object = await getChunk(library, file.id, part.index, part.size, signal, layout.carrier);
+        ciphertext.set(decodePart(layout.carrier, part.target, object, part.length), part.offset);
+        next = part.index + 1;
+        if (part.offset + part.length < bytes) onProgress?.((index + (part.offset + part.length) / bytes) / count);
+      }
+    } else {
+      ciphertext = await getChunk(library, file.id, index, bytes, signal);
+    }
     const plain = await decryptChunk(key, chunkIv(ivBase, index), ciphertext, chunkAad(file.id, index));
     parts.push(new Blob([plain]));
     onProgress?.((index + 1) / count);
@@ -86,10 +116,11 @@ export async function downloadFile(
 export async function deleteFileObjects(
   library: ExternalLibrary, file: ExternalFile, signal?: AbortSignal,
 ): Promise<void> {
-  const count = chunksFor(file.size);
+  validateLayout(file.size, file.layout);
+  const count = file.layout?.targets.length ?? chunksFor(file.size);
   const sameSession = trackSession();
   for (let index = 0; index < count; index++) {
     ensureActive(sameSession, signal);
-    await deleteChunk(library, file.id, index, signal);
+    await deleteChunk(library, file.id, index, signal, file.layout?.carrier);
   }
 }

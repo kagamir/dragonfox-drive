@@ -31,3 +31,15 @@ it("bounds reads even when the provider omits Content-Length", async () => {
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(new Uint8Array(4 * 1024 * 1024 + 17))));
   await expect(directObjectRequest({ url, method: "GET", headers: {} })).rejects.toThrow("size limit");
 });
+
+it("accepts only supported carrier suffixes and bounded decimal indexes", async () => {
+  const send = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+  vi.stubGlobal("fetch", send);
+  for (const suffix of [".bmp", ".png", ".avi", ".pdf"]) {
+    await directObjectRequest({ url: url + suffix, method: "DELETE", headers: {} });
+  }
+  for (const suffix of [".html", ".bmp.exe", ".png.html", ".pdf/extra", "0000000000.avi"]) {
+    await expect(directObjectRequest({ url: url + suffix, method: "DELETE", headers: {} })).rejects.toThrow();
+  }
+  expect(send).toHaveBeenCalledTimes(4);
+});

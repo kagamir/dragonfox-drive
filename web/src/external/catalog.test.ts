@@ -36,3 +36,40 @@ describe("account library catalog", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 });
+
+describe("encrypted external tree", () => {
+  const key = crypto.getRandomValues(new Uint8Array(32));
+  const folder = { id: "ef".repeat(16), name: "Secret Documents" };
+  const nested = { id: "cd".repeat(16), name: "Travel", parentId: folder.id };
+  const file = {
+    id: "aa".repeat(16), parentId: nested.id, name: "photo.png", mime: "image/png", size: 35_000,
+    key: btoa("X".repeat(32)), iv: btoa("Y".repeat(12)), createdAt: "2026-12-17",
+    layout: { carrier: "pdf" as const, targets: [65536, 65536] },
+  };
+
+  it("seals logical folders, object maps and independent future settings in a v2 catalog", async () => {
+    const { decrypt } = await import("@/crypto/symmetric");
+    const { fromBase64 } = await import("@/crypto/file");
+    const decoration = { shape: true, carrier: "avi" as const, meanKiB: 512, stdKiB: 128 };
+    const source = { ...library, folders: [nested, folder], files: [file], config: { ...library.config, decoration } };
+    const put = vi.spyOn(http, "put").mockResolvedValue(Response.json({ revision: 7 }));
+    const updated = await saveLibrary(key, source);
+    const body = put.mock.calls[0]![1] as { nonce: string; ciphertext: string };
+    expect(JSON.stringify(body)).not.toContain(folder.name);
+    const row = { ...body, id: library.id, revision: 7 };
+    const aad = new TextEncoder().encode(`dragonfox.external.v1:${library.id}`);
+    const plain = await decrypt(key, fromBase64(row.ciphertext), fromBase64(row.nonce), aad);
+    expect(JSON.parse(new TextDecoder().decode(plain)).version).toBe(2);
+    await expect(openLibrary(key, row)).resolves.toEqual(updated);
+  });
+
+  it("rejects orphaned files, cycles, invalid layouts and removal of folders", async () => {
+    const put = vi.spyOn(http, "put");
+    await expect(saveLibrary(key, { ...library, files: [file] })).rejects.toThrow("tree");
+    await expect(saveLibrary(key, { ...library, folders: [nested, { ...folder, parentId: nested.id }] })).rejects.toThrow("tree");
+    await expect(saveLibrary(key, { ...library, folders: [folder, nested],
+      files: [{ ...file, layout: { ...file.layout, targets: [65536] } }] })).rejects.toThrow("Incomplete");
+    expect(put).not.toHaveBeenCalled();
+    await expect(removeLibrary({ ...library, folders: [folder] })).rejects.toThrow("folders");
+  });
+});

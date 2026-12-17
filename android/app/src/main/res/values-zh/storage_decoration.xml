@@ -1,0 +1,14 @@
+<resources>
+    <string name="storage_local">本地存储</string>
+    <string name="storage_summary">文件大小整形和隐写</string>
+    <string name="storage_title">加密文件装饰</string>
+    <string name="storage_scope">对所有设备新上传的文件生效。已存储的文件保留原有格式。</string>
+    <string name="storage_save">保存设置</string>
+    <string name="storage_shape">文件大小整形</string>
+    <string name="storage_mean">均值</string>
+    <string name="storage_std">标准差</string>
+    <string name="storage_curve">目标大小按正态分布在 64–4096 KiB 之间取样。标准差为 0 时目标大小固定。每个加密块的最后一片会填充至目标大小。</string>
+    <string name="storage_carrier">像素隐写</string>
+    <string name="storage_none">关闭</string>
+    <string name="storage_media">生成图片、视频帧或 PDF 页面，填充前约占两倍空间。实际大小按完整像素行向下取整。编辑或转码可能破坏数据。</string>
+</resources>

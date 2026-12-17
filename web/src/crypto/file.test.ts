@@ -129,6 +129,8 @@ describe("file crypto", () => {
     const joined = new Uint8Array(original.length);
     let off = 0;
     for (const r of recovered) { joined.set(r, off); off += r.length; }
-    expect(Array.from(joined)).toEqual(Array.from(original));
+    // Avoid expanding millions of bytes into two arrays of boxed numbers.
+    expect(off).toBe(original.length);
+    expect(Buffer.compare(joined, original)).toBe(0);
   });
 });

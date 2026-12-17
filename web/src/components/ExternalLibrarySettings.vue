@@ -6,6 +6,8 @@ import { useToast } from "@/composables/useToast";
 import { useExternalLibraries } from "@/composables/useExternalLibraries";
 import { removeLibrary, type ExternalConfig, type ExternalLibrary } from "@/external/catalog";
 import { validateConfig } from "@/external/transport";
+import { defaultPolicy, validatePolicy } from "@/storage/decoration";
+import DecorationControls from "./DecorationControls.vue";
 import DfButton from "@/components/ui/DfButton.vue";
 import DfCard from "@/components/ui/DfCard.vue";
 import DfModal from "@/components/ui/DfModal.vue";
@@ -16,12 +18,17 @@ const toast = useToast();
 const { libraries, loading, loadError, unreadable, refresh, save, explain } = useExternalLibraries();
 const initial = shallowRef<ExternalLibrary>();
 const form = ref<ExternalConfig>();
+const decoration = ref(defaultPolicy());
 const error = ref("");
 const busy = ref(false);
-const targetLocked = computed(() => Boolean(initial.value?.files.length));
+function hasEntries(library?: ExternalLibrary) {
+  return Boolean(library?.files.length || library?.folders?.length);
+}
+const targetLocked = computed(() => hasEntries(initial.value));
 
 function edit(library?: ExternalLibrary) {
   initial.value = library;
+  decoration.value = { ...(library?.config.decoration ?? defaultPolicy()) };
   form.value = library ? { ...library.config } : {
     name: "", protocol: "webdav", mode: "direct", endpoint: "", region: "us-east-1",
   };
@@ -38,7 +45,18 @@ function close() {
 async function submit() {
   if (busy.value || !form.value) return;
   const draft = form.value;
-  const common = { name: draft.name.trim(), endpoint: draft.endpoint.trim(), mode: draft.mode };
+  const policy = decoration.value;
+  try {
+    validatePolicy(policy);
+  } catch {
+    error.value = t("decoration.invalid");
+    return;
+  }
+  const common = {
+    name: draft.name.trim(), endpoint: draft.endpoint.trim(), mode: draft.mode,
+    // Leave untouched libraries readable by clients using the original catalog.
+    decoration: policy.shape || policy.carrier !== "raw" ? { ...policy } : undefined,
+  };
   const config: ExternalConfig = draft.protocol === "webdav"
     ? { ...common, protocol: "webdav", username: draft.username, password: draft.password }
     : { ...common, protocol: "s3", bucket: draft.bucket?.trim(), prefix: draft.prefix?.trim(),
@@ -69,7 +87,7 @@ async function submit() {
 }
 
 async function disconnect(library: ExternalLibrary) {
-  if (busy.value || library.files.length) return;
+  if (busy.value || hasEntries(library)) return;
   if (!await confirm.confirm({ message: t("external.removeConfirm", { name: library.config.name }),
       danger: true, confirmText: t("external.remove") })) return;
   busy.value = true;
@@ -109,13 +127,13 @@ async function disconnect(library: ExternalLibrary) {
             <p class="text-xs text-fg-muted">{{ library.config.protocol === "s3" ? "S3" : "WebDAV" }} · {{ t("external." + library.config.mode) }}</p>
           </div>
           <DfButton size="sm" variant="ghost" :disabled="busy" @click="edit(library)">{{ t("drive.edit") }}</DfButton>
-          <DfButton size="sm" variant="subtle" :disabled="busy || !!library.files.length" :title="library.files.length ? t('external.targetLocked') : undefined" @click="disconnect(library)">{{ t("external.remove") }}</DfButton>
+          <DfButton size="sm" variant="subtle" :disabled="busy || hasEntries(library)" :title="hasEntries(library) ? t('external.targetLocked') : undefined" @click="disconnect(library)">{{ t("external.remove") }}</DfButton>
         </li>
       </ul>
     </template>
   </DfCard>
 
-  <DfModal :open="!!form" :title="initial?.revision ? t('external.edit') : t('external.add')" @close="close">
+  <DfModal size="lg" :open="!!form" :title="initial?.revision ? t('external.edit') : t('external.add')" @close="close">
     <form v-if="form" class="external-form grid gap-3" @submit.prevent="submit">
       <fieldset :disabled="busy" class="grid min-w-0 gap-3">
         <label>{{ t("external.name") }}<input v-model="form.name" required maxlength="200" /></label>
@@ -146,6 +164,11 @@ async function disconnect(library: ExternalLibrary) {
           <label>Access Key ID<input v-model="form.accessKeyId" required autocomplete="off" autocapitalize="none" spellcheck="false" /></label>
           <label>Secret Access Key<input v-model="form.secretAccessKey" type="password" required autocomplete="new-password" /></label>
         </template>
+        <section class="grid min-w-0 gap-3 border-t border-border pt-3">
+          <h3 class="font-semibold text-fg">{{ t("decoration.title") }}</h3>
+          <p class="text-xs text-fg-muted">{{ t("decoration.externalHint") }}</p>
+          <DecorationControls v-model="decoration" external />
+        </section>
       </fieldset>
       <p v-if="error" role="alert" class="text-sm text-danger">{{ error }}</p>
       <div class="flex justify-end gap-2">
