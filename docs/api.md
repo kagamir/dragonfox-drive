@@ -215,9 +215,10 @@ PUT accepts the complete policy and returns the saved value. Defaults are
 
 All accounts store objects directly under `<data_dir>/blobs/`. The API has
 no directory-layout setting. Encrypted folders and logical moves never affect
-physical paths. On startup, the server moves old sharded chunks into this
-directory without changing ciphertext. A hard link or a verified copy and
-a durable database commit precede removal of the old name. Failed migrations
+physical paths. The server migrates old shards in the background. File and
+share downloads can read both layouts during the migration. Ciphertext stays
+unchanged. The server creates a hard link or verifies a copy, then commits
+the new mapping to SQLite before removing the old name. Failed migrations
 leave the source in place and log a warning for retry at the next startup.
 
 File creation snapshots the policy. A later change affects future files only,

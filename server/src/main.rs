@@ -57,22 +57,34 @@ async fn main() -> Result<()> {
         "dragonfox drive starting"
     );
 
-    let state = AppState::new(Arc::new(settings), pool);
-    // Recover interrupted writes and deletions before accepting new uploads.
-    if let Err(error) = storage::recover(&state).await {
-        tracing::warn!(?error, "storage recovery or migration incomplete, retrying on next startup");
-    }
-    let app = build_router(state);
-
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .context("invalid server bind address")?;
 
-    tracing::info!(%addr, "listening");
-
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .context("binding tcp listener")?;
+
+    let state = AppState::new(Arc::new(settings), pool);
+    // Only this step requires exclusive access to the upload staging rows.
+    if let Err(error) = storage::retire_interrupted_writes(&state).await {
+        tracing::warn!(
+            ?error,
+            "interrupted upload recovery deferred until next startup"
+        );
+    }
+    let app = build_router(state.clone());
+
+    tracing::info!(addr = %listener.local_addr()?, "listening");
+
+    tokio::spawn(async move {
+        if let Err(error) = storage::maintain(&state).await {
+            tracing::warn!(
+                ?error,
+                "storage cleanup or migration incomplete, retrying on next startup"
+            );
+        }
+    });
     serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .context("server error")?;

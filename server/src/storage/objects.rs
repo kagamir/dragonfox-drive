@@ -71,9 +71,9 @@ impl Layout {
 }
 
 pub struct PendingChunk {
-    file: Uuid,
-    idx: u32,
-    size: usize,
+    pub(super) file: Uuid,
+    pub(super) idx: u32,
+    pub(super) size: usize,
     pub(super) path: PathBuf,
     layout: String,
 }
@@ -175,14 +175,23 @@ impl PendingChunk {
         Ok(())
     }
 
+    // An ambiguous commit may have published this generation and removed
+    // its staging row. Never directly unlink the proposed map.
+    pub(super) async fn abandon(&self, db: &mut SqliteConnection) -> Result<()> {
+        sqlx::query(
+            "UPDATE object_cleanup SET staging = 0 WHERE file_id = ? AND idx = ? AND layout = ?",
+        )
+        .bind(self.file.to_string())
+        .bind(self.idx)
+        .bind(&self.layout)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
     pub async fn finish(self, state: &AppState, committed: bool) -> Result<()> {
         if !committed {
-            // An ambiguous commit may have published this generation and
-            // removed its staging row. Never directly unlink the proposed map.
-            sqlx::query(
-                "UPDATE object_cleanup SET staging = 0 WHERE file_id = ? AND idx = ? AND layout = ?",
-            ).bind(self.file.to_string()).bind(self.idx).bind(self.layout)
-                .execute(&state.db).await?;
+            self.abandon(&mut *state.db.acquire().await?).await?;
         }
         if let Err(error) = cleanup(state, Some(self.file)).await {
             tracing::warn!(?error, "deferring retired storage object cleanup");
@@ -225,11 +234,11 @@ pub(super) async fn read(
 }
 
 /// Called before serving requests. No pending upload can still be writing.
-pub(super) async fn recover(state: &AppState) -> Result<()> {
+pub async fn retire_interrupted_writes(state: &AppState) -> Result<()> {
     sqlx::query("UPDATE object_cleanup SET staging = 0 WHERE staging = 1")
         .execute(&state.db)
         .await?;
-    cleanup(state, None).await
+    Ok(())
 }
 
 pub(super) async fn cleanup(state: &AppState, file: Option<Uuid>) -> Result<()> {

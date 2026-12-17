@@ -1,39 +1,61 @@
 //! Immutable objects live directly under `<data_dir>/blobs/`. Logical folders
-//! are encrypted metadata. Only startup migration reads the old shard tree.
+//! are encrypted metadata. Reads also support shards awaiting migration.
 
 pub mod decoration;
 mod legacy;
 mod objects;
-pub use objects::PendingChunk;
+pub use objects::{retire_interrupted_writes, PendingChunk};
 
 use anyhow::Result;
 use uuid::Uuid;
 
 use crate::state::AppState;
 
-pub async fn recover(state: &AppState) -> Result<()> {
-    // No pending HTTP request is writing when recovery runs.
-    objects::recover(state).await?;
-    legacy::migrate(state).await?;
-    objects::recover(state).await
+/// This work can overlap requests. Never reset staging flags here.
+pub async fn maintain(state: &AppState) -> Result<()> {
+    objects::cleanup(state, None).await?;
+    legacy::migrate(state).await
 }
 
-pub async fn read_chunk(state: &AppState, file: Uuid, idx: u32) -> Result<Option<Vec<u8>>> {
-    let row: Option<(Option<String>, i64)> = sqlx::query_as(
+#[cfg(test)]
+pub async fn recover(state: &AppState) -> Result<()> {
+    retire_interrupted_writes(state).await?;
+    maintain(state).await
+}
+
+async fn mapping(state: &AppState, file: Uuid, idx: u32) -> Result<Option<(Option<String>, i64)>> {
+    Ok(sqlx::query_as(
         "SELECT object_layout, cipher_size FROM file_chunks WHERE file_id = ? AND idx = ?",
     )
     .bind(file.to_string())
     .bind(idx)
     .fetch_optional(&state.db)
-    .await?;
-    match row {
-        None => Ok(None),
-        Some((Some(layout), size)) => {
-            objects::read(state, file, idx, &layout, usize::try_from(size)?).await
+    .await?)
+}
+
+pub async fn read_chunk(state: &AppState, file: Uuid, idx: u32) -> Result<Option<Vec<u8>>> {
+    let row = mapping(state, file, idx).await?;
+    read_mapped(state, file, idx, row).await
+}
+
+async fn read_mapped(
+    state: &AppState,
+    file: Uuid,
+    idx: u32,
+    mut row: Option<(Option<String>, i64)>,
+) -> Result<Option<Vec<u8>>> {
+    if let Some((None, size)) = row {
+        if let Some(bytes) = legacy::read(state, file, idx, u64::try_from(size)?).await? {
+            return Ok(Some(bytes));
         }
-        // A read-only mount may prevent migration. Never write to this path.
-        Some((None, size)) => legacy::read(state, file, idx, u64::try_from(size)?).await,
+        // Migration can commit and unlink the shard between lookup and open.
+        // Recheck once. A deleted row or a genuinely missing shard stays absent.
+        row = mapping(state, file, idx).await?;
     }
+    let Some((Some(layout), size)) = row else {
+        return Ok(None);
+    };
+    objects::read(state, file, idx, &layout, usize::try_from(size)?).await
 }
 
 pub async fn delete_file_chunks(state: &AppState, file: Uuid) -> Result<()> {

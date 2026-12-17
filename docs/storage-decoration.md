@@ -50,12 +50,19 @@ Each physical name is derived from the file UUID, chunk index, generation
 UUID and part number. A versioned map in SQLite records the generation,
 policy and piece sizes, with the original ciphertext length in the chunk row.
 
-At startup the server migrates previously sharded chunks into `blobs/`.
-It preserves the original ciphertext and verifies the new object before
-removing the old file. The database tracks progress so startup can resume
-after interruption. Check the server log for missing or inaccessible files
-and restore any missing data before retrying. Take a consistent backup before
-upgrading. An older server will look for the previous paths.
+Run one server per data directory. Before accepting uploads, the server marks
+interrupted writes for cleanup. It then serves requests while a background task
+cleans up retired objects and migrates old shards into `blobs/`. Downloads
+can read either layout. The worker verifies each new object and commits the
+batch to SQLite before removing the old names. It skips chunks that were
+replaced or deleted in the meantime.
+
+For long migrations, look for `legacy chunk migration progress` in the log.
+It reports the initial total, how many chunks the worker scanned and how many
+it migrated. After an interruption, the next startup resumes from the remaining
+shards. Check warnings for missing or inaccessible files and restore any missing
+data before retrying. Back up the database and blobs together before upgrading.
+Older servers expect the original paths.
 
 Pending writes are recorded before touching the disk. The database commits a
 new mapping and retires the old one atomically. Deletion also retires mappings,

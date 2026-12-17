@@ -86,9 +86,10 @@ across devices. Existing files, resumed uploads and in-place edits keep their
 original encoding.
 
 All local objects live directly in `blobs/`. Each external library uses one
-collection or prefix. Create nested folders in the app as usual. The first
-startup after upgrading moves older sharded chunks into the flat directory.
-Back up the database and blobs together before upgrading.
+collection or prefix. Create nested folders in the app as usual. Back up the
+database and blobs together before upgrading. The server moves older sharded
+chunks into the flat directory in the background while serving requests.
+You can use the drive as soon as `/api/health` returns `ok`.
 
 The two settings work independently.
 

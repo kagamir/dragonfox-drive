@@ -49,7 +49,10 @@ pub(super) async fn read(
         return Ok(None);
     };
     ensure!(actual == size, "incorrect legacy chunk length");
-    Ok(Some(fs::read(src).await?))
+    match fs::read(src).await {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        result => Ok(Some(result?)),
+    }
 }
 
 pub(super) async fn remove(state: &AppState, file: Uuid, idx: u32) -> Result<()> {
@@ -100,26 +103,21 @@ async fn copy_verified(src: &Path, dest: &Path, size: u64) -> Result<()> {
     Ok(())
 }
 
-async fn convert(
-    db: &mut SqliteConnection,
-    root: &Path,
-    id: &str,
-    index: i64,
-    size: i64,
-) -> Result<()> {
+fn coordinates(id: &str, index: i64, size: i64) -> Result<(Uuid, u32, usize)> {
     let file = Uuid::parse_str(id)?;
     ensure!(file.to_string() == id, "noncanonical legacy file ID");
-    let idx = u32::try_from(index)?;
-    let src = path(root, file, idx);
-    let expected = u64::try_from(size)?;
+    Ok((file, u32::try_from(index)?, usize::try_from(size)?))
+}
+
+async fn stage(root: &Path, pending: &PendingChunk) -> Result<()> {
+    let src = path(root, pending.file, pending.idx);
+    let expected = pending.size as u64;
     ensure!(
         inspect(&src).await? == Some(expected),
         "missing or incomplete legacy chunk"
     );
-    let pending = PendingChunk::reserve_legacy(db, file, idx, usize::try_from(size)?).await?;
     let dest = root.join(&pending.path);
-    // No code ever mutates a published object in place. A hard link therefore
-    // avoids copying the library or temporarily doubling disk usage.
+    // Published objects are immutable. A hard link avoids a second copy.
     match fs::hard_link(&src, &dest).await {
         Ok(()) => (),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(e.into()),
@@ -130,36 +128,95 @@ async fn convert(
         meta.is_file() && meta.len() == expected,
         "invalid migrated object"
     );
-    #[cfg(unix)]
-    fs::File::open(root.join("blobs")).await?.sync_all().await?;
+    Ok(())
+}
 
-    // Publishing queues the old path for unlink in this transaction. A crash
-    // before commit can only retire the new object. After commit it can only
-    // retire the original shard, never the newly published object.
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+// Recheck inside the write transaction. An upload, edit or deletion may
+// have won the race while we were linking or copying the old shard.
+async fn still_legacy(db: &mut SqliteConnection, pending: &PendingChunk) -> Result<bool> {
     let current: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM file_chunks WHERE file_id = ? AND idx = ? \
          AND cipher_size = ? AND object_layout IS NULL)",
     )
-    .bind(id)
-    .bind(idx)
-    .bind(size)
-    .fetch_one(&mut *tx)
+    .bind(pending.file.to_string())
+    .bind(pending.idx)
+    .bind(pending.size as i64)
+    .fetch_one(&mut *db)
     .await?;
-    ensure!(current, "legacy row changed during migration");
-    pending.publish(&mut tx).await?;
+    Ok(current)
+}
+
+// Share the FULL commits and directory sync across a small batch. No
+// filesystem operations run while holding SQLite's writer lock.
+async fn convert_batch(
+    db: &mut SqliteConnection,
+    root: &Path,
+    rows: &[(String, i64, i64)],
+) -> Result<usize> {
+    let mut reserved = Vec::with_capacity(rows.len());
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    for (id, idx, size) in rows {
+        match coordinates(id, *idx, *size) {
+            Ok((file, idx, size)) => {
+                reserved.push(PendingChunk::reserve_legacy(&mut tx, file, idx, size).await?);
+            }
+            Err(error) => tracing::warn!(?error, file_id = %id, idx, "invalid legacy chunk row"),
+        }
+    }
     tx.commit().await?;
-    Ok(())
+
+    let mut staged = Vec::with_capacity(reserved.len());
+    for pending in reserved {
+        let result = stage(root, &pending).await;
+        staged.push((pending, result));
+    }
+    #[cfg(unix)]
+    if staged.iter().any(|(_, result)| result.is_ok()) {
+        fs::File::open(root.join("blobs")).await?.sync_all().await?;
+    }
+
+    publish_batch(db, staged).await
+}
+
+async fn publish_batch(
+    db: &mut SqliteConnection,
+    staged: Vec<(PendingChunk, Result<()>)>,
+) -> Result<usize> {
+    // The transaction retires either the old shard or our own reservation.
+    // On interruption, startup recovery only reclaims unpublished objects.
+    let mut migrated = 0;
+    let mut failures = Vec::new();
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    for (pending, result) in staged {
+        if still_legacy(&mut tx, &pending).await? {
+            match result {
+                Ok(()) => {
+                    pending.publish(&mut tx).await?;
+                    migrated += 1;
+                    continue;
+                }
+                Err(error) => failures.push((pending.file, pending.idx, error)),
+            }
+        }
+        pending.abandon(&mut tx).await?;
+    }
+    tx.commit().await?;
+    for (file_id, idx, error) in failures {
+        tracing::warn!(?error, %file_id, idx, "legacy chunk retained for next startup");
+    }
+    Ok(migrated)
 }
 
 pub(super) async fn migrate(state: &AppState) -> Result<()> {
-    let needed: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM file_chunks WHERE object_layout IS NULL)")
-            .fetch_one(&state.db)
-            .await?;
-    if !needed {
+    const COUNT: &str = "SELECT count(*) FROM file_chunks WHERE object_layout IS NULL";
+    let total: i64 = sqlx::query_scalar(COUNT).fetch_one(&state.db).await?;
+    if total == 0 {
         return Ok(());
     }
+    tracing::info!(total, "starting background legacy chunk migration");
+    let mut last_log = std::time::Instant::now();
+    let mut migrated = 0;
+    let mut scanned = 0;
     let mut cursor = (String::new(), -1_i64);
     let mut db = state.db.acquire().await?;
     // Use FULL just on this connection. Make the new mapping durable before
@@ -171,26 +228,35 @@ pub(super) async fn migrate(state: &AppState) -> Result<()> {
     loop {
         let batch: Vec<(String, i64, i64)> = sqlx::query_as(
             "SELECT file_id, idx, cipher_size FROM file_chunks WHERE object_layout IS NULL \
-             AND (file_id, idx) > (?, ?) ORDER BY file_id, idx LIMIT 128",
+             AND (file_id, idx) > (?, ?) ORDER BY file_id, idx LIMIT 32",
         )
         .bind(&cursor.0)
         .bind(cursor.1)
         .fetch_all(&mut *db)
         .await?;
-        if batch.is_empty() {
+        let Some((id, idx, _)) = batch.last() else {
             break;
-        }
-        for (id, idx, size) in batch {
-            if let Err(error) =
-                convert(&mut db, &state.settings.storage.data_dir, &id, idx, size).await
-            {
-                tracing::warn!(?error, file_id = %id, idx, "legacy chunk retained for next startup");
-            }
-            cursor = (id, idx);
-        }
-        objects::recover(state)
+        };
+        migrated += convert_batch(&mut db, &state.settings.storage.data_dir, &batch).await?;
+        scanned += batch.len();
+        cursor = (id.clone(), *idx);
+        objects::cleanup(state, None)
             .await
             .context("reclaiming migrated shards")?;
+        if last_log.elapsed().as_secs() >= 15 {
+            tracing::info!(scanned, migrated, total, "legacy chunk migration progress");
+            last_log = std::time::Instant::now();
+        }
+    }
+    let remaining: i64 = sqlx::query_scalar(COUNT).fetch_one(&mut *db).await?;
+    if remaining == 0 {
+        tracing::info!(migrated, "legacy chunk migration complete");
+    } else {
+        tracing::warn!(
+            migrated,
+            remaining,
+            "legacy chunks pending retry on next startup"
+        );
     }
     Ok(())
 }
@@ -273,6 +339,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_migration_keeps_live_uploads_and_rechecks_stale_reads() {
+        let (state, _guard) = state().await;
+        let source = seed(&state, 0, b"first").await;
+        storage::retire_interrupted_writes(&state).await.unwrap();
+
+        // A reader has looked up the old path and a PUT has written its
+        // objects. Neither request has finished when the worker runs.
+        let snapshot = storage::mapping(&state, FILE, 0).await.unwrap();
+        assert_eq!(snapshot, Some((None, 5)));
+        let upload = PendingChunk::prepare(&state, FILE, 1, None, b"xy".as_slice().into())
+            .await
+            .unwrap();
+        storage::maintain(&state).await.unwrap();
+        assert!(!source.exists());
+        assert_eq!(
+            storage::read_mapped(&state, FILE, 0, snapshot)
+                .await
+                .unwrap()
+                .unwrap(),
+            b"first"
+        );
+
+        let mut tx = state.db.begin().await.unwrap();
+        upload.publish(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+        upload.finish(&state, true).await.unwrap();
+        assert_eq!(
+            storage::read_chunk(&state, FILE, 1).await.unwrap().unwrap(),
+            b"xy"
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_cannot_overwrite_an_edit_or_resurrect_a_deleted_chunk() {
+        let (state, _guard) = state().await;
+        let root = &state.settings.storage.data_dir;
+        let mut db = state.db.acquire().await.unwrap();
+        let mut staged = Vec::new();
+        for idx in 0..2 {
+            seed(&state, idx, b"old").await;
+            let pending = PendingChunk::reserve_legacy(&mut db, FILE, idx, 3)
+                .await
+                .unwrap();
+            stage(root, &pending).await.unwrap();
+            staged.push((pending, Ok(())));
+        }
+        // Commit a same-size replacement and a deletion before the batch publishes.
+        storage::write_chunk(&state, FILE, 0, b"new").await.unwrap();
+        sqlx::query("DELETE FROM file_chunks WHERE file_id = ? AND idx = 1")
+            .bind(FILE.to_string())
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        assert_eq!(publish_batch(&mut db, staged).await.unwrap(), 0);
+        objects::cleanup(&state, None).await.unwrap();
+        assert_eq!(
+            storage::read_chunk(&state, FILE, 0).await.unwrap().unwrap(),
+            b"new"
+        );
+        assert!(storage::read_chunk(&state, FILE, 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(std::fs::read_dir(root.join("blobs")).unwrap().count(), 1);
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM object_cleanup")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
     async fn restart_before_and_after_migration_commit_preserves_live_bytes() {
         let (state, _guard) = state().await;
         let root = &state.settings.storage.data_dir;
@@ -284,7 +422,7 @@ mod tests {
             .unwrap();
         let abandoned = root.join(&staged.path);
         copy_verified(&source_a, &abandoned, 5).await.unwrap();
-        convert(&mut db, root, &FILE.to_string(), 1, 2)
+        convert_batch(&mut db, root, &[(FILE.to_string(), 1, 2)])
             .await
             .unwrap();
         drop(db);
