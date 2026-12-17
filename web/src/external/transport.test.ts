@@ -30,7 +30,7 @@ describe("external object transports", () => {
     const data = new Uint8Array(16);
     await putChunk(dav, fileId, 0, data);
     expect(directFetch).toHaveBeenCalledWith("https://store.example/files/dfx-" + fileId + "-0", expect.objectContaining({
-      method: "PUT", body: data, credentials: "omit", redirect: "error",
+      method: "PUT", body: data, credentials: "omit", redirect: "manual",
       headers: { "Content-Type": "application/octet-stream", Authorization: "Basic YTpwdw==" },
     }));
     expect(local).not.toHaveBeenCalled();

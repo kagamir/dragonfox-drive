@@ -9,6 +9,9 @@ import ExternalLibrarySettings from "./ExternalLibrarySettings.vue";
 import LocalStorageSettings from "./LocalStorageSettings.vue";
 
 vi.mock("@/api/client", () => ({ http: { get: vi.fn(), put: vi.fn() }, trackSession: () => () => true }));
+vi.mock("@/external/transport", async (original) => ({
+  ...await original<typeof import("@/external/transport")>(), testConnection: vi.fn().mockResolvedValue(undefined),
+}));
 const save = vi.fn();
 const libraries = shallowRef<ExternalLibrary[]>([]);
 vi.mock("@/composables/useExternalLibraries", () => ({

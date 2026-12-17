@@ -21,7 +21,7 @@ export interface RequestOptions {
   body?: unknown;
   /** Skip JSON encoding and send body as-is (raw bytes). */
   rawBody?: BodyInit;
-  /** Skip JSON parsing of the response. */
+  /** Stream a successful response. Errors may still carry JSON details. */
   rawResponse?: boolean;
   /** Override Authorization header. `null` to omit. */
   token?: string | null;
@@ -281,9 +281,15 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
 
   if (res.status === 204) return undefined as T;
 
+  // Keep successful downloads streaming. JSON errors can carry a typed storage
+  // failure even when the requested response was binary.
   if (rawResponse) {
-    if (!res.ok) throw new ApiError(res.statusText, res.status);
-    return res as unknown as T;
+    if (res.ok) return res as unknown as T;
+    if (!res.headers.get("content-type")?.includes("application/json") ||
+        Number(res.headers.get("content-length")) > 4096) {
+      void res.body?.cancel().catch(() => {});
+      throw new ApiError(res.statusText, res.status);
+    }
   }
 
   const text = await res.text();

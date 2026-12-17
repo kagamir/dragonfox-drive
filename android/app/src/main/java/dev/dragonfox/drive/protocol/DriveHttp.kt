@@ -73,25 +73,39 @@ internal class DriveHttp(address: String) {
                 }
             }
         }
-        client.newCall(request.method(method, payload).build()).execute().use { response ->
+        val call = client.newCall(request.method(method, payload).build())
+        if (path == probePath) call.timeout().timeout(probeTimeout(method), TimeUnit.SECONDS)
+        call.execute().use { response ->
             if (!response.isSuccessful) {
-                val detail = runCatching { JSONObject(response.peekBody(4096).string()).optString("error") }.getOrNull()
+                val json = runCatching { JSONObject(response.peekBody(4096).string()) }.getOrNull()
+                // External errors must never trigger Drive session renewal or catalog conflict handling.
+                if (relayHeaders.isNotEmpty() && response.code != 401) {
+                    val code = json?.optString("storage_error").orEmpty()
+                    if (code.isNotEmpty()) throw ExternalStorageException(method, if (code in relayStorageCodes) code else "relay")
+                }
+                val detail = if (relayHeaders.isEmpty()) json?.optString("error") else null
                 throw StatusException(response.code, "HTTP " + response.code + if (detail.isNullOrBlank()) "" else " · " + detail)
             }
-            val responseBody = response.body ?: return ByteArray(0)
+            fun invalidLength(message: String): Nothing {
+                if (relayHeaders.isNotEmpty()) throw ExternalStorageException(method, "invalid_data")
+                throw IOException(message)
+            }
+            val responseBody = response.body ?: if (expectedBytes != null && expectedBytes > 0) {
+                invalidLength("Missing encrypted chunk")
+            } else return ByteArray(0)
             if (expectedBytes == null) return responseBody.bytes()
             val declared = responseBody.contentLength()
-            if (declared >= 0 && declared != expectedBytes.toLong()) throw IOException("Invalid encrypted chunk length")
+            if (declared >= 0 && declared != expectedBytes.toLong()) invalidLength("Invalid encrypted chunk length")
             val output = ByteArray(expectedBytes)
             val stream = responseBody.byteStream()
             var offset = 0
             while (offset < output.size) {
                 checkRead?.invoke()
                 val count = stream.read(output, offset, minOf(16 * 1024, output.size - offset))
-                if (count < 0) throw IOException("Truncated encrypted chunk")
+                if (count < 0) invalidLength("Truncated encrypted chunk")
                 offset += count
             }
-            if (stream.read() != -1) throw IOException("Oversized encrypted chunk")
+            if (stream.read() != -1) invalidLength("Oversized encrypted chunk")
             return output
         }
     }

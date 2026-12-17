@@ -5,7 +5,9 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.dragonfox.drive.protocol.DecorationPolicy
 import dev.dragonfox.drive.protocol.DriveClient
+import dev.dragonfox.drive.protocol.ExternalLibrary
 import dev.dragonfox.drive.protocol.ExternalLibraries
 import dev.dragonfox.drive.ui.SessionVault
 import java.util.UUID
@@ -47,14 +49,35 @@ class ExternalLibrariesScreenTest {
                 screen.onNodeWithText("WebDAV").performScrollTo().performClick()
                 screen.onNodeWithTag("external-field-${R.string.ext_secret}").assertDoesNotExist()
                 field(R.string.df_home_name, "Archive")
-                field(R.string.ext_dav_endpoint, "https://storage.example.org/dav/")
+                field(R.string.ext_dav_endpoint, "https://127.0.0.1/dav/")
                 screen.onNodeWithText(context.getString(R.string.ext_relay)).performScrollTo().performClick()
                 screen.onNodeWithText(context.getString(R.string.ext_dav_relay_hint)).performScrollTo().assertIsDisplayed()
                 screen.onNodeWithText("PNG").performScrollTo().performClick()
+                // The relay rejects loopback before dialing. Both actions must keep the draft unpublished.
+                val api = ExternalLibraries(client)
+                for (action in listOf(R.string.ext_test, R.string.ext_save)) {
+                    val button = hasText(context.getString(action)) and isEnabled()
+                    screen.onNode(button).performScrollTo().performClick()
+                    screen.waitUntil(30_000) {
+                        screen.onAllNodesWithTag("external-error").fetchSemanticsNodes().isNotEmpty() &&
+                            screen.onAllNodes(button).fetchSemanticsNodes().isNotEmpty()
+                    }
+                    assertEquals(0, api.snapshot().size)
+                }
+
+                // A name-only edit of an existing library must still work while the provider is offline.
+                api.save(ExternalLibrary("Old archive", "https://127.0.0.1/dav/", mode = "relay",
+                    decoration = DecorationPolicy(carrier = "png")))
+                screen.onNodeWithContentDescription(context.getString(R.string.df_back)).performClick()
+                screen.waitUntil(30_000) { screen.onAllNodesWithText("Old archive").fetchSemanticsNodes().isNotEmpty() }
+                screen.onNodeWithContentDescription(context.getString(R.string.df_home_actions_for, "Old archive")).performClick()
+                screen.onNodeWithText(context.getString(R.string.df_edit)).performClick()
+                field(R.string.df_home_name, "Archive")
                 screen.onNodeWithText(context.getString(R.string.ext_save)).performScrollTo().performClick()
                 screen.waitUntil(30_000) { screen.onAllNodesWithText("Archive").fetchSemanticsNodes().isNotEmpty() &&
                     screen.onAllNodesWithText(context.getString(R.string.ext_save)).fetchSemanticsNodes().isEmpty() }
-                val stored = ExternalLibraries(client).snapshot().keys.single()
+                val stored = api.snapshot().keys.single()
+                assertEquals("Archive", stored.name)
                 assertEquals("relay", stored.mode)
                 assertEquals("webdav", stored.protocol)
                 assertEquals("png", stored.decoration?.carrier)
@@ -78,7 +101,7 @@ class ExternalLibrariesScreenTest {
                 screen.waitUntil(30_000) { screen.onAllNodes(trips).fetchSemanticsNodes().isNotEmpty() }
                 screen.onNode(trips).performClick()
                 screen.onNodeWithText(context.getString(R.string.df_empty_drive_folder)).assertIsDisplayed()
-                assertEquals("Trips", ExternalLibraries(client).snapshot().keys.single().folders.single().name)
+                assertEquals("Trips", api.snapshot().keys.single().folders.single().name)
             }
         } finally {
             if (original == null) vault.clear() else vault.save(original)

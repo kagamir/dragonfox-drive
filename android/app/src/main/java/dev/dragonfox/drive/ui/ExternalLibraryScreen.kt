@@ -112,13 +112,13 @@ internal fun ExternalLibraryScreen(state: ExternalLibraryState, onExit: () -> Un
             TransferNotificationPermission()
         }
         state.error?.let {
-            Text(it, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), color = MaterialTheme.colorScheme.error)
+            Text(it, Modifier.testTag("external-error").padding(horizontal = 16.dp, vertical = 8.dp), color = MaterialTheme.colorScheme.error)
         }
         if (draft != null && state.conflictingEdit) {
             TextButton(enabled = !state.busy, onClick = state::reloadDraft) { Text(label(R.string.ext_reload_settings)) }
         }
         when {
-            draft != null -> LibraryEditor(draft, state.busy || state.conflictingEdit, state::update, state::save)
+            draft != null -> LibraryEditor(draft, state)
             library != null -> {
                 val children = library.folders.filter { it.parentId == state.folderId }
                 val files = state.files.filter { it.parentId == state.folderId }
@@ -236,11 +236,13 @@ private fun ConfirmExternal(title: String, verb: Int, dismiss: () -> Unit, confi
 }
 
 @Composable
-private fun LibraryEditor(draft: ExternalLibrary, busy: Boolean, update: (ExternalLibrary) -> Unit, save: (ExternalLibrary) -> Unit) {
+private fun LibraryEditor(draft: ExternalLibrary, state: ExternalLibraryState) {
+    val busy = state.busy || state.conflictingEdit
+    val update = state::update
     val s3 = draft.protocol == "s3"
     val targetEditable = !busy && draft.fileCount == 0 && draft.folders.isEmpty()
     val decoration = rememberDecorationForm(draft.decoration ?: DecorationPolicy(), draft.id, draft.revision)
-    val valid = draft.name.isNotBlank() && draft.endpoint.isNotBlank() &&
+    val valid = draft.endpoint.isNotBlank() && decoration.valid &&
         (!s3 || (draft.accessKey.isNotBlank() && draft.secretKey.isNotBlank() && draft.bucket.isNotBlank()))
     Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -278,12 +280,23 @@ private fun LibraryEditor(draft: ExternalLibrary, busy: Boolean, update: (Extern
         }), style = MaterialTheme.typography.bodyMedium)
         HorizontalDivider()
         DecorationFields(decoration, enabled = !busy)
-        Button(enabled = valid && decoration.valid && !busy, onClick = {
-            save(draft.copy(decoration = decoration.policy().takeIf { it.active }, name = draft.name.trim(), endpoint = draft.endpoint.trim(), bucket = if (s3) draft.bucket.trim() else "",
-                prefix = if (s3) draft.prefix else "", region = if (s3) draft.region.trim().ifEmpty { "us-east-1" } else "",
-                username = if (s3) "" else draft.username, password = if (s3) "" else draft.password,
-                accessKey = if (s3) draft.accessKey else "", secretKey = if (s3) draft.secretKey else ""))
-        }, modifier = Modifier.fillMaxWidth()) { Text(label(R.string.ext_save)) }
+        val config = if (!valid) null else draft.copy(
+            decoration = decoration.policy().takeIf { it.active }, name = draft.name.trim(), endpoint = draft.endpoint.trim(),
+            bucket = if (s3) draft.bucket.trim() else "", prefix = if (s3) draft.prefix else "",
+            region = if (s3) draft.region.trim().ifEmpty { "us-east-1" } else "",
+            username = if (s3) "" else draft.username, password = if (s3) "" else draft.password,
+            accessKey = if (s3) draft.accessKey else "", secretKey = if (s3) draft.secretKey else "",
+        )
+        val tested = config?.sameConnection(state.tested) == true
+        Text(label(if (tested) R.string.ext_test_ok else R.string.ext_test_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = if (tested) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+        OutlinedButton(enabled = valid && !busy, onClick = { config?.let(state::test) },
+            modifier = Modifier.fillMaxWidth()) {
+            Text(label(if (state.testing) R.string.ext_testing else R.string.ext_test))
+        }
+        Button(enabled = valid && draft.name.isNotBlank() && !busy, onClick = { config?.let(state::save) },
+            modifier = Modifier.fillMaxWidth()) { Text(label(R.string.ext_save)) }
     }
 }
 

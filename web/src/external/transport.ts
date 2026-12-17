@@ -1,11 +1,13 @@
-import { ApiError, request } from "@/api/client";
-import { FILE_CHUNK_SIZE, toBase64 } from "@/crypto/file";
-import { contentType, extension, validatePolicy, type Carrier } from "@/storage/decoration";
+import { ApiError, request, trackSession } from "@/api/client";
+import { FILE_CHUNK_SIZE, newContentId, toBase64 } from "@/crypto/file";
+import { contentType, encodePart, extension, validatePolicy, type Carrier } from "@/storage/decoration";
 import type { ExternalConfig, ExternalLibrary } from "./catalog";
 import { directFetch } from "./directFetch";
 import { signS3, uriSegment } from "./signature";
+import { providerCode, relayCode, StorageError, type StorageMethod } from "./storageError";
 
-type Method = "GET" | "PUT" | "DELETE";
+export { StorageError, type StorageErrorCode } from "./storageError";
+
 type Connection = Pick<ExternalLibrary, "id" | "config">;
 
 function validSegment(value: string): boolean {
@@ -37,8 +39,12 @@ function endpointUrl(endpoint: string): URL {
 }
 
 export function validateConfig(config: ExternalConfig): void {
-  if (config.decoration !== undefined) validatePolicy(config.decoration);
   if (!config.name.trim()) throw new Error("Enter a library name.");
+  validateConnection(config);
+}
+
+export function validateConnection(config: ExternalConfig): void {
+  if (config.decoration !== undefined) validatePolicy(config.decoration);
   if (config.mode !== "relay" && config.mode !== "direct") throw new Error("Unknown transfer mode.");
   endpointUrl(config.endpoint);
   if (config.protocol === "webdav") {
@@ -58,25 +64,31 @@ export function validateConfig(config: ExternalConfig): void {
   }
 }
 
-function objectUrl(config: ExternalConfig, fileId: string, index: number, carrier: Carrier): URL {
-  validateConfig(config);
+function target(config: ExternalConfig, relayId: string, name: string, carrier: Carrier) {
+  const url = endpointUrl(config.endpoint);
+  const components = config.protocol === "s3" ? [config.bucket!, ...prefixSegments(config.prefix)] : [];
+  components.push(name);
+  const base = url.pathname.replace(/\/+$/, "").split("/").map(s => uriSegment(decodeURIComponent(s))).join("/");
+  url.pathname = base + "/" + components.map(uriSegment).join("/");
+  return { config, relayId, url, carrier, sameSession: trackSession() };
+}
+type Target = ReturnType<typeof target>;
+
+function chunkTarget(library: Connection, fileId: string, index: number, carrier: Carrier): Target {
+  validateConfig(library.config);
   if (!/^[a-f0-9]{32}$/.test(fileId) || !Number.isInteger(index) || index < 0 || index > 0xffffffff) {
     throw new Error("Invalid external object identity.");
   }
-  const url = endpointUrl(config.endpoint);
-  const components = config.protocol === "s3" ? [config.bucket!, ...prefixSegments(config.prefix)] : [];
-  components.push(`dfx-${fileId}-${index}${extension(carrier)}`);
-  const base = url.pathname.replace(/\/+$/, "").split("/").map(s => uriSegment(decodeURIComponent(s))).join("/");
-  url.pathname = base + "/" + components.map(uriSegment).join("/");
-  return url;
+  if (library.config.mode === "relay" && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(library.id)) {
+    throw new Error("Invalid external library ID.");
+  }
+  return target(library.config, library.id, `dfx-${fileId}-${index}${extension(carrier)}`, carrier);
 }
 
 async function objectRequest(
-  library: Connection, fileId: string, index: number,
-  method: Method, data?: Uint8Array, signal?: AbortSignal, carrier: Carrier = "raw",
+  object: Target, method: StorageMethod, signal?: AbortSignal, data?: Uint8Array,
 ): Promise<Response | undefined> {
-  const config = library.config;
-  const url = objectUrl(config, fileId, index, carrier);
+  const { config, url, carrier, relayId, sameSession } = object;
   const headers: Record<string, string> = {};
   if (config.protocol === "s3") {
     Object.assign(headers, await signS3(method, url, data, config.region || "us-east-1", config.accessKeyId!, config.secretAccessKey!));
@@ -86,45 +98,49 @@ async function objectRequest(
   }
   if (data) headers["Content-Type"] = contentType(carrier);
 
-  if (config.mode === "direct") {
-    const res = await directFetch(url.href, {
-      method, body: data, headers, signal, credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+  // Signing can span an account switch. Never send old credentials through a new session.
+  if (!sameSession()) throw new DOMException("Account changed", "AbortError");
+  try {
+    signal?.throwIfAborted();
+    if (config.mode === "direct") {
+      const res = await directFetch(url.href, {
+        method, body: data, headers, signal, credentials: "omit", redirect: "manual", referrerPolicy: "no-referrer",
+      });
+      if (!res.ok) throw new StorageError(providerCode(res.status, method), method, `Storage returned HTTP ${res.status}`);
+      return res;
+    }
+
+    // The account bearer is sent only to DragonFox. Only the relay's allowlisted
+    // storage_error field identifies an upstream failure.
+    headers["X-DF-Target"] = url.href;
+    if (headers.Authorization) {
+      headers["X-DF-Authorization"] = headers.Authorization;
+      delete headers.Authorization;
+    }
+    return await request<Response | undefined>(`/api/external-libraries/${relayId}/object`, {
+      method, headers, rawBody: data, rawResponse: true, signal, redirect: "error",
     });
-    if (!res.ok) throw new ApiError(`Storage returned HTTP ${res.status}`, res.status);
-    return res;
+  } catch (error) {
+    if (signal?.reason?.name === "TimeoutError") throw new StorageError("timeout", method);
+    signal?.throwIfAborted();
+    if (error instanceof StorageError) throw error;
+    if (error instanceof ApiError) {
+      if (error.status === 401) throw error;
+      const code = relayCode(error.body);
+      if (code) throw new StorageError(code, method);
+      // Older relays did not mark upstream 404s. They also had no probe route.
+      if (method === "DELETE" && relayId !== "probe" && error.status === 404) return;
+      if (error.status === 413) throw new StorageError("too_large", method);
+      if (error.status !== 0) throw new StorageError("relay", method);
+    }
+    throw new StorageError(config.mode === "direct" ? "cors_network" : "network", method);
   }
-
-  // The bearer token belongs only to the same-origin API. The relay rebuilds
-  // upstream headers from its allowlist and does not forward this bearer.
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(library.id)) {
-    throw new Error("Invalid external library ID.");
-  }
-  headers["X-DF-Target"] = url.href;
-  if (headers.Authorization) {
-    headers["X-DF-Authorization"] = headers.Authorization;
-    delete headers.Authorization;
-  }
-  return await request<Response | undefined>(`/api/external-libraries/${library.id}/object`, {
-    method, headers, rawBody: data, rawResponse: true, signal, redirect: "error",
-  });
 }
 
-export async function putChunk(
-  library: Connection, id: string, index: number, ciphertext: Uint8Array, signal?: AbortSignal, carrier: Carrier = "raw",
-): Promise<void> {
-  if (ciphertext.length < 16 || ciphertext.length > FILE_CHUNK_SIZE + 16) throw new Error("Invalid encrypted chunk length.");
-  await objectRequest(library, id, index, "PUT", ciphertext, signal, carrier);
-}
-
-export async function getChunk(
-  library: Connection, id: string, index: number, expectedSize: number, signal?: AbortSignal, carrier: Carrier = "raw",
-): Promise<Uint8Array> {
-  if (!Number.isInteger(expectedSize) || expectedSize < 16 || expectedSize > FILE_CHUNK_SIZE + 16) {
-    throw new Error("Invalid encrypted chunk length.");
-  }
-  const res = await objectRequest(library, id, index, "GET", undefined, signal, carrier);
+async function readObject(object: Target, expectedSize: number, signal?: AbortSignal): Promise<Uint8Array> {
+  const res = await objectRequest(object, "GET", signal);
   const reader = res?.body?.getReader();
-  if (!reader) throw new Error("Storage returned an empty response.");
+  if (!reader) throw new StorageError("invalid_data", "GET");
   const ciphertext = new Uint8Array(expectedSize);
   let offset = 0;
   try {
@@ -133,24 +149,89 @@ export async function getChunk(
       if (done) break;
       if (offset + value.length > expectedSize) {
         await reader.cancel();
-        throw new Error("Oversized encrypted chunk.");
+        throw new StorageError("invalid_data", "GET", "Oversized encrypted chunk.");
       }
       ciphertext.set(value, offset);
       offset += value.length;
     }
+  } catch (error) {
+    if (error instanceof StorageError) throw error;
+    if (signal?.reason?.name === "TimeoutError") throw new StorageError("timeout", "GET");
+    signal?.throwIfAborted();
+    throw new StorageError("network", "GET");
   } finally {
     reader.releaseLock();
   }
-  if (offset !== expectedSize) throw new Error("Incomplete encrypted chunk.");
+  if (offset !== expectedSize) throw new StorageError("invalid_data", "GET", "Incomplete encrypted chunk.");
   return ciphertext;
+}
+
+async function removeObject(object: Target, signal?: AbortSignal): Promise<void> {
+  try {
+    await objectRequest(object, "DELETE", signal);
+  } catch (error) {
+    if (!(error instanceof StorageError && error.code === "missing")) throw error;
+  }
+}
+
+/** Exercise the configured transport without publishing any catalog or file entry. */
+export async function testConnection(config: ExternalConfig, signal?: AbortSignal): Promise<void> {
+  validateConnection(config);
+  signal?.throwIfAborted();
+  const carrier = config.decoration?.carrier ?? "raw";
+  const name = `dfx-test-${newContentId()}${extension(carrier)}`;
+  const object = target({ ...config }, "probe", name, carrier);
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const sample = carrier === "raw" ? bytes : encodePart(carrier, 64 * 1024, bytes);
+  function probeSignal() {
+    const timeout = AbortSignal.timeout(20_000);
+    return signal ? AbortSignal.any([signal, timeout]) : timeout;
+  }
+  let uploaded = false;
+  let failure: unknown;
+  try {
+    await objectRequest(object, "PUT", probeSignal(), sample);
+    uploaded = true;
+    const copy = await readObject(object, sample.length, probeSignal());
+    if (!sample.every((byte, i) => copy[i] === byte)) throw new StorageError("invalid_data", "GET");
+  } catch (error) {
+    // Do not retry bad credentials. A lost response or provider failure may
+    // still have left the temporary object in storage.
+    if (!uploaded && (error instanceof ApiError || (error instanceof StorageError &&
+        !["network", "cors_network", "timeout", "provider", "redirect"].includes(error.code)))) throw error;
+    failure = error;
+  }
+
+  try {
+    await removeObject(object, AbortSignal.timeout(10_000));
+  } catch (cleanup) {
+    const main = failure ?? cleanup;
+    if (main instanceof StorageError) main.cleanupName = name;
+    throw main;
+  }
+  if (failure) throw failure;
+  signal?.throwIfAborted();
+  if (!object.sameSession()) throw new DOMException("Account changed", "AbortError");
+}
+
+export async function putChunk(
+  library: Connection, id: string, index: number, ciphertext: Uint8Array, signal?: AbortSignal, carrier: Carrier = "raw",
+): Promise<void> {
+  if (ciphertext.length < 16 || ciphertext.length > FILE_CHUNK_SIZE + 16) throw new Error("Invalid encrypted chunk length.");
+  await objectRequest(chunkTarget(library, id, index, carrier), "PUT", signal, ciphertext);
+}
+
+export async function getChunk(
+  library: Connection, id: string, index: number, expectedSize: number, signal?: AbortSignal, carrier: Carrier = "raw",
+): Promise<Uint8Array> {
+  if (!Number.isInteger(expectedSize) || expectedSize < 16 || expectedSize > FILE_CHUNK_SIZE + 16) {
+    throw new Error("Invalid encrypted chunk length.");
+  }
+  return readObject(chunkTarget(library, id, index, carrier), expectedSize, signal);
 }
 
 export async function deleteChunk(
   library: Connection, id: string, index: number, signal?: AbortSignal, carrier: Carrier = "raw",
 ): Promise<void> {
-  try {
-    await objectRequest(library, id, index, "DELETE", undefined, signal, carrier);
-  } catch (error) {
-    if (!(error instanceof ApiError && error.status === 404)) throw error;
-  }
+  await removeObject(chunkTarget(library, id, index, carrier), signal);
 }

@@ -1,8 +1,10 @@
+import { StorageError, type StorageErrorCode, type StorageMethod } from "./storageError";
+
 // Run each provider request in a worker with its own connect-src policy. Its
 // lifetime also bounds access to the provider authorization header.
-type WorkerResult = { status: number; body?: ArrayBuffer } | { error: string };
+type WorkerResult = { status: number; body?: ArrayBuffer } | { error: StorageErrorCode };
 
-export async function directFetch(url: string, init: RequestInit): Promise<Response> {
+export async function directFetch(url: string, init: RequestInit & { method: StorageMethod }): Promise<Response> {
   const signal = init.signal;
   signal?.throwIfAborted();
   const worker = new Worker(new URL("./external-transfer.worker.ts", import.meta.url), { type: "module" });
@@ -19,7 +21,7 @@ export async function directFetch(url: string, init: RequestInit): Promise<Respo
         body: init.body,
       });
     });
-    if ("error" in result) throw new Error(result.error);
+    if ("error" in result) throw new StorageError(result.error, init.method);
     return new Response(result.body ?? null, { status: result.status });
   } finally {
     if (onAbort) signal?.removeEventListener("abort", onAbort);

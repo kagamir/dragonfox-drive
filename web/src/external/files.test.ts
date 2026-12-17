@@ -53,7 +53,7 @@ it("cleans all attempted object names when a PUT may have succeeded", async () =
     return response;
   });
   const plaintext = new Uint8Array(FILE_CHUNK_SIZE + 1);
-  await expect(uploadFile(library, new File([plaintext], "notes.md"))).rejects.toThrow("lost response");
+  await expect(uploadFile(library, new File([plaintext], "notes.md"))).rejects.toMatchObject({ code: "cors_network", method: "PUT" });
   expect(objects.size).toBe(0);
 });
 
@@ -124,7 +124,7 @@ it("cleans up every attempted carrier after a lost response", async () => {
     return response;
   });
   await expect(uploadFile({ ...library, config: { ...library.config, decoration } },
-    new File([new Uint8Array(100_000)], "notes.md"))).rejects.toThrow("lost response");
+    new File([new Uint8Array(100_000)], "notes.md"))).rejects.toMatchObject({ code: "cors_network", method: "PUT" });
   expect(objects.size).toBe(0);
 });
 

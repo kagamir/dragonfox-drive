@@ -53,6 +53,24 @@ unlocks the same connections and file list.
 | Client direct | Device ↔ storage provider | For web access, allow the DragonFox web origin in the provider's CORS policy. Respond to OPTIONS preflight requests and allow GET, PUT, DELETE and the request headers Authorization and Content-Type. For S3 also allow x-amz-date and x-amz-content-sha256. |
 | Server relay | Device ↔ DragonFox ↔ storage provider | The DragonFox host needs HTTPS access to the public storage endpoint. The relay receives the WebDAV Basic credentials or a per-request S3 signature. |
 
+Use **Test connection** to check the settings before saving. DragonFox writes a
+small random file named `dfx-test-<random ID>` with the selected file extension,
+reads it back, compares the bytes and deletes it. A failed check identifies the
+operation and the likely cause. If cleanup cannot be confirmed, check the
+reported filename in storage and remove it if present.
+
+New connections and changes to the destination, credentials, transfer mode or
+file format must pass this check before saving. A successful manual test is
+reused while editing the same connection. Renaming a library alone needs no
+storage access. Upgrade the server with the clients to test relay connections.
+
+For **OpenList**, use an existing writable directory such as
+`https://storage.example.com/dav/mount/photos/`. Paths under `/dav/` are
+relative to the OpenList user's base path. Grant WebDAV read, manage, upload
+and delete permissions. Select **Native proxy** for the mount's WebDAV policy
+if downloads redirect. DragonFox does not follow storage redirects. For web
+direct mode, explicitly allow the `Authorization` header in the CORS policy.
+
 The storage provider receives encrypted chunks with generated names. DragonFox
 keeps an encrypted catalog containing the connection settings, filenames and
 file keys. Include the DragonFox database as well as the provider's objects in

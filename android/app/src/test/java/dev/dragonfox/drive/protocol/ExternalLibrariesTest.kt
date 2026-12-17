@@ -1,5 +1,6 @@
 package dev.dragonfox.drive.protocol
 
+import dev.dragonfox.drive.ui.sameConnection
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -21,6 +22,128 @@ class ExternalLibrariesTest {
     private fun libraries(server: MockWebServer, key: String = WireCrypto.b64(master)): ExternalLibraries {
         val session = DriveSession(server.url("/").toString(), "account", "test", key, "dragonfox-token", "refresh")
         return ExternalLibraries(DriveClient(session) {})
+    }
+
+    private val dav = ExternalLibrary("Archive", "https://dav.example/root/", mode = "relay",
+        username = "user", password = "pass")
+
+    private class ProbeRelay : Dispatcher() {
+        @Volatile var bytes = ByteArray(0)
+        var alterRead = false
+        var rejectDelete = false
+        var rejectWrite: String? = null
+
+        override fun dispatch(request: RecordedRequest): MockResponse {
+            fun error(code: String) = MockResponse().setResponseCode(502)
+                .setBody("""{"storage_error":"$code","error":"untrusted detail"}""")
+            if (request.path != "/api/external-libraries/probe/object") return MockResponse().setResponseCode(400)
+            return when (request.method) {
+                "PUT" -> {
+                    rejectWrite?.let { return error(it) }
+                    bytes = request.body.readByteArray()
+                    MockResponse().setResponseCode(204)
+                }
+                "GET" -> {
+                    val result = bytes.copyOf()
+                    if (alterRead) result[0] = result[0].inc()
+                    MockResponse().setBody(Buffer().write(result))
+                }
+                "DELETE" -> if (rejectDelete) error("forbidden") else MockResponse().setResponseCode(204)
+                else -> MockResponse().setResponseCode(405)
+            }
+        }
+    }
+
+    @Test fun probesUnsavedWebDavAndS3WithoutPublishingCatalogEntries() {
+        val s3 = ExternalLibrary("Photos", "https://s3.example", mode = "relay", protocol = "s3",
+            bucket = "bucket", prefix = "A B", accessKey = "key", secretKey = "secret",
+            decoration = DecorationPolicy(carrier = "png"))
+        MockWebServer().use { server ->
+            val relay = ProbeRelay()
+            server.dispatcher = relay
+            val api = libraries(server)
+            for (config in listOf(dav, s3)) {
+                val before = server.requestCount
+                api.testConnection(config)
+                assertEquals(before + 3, server.requestCount)
+                val calls = List(3) { server.takeRequest() }
+                assertEquals(listOf("PUT", "GET", "DELETE"), calls.map { it.method })
+                val target = calls.map { it.getHeader("X-DF-Target")!! }.distinct().single()
+                val auth = calls.map { it.getHeader("X-DF-Authorization")!! }
+                assertTrue(calls.all { it.getHeader("Authorization") == "Bearer dragonfox-token" })
+                if (config == dav) {
+                    assertTrue(target.matches(Regex("https://dav[.]example/root/dfx-test-[a-f0-9]{32}")))
+                    assertTrue(auth.all { it == "Basic dXNlcjpwYXNz" })
+                    assertEquals(32, relay.bytes.size)
+                } else {
+                    assertTrue(target.matches(Regex("https://s3[.]example/bucket/A%20B/dfx-test-[a-f0-9]{32}[.]png")))
+                    assertTrue(auth.all { it.startsWith("AWS4-HMAC-SHA256 Credential=key/") })
+                    assertEquals(3, auth.distinct().size)
+                    assertEquals(Decoration.geometry("png", 65536).size, relay.bytes.size)
+                    assertEquals("PNG", String(relay.bytes, 1, 3, Charsets.US_ASCII))
+                }
+            }
+        }
+    }
+
+    @Test fun probeRejectsCorruptReadsAndReportsAnyLeftoverWithoutMaskingTheFirstError() {
+        for ((corrupt, denied) in listOf(true to false, true to true, false to true)) {
+            MockWebServer().use { server ->
+                server.dispatcher = ProbeRelay().apply { alterRead = corrupt; rejectDelete = denied }
+                val e = assertThrows(ExternalStorageException::class.java) { libraries(server).testConnection(dav) }
+                assertEquals(if (corrupt) "invalid_data" else "forbidden", e.code)
+                assertEquals(if (corrupt) "GET" else "DELETE", e.method)
+                assertEquals(3, server.requestCount)
+                val calls = List(3) { server.takeRequest() }
+                assertEquals("DELETE", calls.last().method)
+                val target = calls.map { it.getHeader("X-DF-Target")!! }.distinct().single()
+                assertEquals(if (denied) target.substringAfterLast('/') else null, e.leftover)
+            }
+        }
+    }
+
+    @Test fun relayErrorsDoNotTriggerSessionRefreshOrCatalogConflictHandling() {
+        for (code in listOf("auth", "path", "timeout", "redirect")) {
+            MockWebServer().use { server ->
+                server.dispatcher = ProbeRelay().apply { rejectWrite = code }
+                val e = assertThrows(ExternalStorageException::class.java) { libraries(server).testConnection(dav) }
+                assertEquals(code, e.code)
+                assertEquals("PUT", e.method)
+                assertFalse(e.toString().contains("untrusted detail"))
+                val calls = List(server.requestCount) { server.takeRequest() }
+                assertTrue(calls.all { it.path == "/api/external-libraries/probe/object" })
+                if (code == "timeout") assertEquals(listOf("PUT", "DELETE"), calls.map { it.method })
+            }
+        }
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(409))
+            val e = assertThrows(StatusException::class.java) { libraries(server).save(dav) }
+            assertEquals(409, e.status)
+        }
+    }
+
+    @Test fun probeCacheIgnoresDisplayNameAndPaddingButTracksRequestChanges() {
+        assertTrue(dav.sameConnection(dav.copy(name = "New", region = "", decoration = DecorationPolicy(shape = true))))
+        assertFalse(dav.sameConnection(dav.copy(mode = "direct")))
+        assertFalse(dav.sameConnection(dav.copy(password = "changed")))
+        assertFalse(dav.sameConnection(dav.copy(decoration = DecorationPolicy(carrier = "png"))))
+        val s3 = dav.copy(protocol = "s3", prefix = "photos")
+        assertFalse(s3.sameConnection(s3.copy(prefix = "other")))
+        assertFalse(s3.sameConnection(s3.copy(secretKey = "changed")))
+    }
+
+    @Test fun deleteDistinguishesMissingLibrariesFromMissingObjects() {
+        MockWebServer().use { server ->
+            val session = DriveSession(server.url("/").toString(), "account", "test", WireCrypto.b64(master), "token", "refresh")
+            val transport = ExternalTransport(DriveClient(session) {})
+            fun delete(code: String) {
+                server.enqueue(MockResponse().setResponseCode(404).setBody("""{"storage_error":"$code"}"""))
+                transport.transfer(dav, "DELETE", "1".repeat(32), 0)
+            }
+            delete("missing")
+            val error = assertThrows(ExternalStorageException::class.java) { delete("library_missing") }
+            assertEquals("library_missing", error.code)
+        }
     }
 
     @Test fun opensSharedWebCryptoFixtureAndRejectsCatalogSubstitution() {
@@ -110,7 +233,9 @@ class ExternalLibrariesTest {
             val file = files.single()
             val catalogBytes = WireCrypto.unb64(row!!.getString("ciphertext")).size
             external.download(library, file, ByteArrayOutputStream())
-            assertThrows(StatusException::class.java) { external.delete(library, file) }
+            val failure = assertThrows(ExternalStorageException::class.java) { external.delete(library, file) }
+            assertEquals("relay", failure.code)
+            assertEquals("DELETE", failure.method)
             val pending = external.snapshot().values.single().single()
             assertTrue(pending.deleting)
             assertTrue(WireCrypto.unb64(row!!.getString("ciphertext")).size <= catalogBytes)

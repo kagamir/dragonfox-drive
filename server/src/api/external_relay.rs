@@ -13,7 +13,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
-    Router,
+    Json, Router,
 };
 use futures::TryStreamExt;
 use http_body_util::{BodyExt, Limited};
@@ -26,6 +26,7 @@ use url::{Host, Url};
 use crate::{auth::AuthUser, error::ApiError, state::AppState};
 
 const MAX_OBJECT: usize = 4 * 1024 * 1024 + 16;
+const MAX_PROBE: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub fn routes() -> Router<AppState> {
@@ -81,13 +82,20 @@ fn public_ip(addr: IpAddr) -> bool {
 
 struct PublicDns;
 
+#[derive(Debug, thiserror::Error)]
+#[error("unsupported storage address")]
+struct BlockedAddress;
+
 impl Resolve for PublicDns {
     fn resolve(&self, name: Name) -> Resolving {
         Box::pin(async move {
             let addrs: Vec<SocketAddr> =
                 tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
-            if addrs.is_empty() || addrs.iter().any(|addr| !public_ip(addr.ip())) {
-                return Err(io::Error::other("unsupported storage address").into());
+            if addrs.iter().any(|addr| !public_ip(addr.ip())) {
+                return Err(BlockedAddress.into());
+            }
+            if addrs.is_empty() {
+                return Err(io::Error::other("storage address not found").into());
             }
             // Hyper connects to these exact addresses; no second DNS lookup.
             Ok(Box::new(addrs.into_iter()) as Addrs)
@@ -122,6 +130,16 @@ fn object_type(name: &str) -> Option<(&str, &'static str)> {
     }
 }
 
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|c| matches!(c, b'a'..=b'f' | b'0'..=b'9'))
+}
+
+fn valid_probe_name(name: &str) -> bool {
+    object_type(name)
+        .and_then(|(stem, _)| stem.strip_prefix("dfx-test-"))
+        .is_some_and(valid_id)
+}
+
 fn valid_object_name(name: &str) -> bool {
     let Some((name, _)) = object_type(name) else {
         return false;
@@ -129,20 +147,17 @@ fn valid_object_name(name: &str) -> bool {
     let Some((file_id, index)) = name.strip_prefix("dfx-").and_then(|s| s.split_once('-')) else {
         return false;
     };
-    file_id.len() == 32
-        && file_id
-            .bytes()
-            .all(|c| matches!(c, b'a'..=b'f' | b'0'..=b'9'))
+    valid_id(file_id)
         && (index == "0" || !index.starts_with('0'))
         && index.bytes().all(|c| c.is_ascii_digit())
         && index.parse::<u32>().is_ok()
 }
 
-fn valid_storage_path(url: &Url) -> bool {
+fn valid_storage_path(url: &Url, valid_name: fn(&str) -> bool) -> bool {
     let Some(mut parts) = url.path_segments() else {
         return false;
     };
-    if !parts.next_back().is_some_and(valid_object_name) {
+    if !parts.next_back().is_some_and(valid_name) {
         return false;
     }
     parts.all(|part| {
@@ -156,7 +171,7 @@ fn valid_storage_path(url: &Url) -> bool {
     })
 }
 
-fn target_url(headers: &HeaderMap) -> Result<Url, ApiError> {
+fn target_url(headers: &HeaderMap, valid_name: fn(&str) -> bool) -> Result<Url, ApiError> {
     let invalid = || ApiError::BadRequest("expected an HTTPS storage object URL".into());
     let target = headers
         .get("x-df-target")
@@ -169,7 +184,7 @@ fn target_url(headers: &HeaderMap) -> Result<Url, ApiError> {
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || !valid_storage_path(&url)
+        || !valid_storage_path(&url, valid_name)
     {
         return Err(invalid());
     }
@@ -208,9 +223,44 @@ fn storage_headers(input: &HeaderMap) -> Result<HeaderMap, ApiError> {
     Ok(output)
 }
 
-fn upstream_error() -> Response {
-    // Never return storage-origin response headers, error documents or URLs.
-    (StatusCode::BAD_GATEWAY, "External storage request failed").into_response()
+// Only expose a fixed set of diagnoses. In particular an upstream 401 must
+// never trigger a DragonFox token refresh, or a 409 a catalog write retry.
+fn storage_error(status: StatusCode, code: &'static str) -> Response {
+    let body = serde_json::json!({
+        "error": "External storage request failed",
+        "storage_error": code,
+    });
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+fn provider_error(method: &Method, status: StatusCode) -> Response {
+    let code = match status.as_u16() {
+        300..=399 => "redirect",
+        401 => "auth",
+        403 => "forbidden",
+        404 if *method != Method::PUT => return storage_error(StatusCode::NOT_FOUND, "missing"),
+        404 | 409 => "path",
+        405 | 501 => "unsupported",
+        408 | 504 => "timeout",
+        413 => "too_large",
+        423 => "locked",
+        429 => "rate_limited",
+        507 => "quota",
+        _ => "provider",
+    };
+    storage_error(StatusCode::BAD_GATEWAY, code)
+}
+
+fn transport_error(err: &reqwest::Error) -> Response {
+    let cause: &(dyn std::error::Error + 'static) = err;
+    let code = if err.is_timeout() {
+        "timeout"
+    } else if std::iter::successors(Some(cause), |e| e.source()).any(|e| e.is::<BlockedAddress>()) {
+        "target"
+    } else {
+        "network"
+    };
+    storage_error(StatusCode::BAD_GATEWAY, code)
 }
 
 async fn relay(
@@ -223,25 +273,42 @@ async fn relay(
     if !matches!(method, Method::GET | Method::PUT | Method::DELETE) {
         return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
     }
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM external_libraries \
-         WHERE user_id = ? AND id = ? AND ciphertext IS NOT NULL)",
-    )
-    .bind(&user.user_id)
-    .bind(&id)
-    .fetch_one(&state.db)
-    .await?;
-    if !exists {
-        return Err(ApiError::NotFound);
+    // Catalog IDs must be UUIDs. The reserved 'probe' path supports drafts and
+    // cannot access real chunks, even if a client supplies a known chunk URL.
+    let probe = id == "probe";
+    if !probe {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM external_libraries \
+             WHERE user_id = ? AND id = ? AND ciphertext IS NOT NULL)",
+        )
+        .bind(&user.user_id)
+        .bind(&id)
+        .fetch_one(&state.db)
+        .await?;
+        if !exists {
+            return Ok(storage_error(StatusCode::NOT_FOUND, "library_missing"));
+        }
     }
-
-    let url = target_url(request.headers())?;
-    let Ok(client) = CLIENT.as_ref() else {
-        return Ok(upstream_error());
+    let valid_name = if probe {
+        valid_probe_name
+    } else {
+        valid_object_name
     };
-    let max = MAX_OBJECT
-        .min(usize::try_from(state.settings.limits.max_chunk_bytes).unwrap_or(usize::MAX));
-    forward(client, url, request, max).await
+    let Ok(url) = target_url(request.headers(), valid_name) else {
+        return Ok(storage_error(StatusCode::BAD_REQUEST, "target"));
+    };
+    let Ok(client) = CLIENT.as_ref() else {
+        return Ok(storage_error(StatusCode::BAD_GATEWAY, "network"));
+    };
+    let limit = if probe { MAX_PROBE } else { MAX_OBJECT };
+    let max =
+        limit.min(usize::try_from(state.settings.limits.max_chunk_bytes).unwrap_or(usize::MAX));
+    match forward(client, url, request, max, limit).await {
+        Err(ApiError::PayloadTooLarge) => {
+            Ok(storage_error(StatusCode::PAYLOAD_TOO_LARGE, "too_large"))
+        }
+        other => other,
+    }
 }
 
 async fn forward(
@@ -249,6 +316,7 @@ async fn forward(
     url: Url,
     request: Request,
     max: usize,
+    read_limit: usize,
 ) -> Result<Response, ApiError> {
     let method = request.method().clone();
     let mime = url
@@ -292,31 +360,31 @@ async fn forward(
             upstream = upstream.body(bytes);
         }
     }
-    let Ok(remote) = upstream.send().await else {
-        return Ok(upstream_error());
+    let remote = match upstream.send().await {
+        Ok(response) => response,
+        Err(e) => return Ok(transport_error(&e)),
     };
-    if remote.status() == StatusCode::NOT_FOUND {
-        return Err(ApiError::NotFound);
-    }
     if method != Method::GET {
         return Ok(match remote.status() {
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
                 StatusCode::NO_CONTENT.into_response()
             }
-            _ => upstream_error(),
+            status => provider_error(&method, status),
         });
     }
-    if remote.status() != StatusCode::OK
-        || remote
-            .content_length()
-            .is_some_and(|n| n > MAX_OBJECT as u64)
+    if remote.status() != StatusCode::OK {
+        return Ok(provider_error(&method, remote.status()));
+    }
+    if remote
+        .content_length()
+        .is_some_and(|n| n > read_limit as u64)
     {
-        return Ok(upstream_error());
+        return Ok(storage_error(StatusCode::BAD_GATEWAY, "invalid_data"));
     }
     let data = remote
         .bytes_stream()
         .map_err(|_| io::Error::other("storage transfer interrupted"));
-    let mut response = Response::new(Body::new(Limited::new(Body::from_stream(data), MAX_OBJECT)));
+    let mut response = Response::new(Body::new(Limited::new(Body::from_stream(data), read_limit)));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
@@ -330,6 +398,130 @@ async fn forward(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn assert_storage_error(response: Response, code: &str) {
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = to_bytes(response.into_body(), 512).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"error":"External storage request failed", "storage_error":code})
+        );
+    }
+
+    #[tokio::test]
+    async fn isolates_provider_status_from_catalog_and_session_errors() {
+        for (status, code) in [
+            (302, "redirect"),
+            (401, "auth"),
+            (403, "forbidden"),
+            (404, "path"),
+            (405, "unsupported"),
+            (408, "timeout"),
+            (409, "path"),
+            (413, "too_large"),
+            (423, "locked"),
+            (429, "rate_limited"),
+            (500, "provider"),
+            (504, "timeout"),
+            (507, "quota"),
+        ] {
+            let response = provider_error(&Method::PUT, StatusCode::from_u16(status).unwrap());
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert_storage_error(response, code).await;
+        }
+        let response = provider_error(&Method::DELETE, StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_storage_error(response, "missing").await;
+    }
+
+    #[tokio::test]
+    async fn probe_requires_a_session_and_does_not_bypass_catalog_lookup_for_chunks() {
+        use tower::ServiceExt;
+
+        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        crate::db::migrate(&pool).await.unwrap();
+        let state = AppState::new(Arc::new(crate::config::Settings::default()), pool);
+        let response = routes()
+            .with_state(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/external-libraries/probe/object")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let missing = relay(
+            State(state),
+            AuthUser {
+                user_id: "alice".into(),
+                device_id: "test".into(),
+            },
+            Path(uuid::Uuid::new_v4().to_string()),
+            Request::new(Body::empty()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_storage_error(missing, "library_missing").await;
+    }
+
+    #[tokio::test]
+    async fn draft_probes_are_isolated_and_limited_before_dialing() {
+        let id = "a0123456789bcdef0123456789abcdef";
+        let name = format!("dfx-test-{id}");
+        for ext in ["", ".bmp", ".png", ".avi", ".pdf"] {
+            assert!(valid_probe_name(&format!("{name}{ext}")));
+            assert!(!valid_object_name(&format!("{name}{ext}")));
+        }
+        for invalid in [
+            format!("dfx-{id}-0"),
+            format!("{name}-0"),
+            format!("{name}.jpg"),
+            format!("{name}.png.exe"),
+            format!("{name}0"),
+            name.to_uppercase(),
+        ] {
+            assert!(!valid_probe_name(&invalid));
+        }
+        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        let state = AppState::new(Arc::new(crate::config::Settings::default()), pool);
+        let attempt = |url: String| {
+            let request = Request::builder()
+                .method(Method::PUT)
+                .header("x-df-target", url)
+                .header(header::CONTENT_LENGTH, MAX_PROBE + 1)
+                .body(Body::empty())
+                .unwrap();
+            relay(
+                State(state.clone()),
+                AuthUser {
+                    user_id: "alice".into(),
+                    device_id: "test".into(),
+                },
+                Path("probe".into()),
+                request,
+            )
+        };
+        for url in [
+            format!("https://storage.example/dfx-{id}-0"),
+            format!("https://127.0.0.1/{name}"),
+            format!("http://storage.example/{name}"),
+            format!("https://storage.example/{name}?query"),
+        ] {
+            let rejected = attempt(url).await.unwrap();
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+            assert_storage_error(rejected, "target").await;
+        }
+        let oversized = attempt(format!("https://storage.example/dav/{name}.png"))
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_storage_error(oversized, "too_large").await;
+    }
 
     #[test]
     fn private_and_transition_addresses_are_excluded() {
@@ -379,7 +571,7 @@ mod tests {
         let parse = |s: String| {
             let mut headers = HeaderMap::new();
             headers.insert("x-df-target", HeaderValue::from_str(&s).unwrap());
-            target_url(&headers)
+            target_url(&headers, valid_object_name)
         };
         assert!(parse(format!("https://storage.example:8443/collection/{name}")).is_ok());
         for s in [
@@ -470,7 +662,7 @@ mod tests {
             .header(header::CONTENT_TYPE, "text/html")
             .body(Body::from(cipher.clone()))
             .unwrap();
-        let result = forward(&client, url("object.pdf"), document, MAX_OBJECT)
+        let result = forward(&client, url("object.pdf"), document, MAX_OBJECT, MAX_OBJECT)
             .await
             .unwrap();
         assert_eq!(result.status(), StatusCode::NO_CONTENT);
@@ -488,12 +680,13 @@ mod tests {
                 url("object"),
                 put.body(Body::from(cipher.clone())).unwrap(),
                 MAX_OBJECT,
+                MAX_OBJECT,
             )
             .await
             .unwrap();
             assert_eq!(result.status(), StatusCode::NO_CONTENT);
         }
-        let get = forward(&client, url("object"), empty(), MAX_OBJECT)
+        let get = forward(&client, url("object"), empty(), MAX_OBJECT, MAX_OBJECT)
             .await
             .unwrap();
         assert_eq!(get.status(), StatusCode::OK);
@@ -514,26 +707,36 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(
-            forward(&client, url("object"), delete, MAX_OBJECT)
+            forward(&client, url("object"), delete, MAX_OBJECT, MAX_OBJECT)
                 .await
                 .unwrap()
                 .status(),
             StatusCode::NO_CONTENT
         );
-        for path in ["credentials", "redirect"] {
+        for (path, code) in [
+            ("credentials", "auth"),
+            ("redirect", "redirect"),
+            ("missing", "missing"),
+        ] {
+            let res = forward(&client, url(path), empty(), MAX_OBJECT, MAX_OBJECT)
+                .await
+                .unwrap();
             assert_eq!(
-                forward(&client, url(path), empty(), MAX_OBJECT)
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::BAD_GATEWAY
+                res.status(),
+                if path == "missing" {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::BAD_GATEWAY
+                }
             );
+            assert!(!res.headers().contains_key(header::LOCATION));
+            assert_storage_error(res, code).await;
         }
-        assert!(matches!(
-            forward(&client, url("missing"), empty(), MAX_OBJECT).await,
-            Err(ApiError::NotFound)
-        ));
-        let large = forward(&client, url("large"), empty(), MAX_OBJECT)
+        let oversized = forward(&client, url("object"), empty(), MAX_OBJECT, 32)
+            .await
+            .unwrap();
+        assert_storage_error(oversized, "invalid_data").await;
+        let large = forward(&client, url("large"), empty(), MAX_OBJECT, MAX_OBJECT)
             .await
             .unwrap();
         assert!(to_bytes(large.into_body(), MAX_OBJECT + 16).await.is_err());

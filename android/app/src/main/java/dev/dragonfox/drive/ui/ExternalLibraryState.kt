@@ -12,6 +12,7 @@ import dev.dragonfox.drive.protocol.DriveClient
 import dev.dragonfox.drive.protocol.ExternalFile
 import dev.dragonfox.drive.protocol.ExternalLibraries
 import dev.dragonfox.drive.protocol.ExternalLibrary
+import dev.dragonfox.drive.protocol.ExternalStorageException
 import dev.dragonfox.drive.protocol.StatusException
 import dev.dragonfox.drive.transfer.SafDocuments
 import dev.dragonfox.drive.transfer.forEachBlock
@@ -29,6 +30,46 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.nio.channels.Channels
+
+// The library name, folder tree and padding settings do not affect the storage request.
+internal fun ExternalLibrary.sameConnection(other: ExternalLibrary?): Boolean {
+    if (other == null || id != other.id || protocol != other.protocol || mode != other.mode ||
+        endpoint != other.endpoint || (decoration?.carrier ?: "raw") != (other.decoration?.carrier ?: "raw")) return false
+    return if (protocol == "s3") bucket == other.bucket && prefix == other.prefix && region == other.region &&
+        accessKey == other.accessKey && secretKey == other.secretKey
+    else username == other.username && password == other.password
+}
+
+private fun Context.storageMessage(e: ExternalStorageException): String {
+    val detail = when (e.code) {
+        "auth" -> R.string.ext_auth_error
+        "forbidden" -> R.string.ext_forbidden_error
+        "path" -> R.string.ext_path_error
+        "library_missing" -> R.string.ext_library_missing_error
+        "missing" -> R.string.ext_missing_error
+        "redirect" -> R.string.ext_redirect_error
+        "timeout" -> R.string.ext_timeout_error
+        "network" -> R.string.ext_network_error
+        "tls" -> R.string.ext_tls_error
+        "too_large" -> R.string.ext_too_large_error
+        "quota" -> R.string.ext_quota_error
+        "rate_limited" -> R.string.ext_rate_limited_error
+        "unsupported" -> R.string.ext_unsupported_error
+        "locked" -> R.string.ext_locked_error
+        "target" -> R.string.ext_target_error
+        "invalid_data" -> R.string.ext_invalid_data_error
+        "relay" -> R.string.ext_relay_error
+        "config" -> return getString(R.string.ext_config_error)
+        else -> R.string.ext_provider_error
+    }
+    val stage = when (e.method) {
+        "PUT" -> R.string.ext_put_error
+        "GET" -> R.string.ext_get_error
+        else -> R.string.ext_delete_error
+    }
+    val message = getString(stage, getString(detail))
+    return e.leftover?.let { message + "\n" + getString(R.string.ext_test_leftover, it) } ?: message
+}
 
 /** Kept in the signed-in account's ViewModel so rotations cannot repeat an upload or save. */
 internal class ExternalLibraryState(
@@ -50,6 +91,11 @@ internal class ExternalLibraryState(
         private set
     var error by mutableStateOf<String?>(null)
         private set
+    var tested by mutableStateOf<ExternalLibrary?>(null)
+        private set
+    var testing by mutableStateOf(false)
+        private set
+    private var testFailed = false
     var conflictingEdit by mutableStateOf(false)
         private set
     var busy by mutableStateOf(false)
@@ -61,10 +107,19 @@ internal class ExternalLibraryState(
     fun edit(config: ExternalLibrary = ExternalLibrary(name = "", endpoint = "", protocol = "webdav", mode = "direct")) {
         error = null
         conflictingEdit = false
+        tested = null
+        testFailed = false
         draft = config
     }
 
-    fun update(config: ExternalLibrary) { draft = config }
+    fun update(config: ExternalLibrary) {
+        error = null
+        if (!config.sameConnection(draft)) {
+            tested = null
+            testFailed = false
+        }
+        draft = config
+    }
     fun report(message: String) { error = message }
 
     private fun run(grants: Intent? = null, operation: suspend () -> Unit) {
@@ -85,7 +140,13 @@ internal class ExternalLibraryState(
             } catch (e: Exception) {
                 if (e is StatusException && e.status == 401) expired()
                 if (e is StatusException && e.status == 409 && draft != null) conflictingEdit = true
-                error = e.localizedMessage ?: app.getString(R.string.df_request_failed)
+                error = when {
+                    e is ExternalStorageException -> app.storageMessage(e)
+                    e is StatusException && e.status == 409 -> app.getString(R.string.ext_catalog_conflict)
+                    e is StatusException && e.status == 413 -> app.getString(R.string.ext_catalog_full)
+                    e is javax.crypto.AEADBadTagException -> app.getString(R.string.ext_invalid_data_error)
+                    else -> e.localizedMessage ?: app.getString(R.string.df_request_failed)
+                }
             } finally {
                 lease?.close()
                 transferring = false
@@ -110,6 +171,8 @@ internal class ExternalLibraryState(
     fun reloadDraft() = run {
         val id = draft?.id
         reload()
+        tested = null
+        testFailed = false
         draft = libraries.firstOrNull { it.id == id }
         conflictingEdit = false
     }
@@ -143,6 +206,7 @@ internal class ExternalLibraryState(
         error = null
         when {
             draft != null -> {
+                tested = null
                 draft = null
                 refresh()
             }
@@ -159,8 +223,25 @@ internal class ExternalLibraryState(
         }
     }
 
+    private suspend fun checkConnection(config: ExternalLibrary) {
+        tested = null
+        testing = true
+        try {
+            withContext(Dispatchers.IO) { api.testConnection(config) }
+            tested = config
+        } finally {
+            testFailed = tested == null
+            testing = false
+        }
+    }
+
+    fun test(config: ExternalLibrary) = run { checkConnection(config) }
+
     fun save(config: ExternalLibrary) = run {
+        val saved = libraries.find { it.id == config.id }
+        if (testFailed || (!config.sameConnection(tested) && !config.sameConnection(saved))) checkConnection(config)
         withContext(Dispatchers.IO) { api.save(config) }
+        tested = null
         draft = null
         reload()
     }

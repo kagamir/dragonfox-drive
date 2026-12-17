@@ -602,6 +602,7 @@ ciphertexts use standard padded Base64.
 | PUT | `/api/external-libraries/:id` | `{expected_revision,nonce,ciphertext}` | `{revision}` |
 | DELETE | `/api/external-libraries/:id?revision=N` | — | 204 |
 | GET / PUT / DELETE | `/api/external-libraries/:id/object` | Relay headers, with binary ciphertext on PUT | Binary ciphertext on GET, 204 on successful PUT or DELETE |
+| GET / PUT / DELETE | `/api/external-libraries/probe/object` | Same relay headers, with temporary test data on PUT | Test data on GET, 204 on successful PUT or DELETE |
 
 Use expected revision 0 to create a library. Each successful write advances
 its revision. A stale write or removal returns 409. Removed library IDs
@@ -612,14 +613,45 @@ account. Clients allow disconnecting an empty library.
 The relay takes an HTTPS object URL in `X-DF-Target` and the provider's Basic
 or SigV4 header in `X-DF-Authorization`. For S3 it also forwards
 `x-amz-date` and `x-amz-content-sha256`. It connects to a validated public
-address and rejects redirects. Missing upstream objects return 404. Other
-upstream failures return 502. A 401 from DragonFox concerns the device
-session. Direct mode sends provider headers straight to the configured endpoint.
+address and rejects redirects. Direct mode sends provider headers straight to
+the configured endpoint.
 
-The final URL component must be `dfx-<id>-<index>` with an optional lowercase
+For saved libraries the final URL component must be `dfx-<id>-<index>` with an optional lowercase
 `.png`, `.bmp`, `.avi` or `.pdf` suffix. The ID is 32 lowercase hex digits and the
 physical index is a canonical unsigned 32-bit decimal. The relay derives the
 upstream PUT content type from the suffix. Download responses to the app
 remain `application/octet-stream`. Both transfer modes use the same
 [encrypted catalog and object layout](storage-decoration.md). External settings
 and logical folder edits use the existing revision-checked catalog PUT.
+
+### Connection tests
+
+The reserved `probe` route requires the same device authentication and
+destination checks. It works before a catalog exists and never creates one.
+Only `dfx-test-<id>` names with a fresh 32-digit lowercase hexadecimal ID and
+the same optional extensions are accepted. Probe and chunk names are mutually
+exclusive. Probe uploads and downloads are limited to 64 KiB. The configured
+upload limit still applies.
+
+Clients use the selected transport to PUT a random sample, GET and compare
+the exact bytes, then DELETE the temporary object. Clients attempt cleanup
+even after a failed read or an inconclusive upload. They report the probe name
+if deletion cannot be confirmed. A missing object on DELETE is idempotent.
+
+### Relay errors
+
+The relay returns a fixed `error` message and a machine-readable `storage_error`
+for the following failures. Upstream response bodies and credentials are omitted.
+
+| Status | `storage_error` | Meaning |
+| --- | --- | --- |
+| 400 | `target` | Invalid or disallowed target URL |
+| 404 | `library_missing` | The saved library is absent or unavailable to this user |
+| 404 | `missing` | Upstream GET or DELETE returned 404 |
+| 413 | `too_large` | Relay upload limit exceeded |
+| 502 | `auth`, `forbidden`, `path` | Storage returned 401, 403, or a path error (409 or PUT 404) |
+| 502 | `redirect`, `unsupported`, `locked`, `rate_limited`, `quota`, `too_large` | Storage redirected, rejected the method, locked the object, throttled the client, ran out of space or rejected the size |
+| 502 | `target`, `network`, `timeout`, `invalid_data`, `provider` | Blocked DNS result, connection failure, timeout, invalid response size or other provider error |
+
+A 401 from DragonFox concerns the device session. A 409 on a catalog write
+concerns its revision. Neither status is used for an upstream storage failure.

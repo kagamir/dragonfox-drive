@@ -156,6 +156,8 @@ class ExternalLibraries(private val client: DriveClient) {
         if (expected.revision != actual.revision) throw StatusException(409, "外部库已变更，请刷新后重试")
     }
 
+    fun testConnection(library: ExternalLibrary) = transport.testConnection(library)
+
     fun save(library: ExternalLibrary) {
         val previous = if (library.revision == 0L) null else catalog(library.id)
         if (previous != null) {
