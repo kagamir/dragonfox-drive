@@ -18,23 +18,17 @@ env:
   BINARY_NAME: dragonfox-drive
 
 jobs:
-  build:
+  # The image can ship as soon as both of these release archives are ready.
+  build-image-binaries:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-pc-windows-msvc,         os: windows-latest, archive: zip, use_zig: false }
-          - { target: aarch64-pc-windows-msvc,        os: windows-latest, archive: zip, use_zig: false }
-          - { target: i686-pc-windows-msvc,           os: windows-latest, archive: zip, use_zig: false }
           - { target: x86_64-unknown-linux-musl,      os: ubuntu-latest,  archive: tar, use_zig: true  }
-          - { target: i686-unknown-linux-musl,        os: ubuntu-latest,  archive: tar, use_zig: true  }
           - { target: aarch64-unknown-linux-musl,     os: ubuntu-latest,  archive: tar, use_zig: true  }
-          - { target: armv7-unknown-linux-musleabihf, os: ubuntu-latest,  archive: tar, use_zig: true  }
-          - { target: x86_64-apple-darwin,            os: macos-latest,   archive: tar, use_zig: false }
-          - { target: aarch64-apple-darwin,           os: macos-latest,   archive: tar, use_zig: false }
-    steps:
+    steps: &build-steps
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
@@ -121,6 +115,30 @@ jobs:
           path: ${{ env.BINARY_NAME }}-*-${{ matrix.target }}.*
           if-no-files-found: error
 
+  docker:
+    name: Publish Docker image
+    needs: build-image-binaries
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-release.yml
+
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc,         os: windows-latest, archive: zip, use_zig: false }
+          - { target: aarch64-pc-windows-msvc,        os: windows-latest, archive: zip, use_zig: false }
+          - { target: i686-pc-windows-msvc,           os: windows-latest, archive: zip, use_zig: false }
+          - { target: i686-unknown-linux-musl,        os: ubuntu-latest,  archive: tar, use_zig: true  }
+          - { target: armv7-unknown-linux-musleabihf, os: ubuntu-latest,  archive: tar, use_zig: true  }
+          - { target: x86_64-apple-darwin,            os: macos-latest,   archive: tar, use_zig: false }
+          - { target: aarch64-apple-darwin,           os: macos-latest,   archive: tar, use_zig: false }
+    steps: *build-steps
+
   android:
     name: Build signed Android APK
     permissions:
@@ -134,7 +152,7 @@ jobs:
 
   release:
     name: Publish release
-    needs: [build, android]
+    needs: [build-image-binaries, build, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -143,9 +161,10 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
 
-      - name: Download all artifacts
+      - name: Download release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
+          pattern: '!*.dockerbuild'
           path: artifacts
           merge-multiple: true
 
@@ -153,7 +172,7 @@ jobs:
         working-directory: artifacts
         run: |
           test -s "DragonFox-Drive-${GITHUB_REF_NAME}.apk"
-          sha256sum * > ../SHA256SUMS
+          sha256sum -- * > ../SHA256SUMS
 
       - name: Extract frontend build hash
         run: |

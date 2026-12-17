@@ -16,7 +16,6 @@ RUN apk add --no-cache musl-dev pkgconfig openssl-dev gcc
 
 WORKDIR /server
 COPY server/Cargo.toml server/Cargo.lock* ./
-COPY server/config.toml ./
 COPY server/migrations ./migrations
 COPY server/src ./src
 
@@ -26,15 +25,14 @@ COPY --from=web-builder /web/dist ./../web/dist
 ENV CARGO_TERM_COLOR=always
 RUN cargo build --release --bin dragonfox-drive
 
-# ===== Stage 3: runtime =====
-FROM alpine:3.20
+# Shared runtime for local builds and published images.
+FROM alpine:3.20 AS runtime
 
 RUN apk add --no-cache ca-certificates libc6-compat
 
 WORKDIR /app
 
-COPY --from=server-builder /server/target/release/dragonfox-drive /app/dragonfox-drive
-COPY --from=server-builder /server/config.toml /app/config.toml
+COPY server/config.toml /app/config.toml
 
 # Data dir mounted as a volume.
 RUN mkdir -p /app/data
@@ -49,3 +47,12 @@ ENV DRAGONFOX__STORAGE__DATA_DIR=/app/data
 ENV DRAGONFOX__DATABASE__URL=sqlite:///app/data/dragonfox.db?mode=rwc
 
 ENTRYPOINT ["/app/dragonfox-drive"]
+
+# CI selects this target so BuildKit skips both compiler stages.
+FROM runtime AS release
+ARG TARGETARCH
+COPY --chmod=755 binaries/${TARGETARCH}/dragonfox-drive /app/dragonfox-drive
+
+# Keep the source build as the default for docker build and Compose.
+FROM runtime AS local
+COPY --from=server-builder /server/target/release/dragonfox-drive /app/dragonfox-drive
