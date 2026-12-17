@@ -1,0 +1,18 @@
+{
+  "masterKey": "Hi6ruPv4nzOVQ0XqaFYbjkbXI1iYGs/f4ZAz85ooEns=",
+  "row": {
+    "id": "f7f891f7-1d58-4753-a3b7-289624ab3b5f",
+    "revision": 1,
+    "nonce": "a9ILLS4MCGntEz0L",
+    "ciphertext": "vQdsN3owi8Y5dAkqN3T1OETjhEXm6jfjMjQDeLjZfBxWB6u6XTBagNH2+0DLBUr6pS2DHVOjxOTfTj26DbxVORMVQXUIV1/zA5l/WAHvmyCCoHNpfkAfDcjE04kHDCbAPmK2Wrf/jbXSSW/Eoy2GkR++Ap8Yk575+NyK9FQzojcYlDEInDqFBR/qHnUYvMjYTE7FUrq6AJERy6LuDgI83cJvCMs/Y+Q/OhHN8Ny1QAWbUUF9PM9YkvlCPpffIc3Rlv3vIc+zQSIGrC+C5u/Xbgb9q91/lrT8U2eN18azZYQeOHdtmHXlX4jX1jGoQpPA6hvJeI7AIIBoUZYBgUYX6h2t3x9msjLwTnSVqPABTW53KfjFrj6mEsTtKtIsftLq4TXACF1IJdtHnZe5FtVEN/Ua9AKrJcysP/g8eziJN0H2pPRLXfo6GH6Vb+aw4v0ZjAqHISQINsqseQnUdORTiA5JnYZtyyKDuOzlJtfIlnSzwNgmn1ZaUDpIKLo8XUwrzD5h4CdYasZ9n+lO2Q5hjWj4UnnRLi/X/l8EMtmxuwU+Hq21xX+ywyactH6P2y0ANCXD5UFaKTmUWLHtrajLArujup13H3qelqVkzOiVyT6J9GwN5yjMfSOB+dqmuKXHpJrZmmknc5brytmOv8vPmog2WCUBXSxm29Fkgtg5oR9OTU39tDn1DM2XVqjTPUf4d7yiKiNnwF3s+Zvanm0Ntv0DQrEfYpIwgpfn8AgzuBobDad6iGMznwNwBvr5Q/riZ6kGy8NOmxRSke4TzRh4HLOp7TaBaOHoeYaCPbPHP0zzzig2eHusg6GhmWYzMGRA3mxO1AlWTKFhzO/aCRJEUodx4zYtr9/N5yspFZFyC83gqjTGK1tclZsT1Z+ivls95oTITTH77CQ45E83NeEI0TPzT0TCVlLVhYmlwNTKmYJMJ5sutDdPtX3Ob9chHf/M9wzIy59lK2GK4zNSLzr+Aqymk1TEcrR6saCOCA=="
+  },
+  "fileId": "b7e7a491972b56f7e9edbc92ea98d59c",
+  "name": "旅行.txt",
+  "parentId": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+  "carrier": "avi",
+  "target": 65536,
+  "plain": "S3lvdG8g4oCiIDIwMjYK5bWQ5bGxCg==",
+  "chunk": "A1GwT5wR8JYaAW4uluzv2GeltK1200I9ZG0frm/gh9nA5/OPmrg=",
+  "mediaSize": 65320,
+  "firstPixels": "A1GwT5wR8JYaAW4uluzv2GeltK1200I9ZG0frm/gh9nA5/OPmrg="
+}

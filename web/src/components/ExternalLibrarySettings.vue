@@ -8,7 +8,7 @@ import { useToast } from "@/composables/useToast";
 import { useExternalLibraries } from "@/composables/useExternalLibraries";
 import { removeLibrary, type ExternalConfig, type ExternalLibrary } from "@/external/catalog";
 import { testConnection, validateConfig, validateConnection } from "@/external/transport";
-import { defaultPolicy, validatePolicy } from "@/storage/decoration";
+import { defaultPolicy, hasValidSizes, isRangeTooNarrow } from "@/storage/decoration";
 import DecorationControls from "./DecorationControls.vue";
 import DfButton from "@/components/ui/DfButton.vue";
 import DfCard from "@/components/ui/DfCard.vue";
@@ -21,6 +21,7 @@ const { libraries, loading, loadError, unreadable, refresh, save, explain } = us
 const initial = shallowRef<ExternalLibrary>();
 const form = ref<ExternalConfig>();
 const decoration = ref(defaultPolicy());
+const valid = computed(() => hasValidSizes(decoration.value) && !isRangeTooNarrow(decoration.value));
 const error = ref("");
 const action = ref<"testing" | "saving" | "removing">();
 const busy = computed(() => !!action.value);
@@ -35,7 +36,7 @@ const targetLocked = computed(() => hasEntries(initial.value));
 
 function edit(library?: ExternalLibrary) {
   initial.value = library;
-  decoration.value = { ...(library?.config.decoration ?? defaultPolicy()) };
+  decoration.value = { ...defaultPolicy(), ...library?.config.decoration };
   form.value = library ? { ...library.config } : {
     name: "", protocol: "webdav", mode: "direct", endpoint: "", region: "us-east-1",
   };
@@ -85,13 +86,7 @@ watch(configDraft, (next, previous) => {
 
 async function submit(saveAfterTest: boolean) {
   const config = configDraft.value;
-  if (busy.value || !config) return;
-  try {
-    validatePolicy(decoration.value);
-  } catch {
-    error.value = t("decoration.invalid");
-    return;
-  }
+  if (busy.value || !config || !valid.value) return;
   try {
     if (saveAfterTest) validateConfig(config);
     else validateConnection(config);
@@ -222,13 +217,13 @@ async function disconnect(library: ExternalLibrary) {
           {{ t(action === "testing" ? "external.testing" : result === "passed" ? "external.testPassed" : "external.testHint") }}
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <DfButton variant="ghost" :disabled="busy" :loading="action === 'testing'" @click="submit(false)">
+          <DfButton variant="ghost" :disabled="busy || !valid" :loading="action === 'testing'" @click="submit(false)">
             <PlugZap v-if="action !== 'testing'" class="size-4" aria-hidden="true" />
             {{ t("external.testConnection") }}
           </DfButton>
           <div class="ml-auto flex gap-2">
             <DfButton variant="subtle" :disabled="busy" @click="close">{{ t("common.cancel") }}</DfButton>
-            <DfButton type="submit" :disabled="busy" :loading="action === 'saving'">{{ t("common.save") }}</DfButton>
+            <DfButton type="submit" :disabled="busy || !valid" :loading="action === 'saving'">{{ t("common.save") }}</DfButton>
           </div>
         </div>
       </div>

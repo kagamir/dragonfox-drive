@@ -35,6 +35,54 @@ beforeEach(() => {
 });
 
 describe("local storage decoration", () => {
+  it("loads legacy limits, rescales the graph and persists both bounds", async () => {
+    vi.mocked(http.get).mockResolvedValue({ shape: true, carrier: "png", meanKiB: 1024, stdKiB: 256 });
+    const page = mount(LocalStorageSettings, { global });
+    await flushPromises();
+    const min = page.get<HTMLInputElement>("[name=minKiB]");
+    const max = page.get<HTMLInputElement>("[name=maxKiB]");
+    expect([min.element.value, max.element.value]).toEqual(["64", "4096"]);
+    const graph = () => page.get('svg[role=img]');
+    const initial = graph().get("path[fill=none]").attributes("d");
+    await min.setValue(512);
+    await max.setValue(1536);
+    expect(graph().get("path[fill=none]").attributes("d")).not.toBe(initial);
+    expect(graph().get("line").attributes("x1")).toBe("240");
+    expect(graph().attributes("aria-label")).toContain("1536");
+    expect(page.get("figure").text()).toContain("512 KiB");
+    expect(page.get("figure").text()).toContain("1536 KiB");
+    await page.get("form").trigger("submit");
+    await flushPromises();
+    expect(http.put).toHaveBeenCalledWith(endpoint, {
+      shape: true, carrier: "png", meanKiB: 1024, stdKiB: 256, minKiB: 512, maxKiB: 1536,
+    });
+    await page.findAll("button").find(b => b.text() === t("decoration.reset"))!.trigger("click");
+    await page.get("[name=shape]").setValue(true);
+    expect(page.get<HTMLInputElement>("[name=minKiB]").element.value).toBe("64");
+    expect(page.get<HTMLInputElement>("[name=maxKiB]").element.value).toBe("4096");
+  });
+
+  it("blocks invalid ranges, identifies media that cannot fit and supports one raw size", async () => {
+    const page = mount(LocalStorageSettings, { global });
+    await flushPromises();
+    await page.get("[name=shape]").setValue(true);
+    await page.get("[name=maxKiB]").setValue(65);
+    expect(page.get('[role=alert]').text()).toBe(t("decoration.invalid"));
+    await page.get("[name=meanKiB]").setValue(64);
+    await page.get('input[value="avi"]').setValue(true);
+    expect(page.get('[role=alert]').text()).toBe(t("decoration.tooNarrow"));
+    expect(page.get('button[type=submit]').attributes("disabled")).toBeDefined();
+    await page.get("form").trigger("submit");
+    expect(http.put).not.toHaveBeenCalled();
+    await page.get('input[value="raw"]').setValue(true);
+    await page.get("[name=maxKiB]").setValue(64);
+    expect(page.get("figure").text()).toContain(t("decoration.fixed"));
+    expect(page.get("figure").html()).not.toMatch(/NaN|Infinity/);
+    await page.get("form").trigger("submit");
+    await flushPromises();
+    expect(http.put).toHaveBeenCalledWith(endpoint, expect.objectContaining({ minKiB: 64, maxKiB: 64 }));
+  });
+
   it("shows the full-object payload share on every option and clears density when turned off", async () => {
     const page = mount(LocalStorageSettings, { global });
     await flushPromises();
@@ -47,18 +95,18 @@ describe("local storage decoration", () => {
     expect(labels()).toEqual(["100%", "≈99.9%", ">99.9%", ">99.9%", "≈99.9%"]);
     await page.get("[name=shape]").setValue(true);
     await page.get("[name=meanKiB]").setValue(64);
-    expect(labels()).toEqual(["100%", "≈99.7%", "≈99.9%", "≈99.4%", "≈98.0%"]);
+    expect(labels()).toEqual(["100%", "≈99.7%", "≈99.9%", "≈99.4%", "≈98.1%"]);
     await page.get('input[value="pdf"]').setValue(true);
     await page.get("form").trigger("submit");
     await flushPromises();
     expect(http.put).toHaveBeenCalledWith(endpoint,
-      { shape: true, meanKiB: 64, stdKiB: 256, carrier: "pdf", dense: true });
+      { ...defaultPolicy(), shape: true, meanKiB: 64, carrier: "pdf", dense: true });
     await page.get('input[value="raw"]').setValue(true);
     expect(page.find("[name=dense]").exists()).toBe(false);
     expect(labels()).toEqual(["100%", "≈49.8%", "≈50.0%", "≈49.7%", "≈49.0%"]);
     await page.get("form").trigger("submit");
     expect(http.put).toHaveBeenLastCalledWith(endpoint,
-      { shape: true, meanKiB: 64, stdKiB: 256, carrier: "raw" });
+      { ...defaultPolicy(), shape: true, meanKiB: 64, carrier: "raw" });
   });
 
   it("round-trips a saved dense policy and handles an incomplete target while editing", async () => {
@@ -96,7 +144,7 @@ describe("local storage decoration", () => {
     await page.get("form").trigger("submit");
     await flushPromises();
     expect(http.put).toHaveBeenCalledWith(endpoint,
-      { shape: true, meanKiB: 4000, stdKiB: 0, carrier: "png" });
+      { ...defaultPolicy(), shape: true, meanKiB: 4000, stdKiB: 0, carrier: "png" });
     await page.findAll("button").find(b => b.text() === t("decoration.reset"))!.trigger("click");
     await page.get("form").trigger("submit");
     expect(http.put).toHaveBeenLastCalledWith(endpoint, defaultPolicy());
@@ -135,7 +183,7 @@ describe("external storage decoration", () => {
   });
 
   it("edits a draft without altering the live catalog and keeps folders intact", async () => {
-    const decoration = { ...defaultPolicy(), carrier: "bmp" as const };
+    const decoration = { shape: false, meanKiB: 1024, stdKiB: 256, carrier: "bmp" as const };
     const library: ExternalLibrary = {
       id: crypto.randomUUID(), revision: 3, files: [], folders: [{ id: "ab".repeat(16), name: "summer" }],
       config: { name: "Backup", mode: "direct", protocol: "webdav", endpoint: "https://storage.test/", decoration },
@@ -148,13 +196,19 @@ describe("external storage decoration", () => {
     expect(page.text()).toContain(t("decoration.externalLayout"));
     expect(page.get<HTMLInputElement>('input[value="bmp"]').element.checked).toBe(true);
     await page.get("[name=shape]").setValue(true);
+    expect(page.get<HTMLInputElement>("[name=maxKiB]").element.value).toBe("4096");
+    await page.get("[name=minKiB]").setValue(512);
+    await page.get("[name=maxKiB]").setValue(1536);
+    expect(page.text()).toContain(t("decoration.upgrade"));
     await page.get('input[value="png"]').setValue(true);
     expect(decoration.carrier).toBe("bmp");
     expect(decoration.shape).toBe(false);
     await page.get("form").trigger("submit");
     await flushPromises();
     expect(save).toHaveBeenCalledWith({
-      ...library, config: { ...library.config, decoration: { ...decoration, shape: true, carrier: "png" } },
+      ...library, config: { ...library.config, decoration: {
+        ...decoration, shape: true, carrier: "png", minKiB: 512, maxKiB: 1536,
+      } },
     });
   });
 });

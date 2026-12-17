@@ -41,10 +41,13 @@ In **Account → Local storage**, choose the layout for new uploads, including
 automatic backups. In **Account → External libraries**, edit a WebDAV or S3
 connection to set its own size distribution or media carrier. You can create
 folders inside an external library without creating provider directories.
+With size shaping enabled, set the minimum and maximum object sizes
+(default 64–4096 KiB) and a mean within that range. The limits include
+media headers and padding. The graph updates as you edit the values.
 Format buttons estimate how much of a full object can hold encrypted data.
 **Dense data format** doubles pixel capacity and produces colored noise.
-Update the server and all clients first. A dense setting or file requires
-an external catalog that older clients cannot open.
+Update the server and all clients first. Dense packing requires external
+catalog version 3 or later. Custom size limits require version 4.
 See [storage layout and limits](../docs/storage-decoration.md).
 
 ## Publishing APKs

@@ -54,6 +54,7 @@ class ExternalDecorationTest {
     @Test fun readsWebCatalogAndWebPixelSamples() {
         readFixture(version = 2, dense = false)
         readFixture(version = 3, dense = true)
+        readFixture(version = 4, dense = true)
     }
 
     private fun readFixture(version: Int, dense: Boolean) {
@@ -74,7 +75,9 @@ class ExternalDecorationTest {
             server.dispatcher = relay
             val api = ExternalLibraries(client(server, fixture.getString("masterKey")))
             val (library, files) = api.snapshot().entries.single()
-            assertEquals(policy.copy(carrier = "avi", dense = dense), library.decoration)
+            val expected = policy.copy(carrier = "avi", dense = dense)
+            assertEquals(if (version == 4) expected.copy(minKiB = 80, meanKiB = 96, maxKiB = 112, stdKiB = 16)
+                else expected, library.decoration)
             assertEquals(listOf("Trips", "京都"), library.folders.map { it.name })
             val file = files.single()
             assertEquals(fixture.getString("parentId"), file.parentId)
@@ -97,10 +100,10 @@ class ExternalDecorationTest {
                 return JSONObject(WireCrypto.open(key, WireCrypto.unb64(row.getString("ciphertext")),
                     WireCrypto.unb64(row.getString("nonce")), aad).decodeToString())
             }
-            fun checkVersionGuard() {
-                assertEquals(3, catalog().getInt("version"))
+            fun checkVersionGuard(requiredVersion: Int) {
+                assertEquals(requiredVersion, catalog().getInt("version"))
                 val actual = relay.row!!
-                for (version in 1..2) {
+                for (version in 1 until requiredVersion) {
                     val changed = catalog().put("version", version)
                     val sealed = WireCrypto.seal(key, changed.toString().toByteArray(), aad)
                     relay.row = JSONObject(actual.toString()).put("nonce", WireCrypto.b64(sealed.iv))
@@ -111,15 +114,23 @@ class ExternalDecorationTest {
             }
             val classic = policy.copy(carrier = "png")
             val bytes = ByteArray(100000) { (it % 251).toByte() }
-            api.save(initial.copy(decoration = classic))
+            val bounded = classic.copy(meanKiB = 72, minKiB = 70, maxKiB = 74, stdKiB = 2048)
+            api.save(initial.copy(decoration = bounded))
+            assertEquals(bounded, latest().decoration)
+            checkVersionGuard(4)
+            api.save(latest().copy(decoration = classic))
+            assertEquals(2, catalog().getInt("version"))
             api.upload(latest(), "classic", "text/plain", bytes.inputStream())
             assertEquals(4, relay.objects.size)
             api.save(latest().copy(decoration = classic.copy(dense = true)))
-            checkVersionGuard() // The policy requires v3 before the first dense upload.
+            checkVersionGuard(3)
+            api.save(latest().copy(decoration = bounded.copy(dense = true)))
+            checkVersionGuard(4)
             api.upload(latest(), "dense", "text/plain", bytes.inputStream())
             assertEquals(6, relay.objects.size)
+            assertEquals(2, relay.objects.values.count { it.size in (70 * 1024)..(74 * 1024) })
             api.save(latest().copy(decoration = null))
-            checkVersionGuard() // The stored file alone still requires v3.
+            checkVersionGuard(3) // Only the dense layout still requires a version guard.
             val rows = catalog().getJSONArray("files")
             assertFalse(rows.getJSONObject(0).getJSONObject("layout").has("dense"))
             assertTrue(rows.getJSONObject(1).getJSONObject("layout").getBoolean("dense"))
@@ -178,7 +189,7 @@ class ExternalDecorationTest {
             assertEquals(3, relay.objects.size)
             for (i in 0..2) {
                 val bytes = relay.objects.getValue("https://store.example/root/dfx-${file.id}-$i.pdf")
-                assertEquals(65216, bytes.size)
+                assertEquals(65648, bytes.size)
                 assertEquals("%PDF-", String(bytes, 0, 5, Charsets.US_ASCII))
             }
             val row = relay.row!!
@@ -186,7 +197,7 @@ class ExternalDecorationTest {
                 WireCrypto.unb64(row.getString("nonce")), "dragonfox.external.v1:${initial.id}".toByteArray()).decodeToString())
             assertEquals(2, catalog.getInt("version"))
             assertFalse(catalog.getJSONArray("folders").getJSONObject(0).has("parentId"))
-            assertEquals("[65536,65536,65536]", catalog.getJSONArray("files").getJSONObject(0)
+            assertEquals("[65648,65648,65648]", catalog.getJSONArray("files").getJSONObject(0)
                 .getJSONObject("layout").getJSONArray("targets").toString())
             assertThrows(IllegalArgumentException::class.java) { api.deleteFolder(latest(), sub.id) }
             api.save(latest().copy(decoration = null))
@@ -220,7 +231,7 @@ class ExternalDecorationTest {
             assertEquals(2, relay.objects.size)
             for (i in 0..1) {
                 val png = relay.objects.getValue("https://store.example/root/bucket/prefix/dfx-${file.id}-$i.png")
-                assertEquals(Decoration.geometry("png", 65536).size, png.size)
+                assertEquals(65889, png.size)
                 assertEquals("PNG", String(png, 1, 3, Charsets.US_ASCII))
             }
             val output = ByteArrayOutputStream()

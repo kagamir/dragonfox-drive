@@ -6,8 +6,24 @@ use anyhow::{ensure, Result};
 use rand::{thread_rng, Rng};
 use serde::{Deserialize, Serialize};
 
-const MIN: usize = 64 * 1024;
-const MAX: usize = 4096 * 1024;
+const fn default_min_kib() -> u32 {
+    64
+}
+
+const fn default_max_kib() -> u32 {
+    4096
+}
+
+fn is_default_min(kib: &u32) -> bool {
+    *kib == default_min_kib()
+}
+
+fn is_default_max(kib: &u32) -> bool {
+    *kib == default_max_kib()
+}
+
+const MIN: usize = default_min_kib() as usize * 1024;
+const MAX: usize = default_max_kib() as usize * 1024;
 const FRAMES: usize = 8;
 const PDF_HEADER: usize = 1024;
 const PDF_TRAILER: usize = 256;
@@ -30,6 +46,18 @@ pub struct Policy {
     pub mean_kib: u32,
     #[serde(rename = "stdKiB")]
     pub std_kib: u32,
+    #[serde(
+        rename = "minKiB",
+        default = "default_min_kib",
+        skip_serializing_if = "is_default_min"
+    )]
+    pub min_kib: u32,
+    #[serde(
+        rename = "maxKiB",
+        default = "default_max_kib",
+        skip_serializing_if = "is_default_max"
+    )]
+    pub max_kib: u32,
     pub carrier: Carrier,
     // Old policies and immutable object maps use the low nibble of each sample.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -42,6 +70,8 @@ impl Default for Policy {
             shape: false,
             mean_kib: 1024,
             std_kib: 256,
+            min_kib: default_min_kib(),
+            max_kib: default_max_kib(),
             carrier: Carrier::Raw,
             dense: false,
         }
@@ -51,14 +81,29 @@ impl Default for Policy {
 impl Policy {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            (64..=4096).contains(&self.mean_kib) && self.std_kib <= 2048,
+            self.min_kib >= default_min_kib()
+                && self.max_kib <= default_max_kib()
+                && (self.min_kib..=self.max_kib).contains(&self.mean_kib)
+                && self.std_kib <= 2048,
             "invalid storage size distribution"
         );
         ensure!(
             !self.dense || self.carrier != Carrier::Raw,
             "dense encoding requires a media carrier"
         );
+        ensure!(
+            !self.shape || self.carrier.object_size(self.max_bytes()) >= self.min_bytes(),
+            "no complete media object fits within the selected size bounds"
+        );
         Ok(())
+    }
+
+    fn min_bytes(&self) -> usize {
+        self.min_kib as usize * 1024
+    }
+
+    fn max_bytes(&self) -> usize {
+        self.max_kib as usize * 1024
     }
 
     pub fn extension(&self) -> &'static str {
@@ -71,21 +116,53 @@ impl Policy {
         }
     }
 
-    // Rejection sampling preserves the truncated normal without piling up
-    // clipped values at the endpoints. Validation bounds the rejection rate.
+    // For narrow intervals, a uniform proposal avoids waiting for a Gaussian
+    // draw in a tiny fraction of the distribution. With the mean in range,
+    // acceptance in this branch is always at least exp(-2).
     fn sample(&self, rng: &mut impl Rng) -> usize {
         let mean = f64::from(self.mean_kib) * 1024.;
-        if self.std_kib == 0 {
+        let sigma = f64::from(self.std_kib) * 1024.;
+        if self.std_kib == 0 || self.min_kib == self.max_kib {
             return mean as usize;
+        }
+        let bounds = self.min_bytes()..=self.max_bytes();
+        if self.max_kib - self.min_kib <= 2 * self.std_kib {
+            loop {
+                let candidate = rng.gen_range(bounds.clone());
+                let z = (candidate as f64 - mean) / sigma;
+                if rng.gen::<f64>() < (-0.5 * z * z).exp() {
+                    return candidate;
+                }
+            }
         }
         loop {
             let radius = (-2. * (1. - rng.gen::<f64>()).ln()).sqrt();
             let z = radius * (std::f64::consts::TAU * rng.gen::<f64>()).cos();
-            let bytes = (mean + z * f64::from(self.std_kib) * 1024.).round() as usize;
-            if (MIN..=MAX).contains(&bytes) {
+            let bytes = (mean + z * sigma).round() as usize;
+            if bounds.contains(&bytes) {
                 return bytes;
             }
         }
+    }
+
+    // The complete object size is a nondecreasing staircase. At the lower
+    // edge the last whole row can be below the minimum. Find the first budget
+    // that fits once per chunk. Validation guarantees the upper edge fits.
+    fn minimum_budget(&self) -> usize {
+        let mut low = self.min_bytes();
+        let mut high = self.max_bytes();
+        if self.carrier == Carrier::Raw {
+            return low;
+        }
+        while low < high {
+            let middle = (low + high) / 2;
+            if self.carrier.object_size(middle) < self.min_bytes() {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        low
     }
 
     pub fn encode(&self, mut input: &[u8]) -> Result<Vec<Vec<u8>>> {
@@ -96,16 +173,21 @@ impl Policy {
         let mut parts = Vec::new();
         let mut rng = thread_rng();
         let samples_per_byte = if self.dense { 1 } else { 2 };
+        let minimum = if self.shape {
+            self.minimum_budget()
+        } else {
+            MIN
+        };
         loop {
             let budget = if self.shape {
-                self.sample(&mut rng)
+                self.sample(&mut rng).max(minimum)
             } else {
                 // Reserve a complete row per frame plus the container.
                 input
                     .len()
                     .saturating_mul(samples_per_byte)
                     .saturating_add(16384)
-                    .clamp(MIN, MAX)
+                    .clamp(minimum, MAX)
             };
             let raster = (self.carrier != Carrier::Raw).then(|| self.carrier.raster(budget));
             let capacity = raster
@@ -136,6 +218,9 @@ impl Policy {
             );
             return Ok(parts[0].clone());
         }
+        let fixed = self.shape && (self.std_kib == 0 || self.min_kib == self.max_kib);
+        let mean = self.mean_kib as usize * 1024;
+        let fixed_budget = fixed.then(|| mean.max(self.minimum_budget()));
         let mut output = Vec::new();
         for (i, part) in parts.iter().enumerate() {
             ensure!(i == 0 || output.len() < expected, "extra storage object");
@@ -144,10 +229,19 @@ impl Policy {
                 (60 * 1024..=MAX).contains(&part.len()),
                 "invalid object size"
             );
-            let budget = if self.shape && self.std_kib == 0 {
-                self.mean_kib as usize * 1024
-            } else {
-                part.len()
+            // Old policies had no configurable limits. Their first whole
+            // raster could be just under 64 KiB, including for a fixed target.
+            let legacy = self.min_bytes() == MIN && self.max_bytes() == MAX && part.len() < MIN;
+            ensure!(
+                !self.shape
+                    || legacy
+                    || (self.min_bytes()..=self.max_bytes()).contains(&part.len()),
+                "object outside storage size bounds"
+            );
+            let budget = match fixed_budget {
+                Some(_) if legacy => mean,
+                Some(budget) => budget,
+                None => part.len(),
             };
             if self.carrier == Carrier::Raw {
                 ensure!(
@@ -183,6 +277,18 @@ impl Carrier {
             Carrier::Avi => 224 + FRAMES * 8 + 8 + FRAMES * 16,
             Carrier::Pdf => PDF_HEADER + PDF_TRAILER,
             Carrier::Raw => unreachable!(),
+        }
+    }
+
+    fn object_size(self, budget: usize) -> usize {
+        if self == Carrier::Raw {
+            return budget;
+        }
+        let raster = self.raster(budget);
+        if self == Carrier::Png {
+            png::size(raster.width, raster.height)
+        } else {
+            self.overhead() + raster.pixel_bytes()
         }
     }
 
@@ -604,6 +710,39 @@ mod tests {
         assert_eq!(serde_json::to_value(policy).unwrap(), dense);
         dense["dense"] = "true".into();
         assert!(serde_json::from_value::<Policy>(dense).is_err());
+        let mut custom = json.clone();
+        custom["shape"] = true.into();
+        custom["minKiB"] = 768.into();
+        custom["maxKiB"] = 1536.into();
+        let policy: Policy = serde_json::from_value(custom.clone()).unwrap();
+        policy.validate().unwrap();
+        assert_eq!(serde_json::to_value(&policy).unwrap(), custom);
+        for key in ["minKiB", "maxKiB"] {
+            for value in [
+                serde_json::Value::Null,
+                "512".into(),
+                (-1).into(),
+                64.5.into(),
+            ] {
+                let mut bad = custom.clone();
+                bad[key] = value;
+                assert!(serde_json::from_value::<Policy>(bad).is_err());
+            }
+        }
+        for (min_kib, max_kib) in [
+            (63, 4096),
+            (64, 4097),
+            (768, 767),
+            (1025, 2048),
+            (256, 1023),
+        ] {
+            let invalid = Policy {
+                min_kib,
+                max_kib,
+                ..policy.clone()
+            };
+            assert!(invalid.validate().is_err());
+        }
         for (mean_kib, std_kib) in [(63, 0), (4097, 0), (512, 2049)] {
             let policy = Policy {
                 mean_kib,
@@ -615,6 +754,121 @@ mod tests {
         let mut invalid = json;
         invalid["carrier"] = "abc".into();
         assert!(serde_json::from_value::<Policy>(invalid).is_err());
+    }
+
+    #[test]
+    fn narrow_sampling_is_not_clipped_and_single_size_is_deterministic() {
+        let mut rng = StdRng::seed_from_u64(72);
+        let mut policy = Policy {
+            shape: true,
+            min_kib: 512,
+            max_kib: 513,
+            mean_kib: 512,
+            std_kib: 2048,
+            ..Default::default()
+        };
+        for mean_kib in [512, 513] {
+            policy.mean_kib = mean_kib;
+            let mut quarters = [0; 4];
+            for _ in 0..8192 {
+                let n = policy.sample(&mut rng);
+                assert!((512 * 1024..=513 * 1024).contains(&n));
+                quarters[((n - 512 * 1024) / 256).min(3)] += 1;
+            }
+            assert!(quarters.iter().all(|n| (1800..2300).contains(n)));
+        }
+        policy.min_kib = 513;
+        assert_eq!(policy.sample(&mut rng), 513 * 1024);
+        assert_eq!(policy.encode(&[1]).unwrap()[0].len(), 513 * 1024);
+    }
+
+    #[test]
+    fn media_bounds_account_for_complete_rows_and_headers() {
+        for carrier in ALL {
+            for min_kib in 64..=4096 {
+                let policy = Policy {
+                    shape: true,
+                    min_kib,
+                    mean_kib: min_kib,
+                    carrier,
+                    ..Default::default()
+                };
+                if carrier.object_size(MAX) < policy.min_bytes() {
+                    assert!(policy.validate().is_err());
+                    continue;
+                }
+                policy.validate().unwrap();
+                let first = policy.minimum_budget();
+                assert_eq!(carrier.object_size(first), first);
+                assert!((policy.min_bytes()..=MAX).contains(&first));
+                assert!(carrier.object_size(first - 1) < policy.min_bytes());
+            }
+        }
+        // A 128 KiB PDF is an exact fit. A 128 KiB BMP cannot hold an
+        // integral number of complete rows with its 54-byte header.
+        let mut policy = Policy {
+            shape: true,
+            min_kib: 128,
+            max_kib: 128,
+            mean_kib: 128,
+            carrier: Carrier::Pdf,
+            ..Default::default()
+        };
+        assert_eq!(policy.encode(&[1]).unwrap()[0].len(), 128 * 1024);
+        policy.carrier = Carrier::Bmp;
+        assert!(policy.encode(&[1]).is_err());
+        policy.shape = false;
+        assert!(policy.encode(&[1]).unwrap()[0].len() < 128 * 1024);
+    }
+
+    #[test]
+    fn actual_sizes_respect_custom_limits_for_every_piece() {
+        let data: Vec<u8> = (0..=255).cycle().take(180_017).collect();
+        for carrier in ALL {
+            for (mean_kib, std_kib) in [(80, 0), (80, 2048), (92, 1)] {
+                let policy = Policy {
+                    shape: true,
+                    min_kib: 80,
+                    max_kib: 92,
+                    mean_kib,
+                    std_kib,
+                    carrier,
+                    ..Default::default()
+                };
+                let parts = policy.encode(&data).unwrap();
+                assert!(parts.len() > 1);
+                assert!(parts
+                    .iter()
+                    .all(|p| (80 * 1024..=92 * 1024).contains(&p.len())));
+                assert_eq!(policy.decode(&parts, data.len()).unwrap(), data);
+            }
+        }
+    }
+
+    #[test]
+    fn old_shaped_objects_below_the_default_lower_bound_remain_readable() {
+        for carrier in [Carrier::Png, Carrier::Bmp, Carrier::Avi, Carrier::Pdf] {
+            for dense in [true, false] {
+                // The unshaped encoder still uses the original 64 KiB budget
+                // for tiny files. These are the exact old fixed-size rasters.
+                let policy = Policy {
+                    carrier,
+                    dense,
+                    ..Default::default()
+                };
+                let parts = policy.encode(b"legacy").unwrap();
+                assert!(parts[0].len() < MIN);
+                for std_kib in [0, 256] {
+                    let old = Policy {
+                        shape: true,
+                        mean_kib: 64,
+                        std_kib,
+                        ..policy.clone()
+                    };
+                    assert_eq!(old.decode(&parts, 6).unwrap(), b"legacy");
+                }
+            }
+        }
     }
 
     #[test]
@@ -651,7 +905,7 @@ mod tests {
                     shape,
                     mean_kib: 64,
                     std_kib,
-                    dense: false,
+                    ..Default::default()
                 };
                 for bytes in [&data[..0], &data[..16], &data[..]] {
                     let parts = policy.encode(bytes).unwrap();
@@ -659,7 +913,7 @@ mod tests {
                     if !shape && carrier == Carrier::Raw {
                         assert_eq!(parts, [bytes]);
                     } else if shape && std_kib == 0 {
-                        assert!(parts.iter().all(|p| (MIN - 1536..=MIN).contains(&p.len())));
+                        assert!(parts.iter().all(|p| (MIN..=MIN + 1536).contains(&p.len())));
                         if bytes.len() > MIN {
                             assert!(parts.len() >= 3);
                             assert!(policy.decode(&parts[1..], bytes.len()).is_err());
@@ -673,10 +927,10 @@ mod tests {
     #[test]
     fn dense_uses_every_sample_at_fixed_budget_and_slices_at_capacity() {
         for (carrier, start, size, capacity) in [
-            (Carrier::Bmp, 54, 65286, 65232),
-            (Carrier::Png, 49, 65451, 65232),
-            (Carrier::Avi, 232, 65320, 64896),
-            (Carrier::Pdf, 1024, 65216, 63936),
+            (Carrier::Bmp, 54, 65718, 65664),
+            (Carrier::Png, 49, 65889, 65664),
+            (Carrier::Avi, 232, 66568, 66144),
+            (Carrier::Pdf, 1024, 65648, 64368),
         ] {
             let policy = Policy {
                 carrier,
@@ -684,6 +938,7 @@ mod tests {
                 shape: true,
                 mean_kib: 64,
                 std_kib: 0,
+                ..Default::default()
             };
             let data: Vec<u8> = (0..=255).cycle().take(capacity + 1).collect();
             for n in [capacity, capacity + 1] {
@@ -706,6 +961,7 @@ mod tests {
                 shape: false,
                 mean_kib: 96,
                 std_kib: 16,
+                ..Default::default()
             };
             let parts = policy.encode(&data).unwrap();
             assert_eq!(parts.len(), 1);
@@ -738,7 +994,7 @@ mod tests {
             shape: true,
             mean_kib: 128,
             std_kib: 0,
-            dense: false,
+            ..Default::default()
         };
         let data: Vec<u8> = (0..=255).cycle().take(60_000).collect();
         let parts = policy.encode(&data).unwrap();

@@ -70,12 +70,12 @@ it("reads the shared Android and Web catalog and ciphertext fixture", async () =
 });
 
 it.each([
-  ["raw", "", "application/octet-stream", 0],
-  ["bmp", ".bmp", "image/bmp", 54],
-  ["png", ".png", "image/png", 49],
-  ["avi", ".avi", "video/x-msvideo", 232],
-  ["pdf", ".pdf", "application/pdf", 1024],
-] as const)("stores shaped %s pieces in a flat collection and reads using the saved layout", async (carrier, ext, mime, payloadOffset) => {
+  ["raw", "", "application/octet-stream", 0, 65536],
+  ["bmp", ".bmp", "image/bmp", 54, 65718],
+  ["png", ".png", "image/png", 49, 65889],
+  ["avi", ".avi", "video/x-msvideo", 232, 66568],
+  ["pdf", ".pdf", "application/pdf", 1024, 65648],
+] as const)("stores shaped %s pieces in a flat collection and reads using the saved layout", async (carrier, ext, mime, payloadOffset, target) => {
   const folder = { id: "de".repeat(16), name: "Private folder" };
   const decoration = { shape: true, carrier, meanKiB: 64, stdKiB: 0 };
   const decorated = { ...library, config: { ...library.config, decoration }, folders: [folder] };
@@ -84,13 +84,12 @@ it.each([
   const entry = await uploadFile(decorated, file, undefined, undefined, folder.id);
   expect(entry.parentId).toBe(folder.id);
   expect(objects.size).toBeGreaterThan(1);
-  expect(entry.layout).toEqual({ carrier, targets: Array(objects.size).fill(65_536) });
+  expect(entry.layout).toEqual({ carrier, targets: Array(objects.size).fill(target) });
   let index = 0;
   for (const [url, bytes] of objects) {
     expect(url).toBe(`${library.config.endpoint}/dfx-${entry.id}-${index}${ext}`);
     expect(vi.mocked(directFetch).mock.calls[index++]![1].headers).toMatchObject({ "Content-Type": mime });
-    expect(bytes.length).toBeLessThanOrEqual(65_536);
-    expect(bytes.length).toBeGreaterThan(63_000);
+    expect(bytes.length).toBe(target);
   }
 
   // Reset the upload policy. Existing objects still use their recorded format.
@@ -112,7 +111,7 @@ it.each(["png", "bmp", "avi", "pdf"] as const)("preserves mixed %s densities aft
   const original = await uploadFile(standard, source);
   const compact = await uploadFile(dense, source);
   expect(original.layout?.targets).toHaveLength(4);
-  expect(compact.layout).toEqual({ carrier, dense: true, targets: [65536, 65536] });
+  expect(compact.layout).toEqual({ carrier, dense: true, targets: original.layout!.targets.slice(0, 2) });
   expect(await (await downloadFile(standard, compact)).text()).toBe(await source.text());
   await deleteFileObjects(standard, compact);
   expect(objects.size).toBe(4);
@@ -164,8 +163,9 @@ it("performs no transfer for malformed layouts or missing destinations", async (
   expect(directFetch).not.toHaveBeenCalled();
 });
 
-it.each([2, 3])("reads shared v%d catalog and recovers a nested file from recorded AVI pixels", async version => {
-  const { default: fixture } = version === 3
+it.each([2, 3, 4])("reads shared v%d catalog and recovers a nested file from recorded AVI pixels", async version => {
+  const { default: fixture } = version === 4
+    ? await import("../../../docs/fixtures/external-library-v4.json") : version === 3
     ? await import("../../../docs/fixtures/external-library-v3.json")
     : await import("../../../docs/fixtures/external-library-v2.json");
   const { fromBase64 } = await import("@/crypto/file");
@@ -176,9 +176,10 @@ it.each([2, 3])("reads shared v%d catalog and recovers a nested file from record
   expect(entry).toMatchObject({ name: fixture.name, parentId: fixture.parentId,
     layout: { carrier: fixture.carrier, targets: [fixture.target] } });
   expect(decoded.folders?.find(folder => folder.id === entry.parentId)?.name).toBe("京都");
-  expect(entry.layout?.dense ?? false).toBe(version === 3);
-  expect(decoded.config.decoration?.dense ?? false).toBe(version === 3);
-  const media = encodePart("avi", fixture.target, new Uint8Array([0]), version === 3);
+  expect(entry.layout?.dense ?? false).toBe(version >= 3);
+  expect(decoded.config.decoration?.dense ?? false).toBe(version >= 3);
+  if (version === 4) expect(decoded.config.decoration).toMatchObject({ minKiB: 80, maxKiB: 112 });
+  const media = encodePart("avi", fixture.target, new Uint8Array([0]), version >= 3);
   expect(media.length).toBe(fixture.mediaSize);
   media.set(fromBase64(fixture.firstPixels), 232);
   vi.mocked(directFetch).mockResolvedValue(new Response(media));

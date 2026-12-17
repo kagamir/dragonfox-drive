@@ -280,12 +280,13 @@ private fun LibraryEditor(draft: ExternalLibrary, state: ExternalLibraryState) {
         }), style = MaterialTheme.typography.bodyMedium)
         HorizontalDivider()
         DecorationFields(decoration, enabled = !busy)
-        if (decoration.dense) {
-            Text(label(R.string.storage_dense_upgrade), style = MaterialTheme.typography.bodySmall,
+        val policy = if (decoration.valid) decoration.policy().takeIf { it.active } else null
+        if (decoration.dense || policy?.customBounds == true) {
+            Text(label(R.string.storage_library_upgrade), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error)
         }
         val config = if (!valid) null else draft.copy(
-            decoration = decoration.policy().takeIf { it.active }, name = draft.name.trim(), endpoint = draft.endpoint.trim(),
+            decoration = policy, name = draft.name.trim(), endpoint = draft.endpoint.trim(),
             bucket = if (s3) draft.bucket.trim() else "", prefix = if (s3) draft.prefix else "",
             region = if (s3) draft.region.trim().ifEmpty { "us-east-1" } else "",
             username = if (s3) "" else draft.username, password = if (s3) "" else draft.password,

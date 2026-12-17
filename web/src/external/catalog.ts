@@ -2,7 +2,7 @@ import { http, request, trackSession } from "@/api/client";
 import { fromBase64, toBase64 } from "@/crypto/file";
 import type { RawKey } from "@/crypto/kdf";
 import { decrypt, encrypt } from "@/crypto/symmetric";
-import { validatePolicy, type DecorationPolicy } from "@/storage/decoration";
+import { hasCustomBounds, validatePolicy, type DecorationPolicy } from "@/storage/decoration";
 import { validateLayout, type ExternalLayout } from "./layout";
 
 export interface ExternalConfig {
@@ -101,7 +101,7 @@ function usesDenseStorage(config: ExternalConfig, files: ExternalFile[]) {
 export async function openLibrary(key: RawKey, row: SealedRecord): Promise<ExternalLibrary> {
   const plaintext = await decrypt(key, fromBase64(row.ciphertext), fromBase64(row.nonce), recordContext(row.id));
   const { version, config, files, folders } = JSON.parse(new TextDecoder().decode(plaintext));
-  if ((version !== 1 && version !== 2 && version !== 3) || !Number.isSafeInteger(row.revision) || row.revision < 1 ||
+  if (![1, 2, 3, 4].includes(version) || !Number.isSafeInteger(row.revision) || row.revision < 1 ||
       !config || typeof config.name !== "string" || typeof config.endpoint !== "string" ||
       !["webdav", "s3"].includes(config.protocol) || !["direct", "relay"].includes(config.mode) ||
       !Array.isArray(files) || files.some((f: ExternalFile) => !f || typeof f.id !== "string" || !/^[0-9a-f]{32}$/.test(f.id) ||
@@ -115,6 +115,7 @@ export async function openLibrary(key: RawKey, row: SealedRecord): Promise<Exter
   if (config.decoration !== undefined) validatePolicy(config.decoration);
   for (const file of files) validateLayout(file.size, file.layout);
   if (version < 3 && usesDenseStorage(config, files)) throw new Error("Dense storage requires catalog v3.");
+  if (version < 4 && hasCustomBounds(config.decoration)) throw new Error("Custom size limits require catalog v4.");
   validateTree(files, folders);
   return { id: row.id, revision: row.revision, config, files, folders };
 }
@@ -132,8 +133,10 @@ export async function saveLibrary(key: RawKey, library: ExternalLibrary): Promis
   if (config.decoration !== undefined) validatePolicy(config.decoration);
   for (const file of files) validateLayout(file.size, file.layout);
   validateTree(files, folders);
-  // Old clients must not rewrite a catalog whose layout they cannot preserve.
-  const version = usesDenseStorage(config, files) ? 3
+  // Clients that ignore custom limits could upload out-of-range objects.
+  // Recorded file targets stay self-contained when the policy is reset.
+  const version = hasCustomBounds(config.decoration) ? 4
+    : usesDenseStorage(config, files) ? 3
     : config.decoration || folders?.length || files.some(file => file.layout) ? 2 : 1;
   const plaintext = encoder.encode(JSON.stringify({ version, config, files, folders: folders?.length ? folders : undefined }));
   const sealed = await encrypt(key, plaintext, recordContext(library.id));

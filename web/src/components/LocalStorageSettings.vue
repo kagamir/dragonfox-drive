@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { http, trackSession } from "@/api/client";
 import { useToast } from "@/composables/useToast";
-import { defaultPolicy, validatePolicy, type DecorationPolicy } from "@/storage/decoration";
+import { defaultPolicy, hasValidSizes, isRangeTooNarrow, validatePolicy, type DecorationPolicy } from "@/storage/decoration";
 import DfCard from "@/components/ui/DfCard.vue";
 import DfButton from "@/components/ui/DfButton.vue";
 import DecorationControls from "./DecorationControls.vue";
@@ -12,6 +12,7 @@ const { t } = useI18n();
 const toast = useToast();
 const endpoint = "/api/storage-decoration";
 const policy = ref<DecorationPolicy>();
+const valid = computed(() => policy.value && hasValidSizes(policy.value) && !isRangeTooNarrow(policy.value));
 const busy = ref(false);
 const error = ref("");
 const sameSession = trackSession();
@@ -21,27 +22,21 @@ async function load() {
   try {
     const result = await http.get<DecorationPolicy>(endpoint);
     validatePolicy(result);
-    if (sameSession()) policy.value = result;
+    if (sameSession()) policy.value = { ...defaultPolicy(), ...result };
   } catch {
     error.value = t("decoration.loadFailed");
   }
 }
 
 async function save() {
-  if (busy.value || !policy.value || !sameSession()) return;
+  if (busy.value || !policy.value || !valid.value || !sameSession()) return;
   error.value = "";
-  try {
-    validatePolicy(policy.value);
-  } catch {
-    error.value = t("decoration.invalid");
-    return;
-  }
   busy.value = true;
   try {
     const result = await http.put<DecorationPolicy>(endpoint, { ...policy.value });
     validatePolicy(result);
     if (!sameSession()) return;
-    policy.value = result;
+    policy.value = { ...defaultPolicy(), ...result };
     toast.success(t("toast.saved"));
   } catch {
     error.value = t("toast.saveFailed");
@@ -64,7 +59,7 @@ onMounted(load);
       <p v-if="error" role="alert" class="text-sm text-danger">{{ error }}</p>
       <div class="flex flex-wrap justify-end gap-2 border-t border-border pt-4">
         <DfButton variant="ghost" :disabled="busy" @click="policy = defaultPolicy(); error = ''">{{ t("decoration.reset") }}</DfButton>
-        <DfButton type="submit" :loading="busy">{{ t("common.save") }}</DfButton>
+        <DfButton type="submit" :loading="busy" :disabled="!valid">{{ t("common.save") }}</DfButton>
       </div>
     </form>
     <div v-else-if="error" role="alert" class="flex flex-wrap items-center gap-3 text-sm text-danger">

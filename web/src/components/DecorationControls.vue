@@ -3,7 +3,8 @@ import { computed, useId } from "vue";
 import { useI18n } from "vue-i18n";
 import { FileLock2, FileText, Film, FolderTree, Image, Images } from "lucide-vue-next";
 import {
-  defaultPolicy, geometry, validatePolicy, MIN_KIB, MAX_KIB, MAX_STD_KIB, type Carrier, type DecorationPolicy,
+  defaultPolicy, geometry, hasCustomBounds, hasValidSizes, isRangeTooNarrow, minimumTarget,
+  MIN_KIB, MAX_KIB, MAX_STD_KIB, type Carrier, type DecorationPolicy,
 } from "@/storage/decoration";
 
 const { t } = useI18n();
@@ -19,14 +20,14 @@ const formats = [
   { value: "pdf", icon: FileText },
 ] as const;
 const parameters = [
+  { key: "minKiB", min: MIN_KIB, max: MAX_KIB },
+  { key: "maxKiB", min: MIN_KIB, max: MAX_KIB },
   { key: "meanKiB", min: MIN_KIB, max: MAX_KIB },
   { key: "stdKiB", min: 0, max: MAX_STD_KIB },
 ] as const;
 
-const valid = computed(() => {
-  try { validatePolicy(policy.value); return true; }
-  catch { return false; }
-});
+const validSizes = computed(() => hasValidSizes(policy.value));
+const tooNarrow = computed(() => validSizes.value && isRangeTooNarrow(policy.value));
 
 const estimateKiB = computed(() => {
   const { shape, meanKiB } = policy.value;
@@ -36,7 +37,13 @@ const estimateKiB = computed(() => {
 
 function payloadShare(carrier: Carrier) {
   if (carrier === "raw") return "100%";
-  const { size, capacity } = geometry(carrier, estimateKiB.value * 1024, policy.value.dense);
+  let target = estimateKiB.value * 1024;
+  if (validSizes.value && policy.value.shape) {
+    const candidate = { ...policy.value, carrier };
+    if (isRangeTooNarrow(candidate)) return "—";
+    target = Math.max(target, minimumTarget(candidate));
+  }
+  const { size, capacity } = geometry(carrier, target, policy.value.dense);
   // Even a large bitmap has a header. Avoid rounding it up to 100%.
   const tenths = Math.round(1000 * capacity / size);
   return tenths === 1000 ? ">99.9%" : `≈${(tenths / 10).toFixed(1)}%`;
@@ -54,9 +61,9 @@ function toggleDense() {
 
 function toggleShape() {
   // An invalid number must not keep a now-hidden form field from saving.
-  if (!valid.value) {
-    const { meanKiB, stdKiB } = defaultPolicy();
-    Object.assign(policy.value, { meanKiB, stdKiB });
+  if (!validSizes.value || tooNarrow.value) {
+    const { meanKiB, stdKiB, minKiB, maxKiB } = defaultPolicy();
+    Object.assign(policy.value, { meanKiB, stdKiB, minKiB, maxKiB });
   }
   policy.value.shape = !policy.value.shape;
 }
@@ -64,9 +71,9 @@ function toggleShape() {
 // Plot relative density on the actual sampling interval. Sample in standard
 // deviations so even a 1 KiB spread includes the peak on a 4032 KiB axis.
 const chart = computed(() => {
-  if (!valid.value) return;
-  const { meanKiB: mean, stdKiB: std } = policy.value;
-  const { min, max } = parameters[0];
+  if (!validSizes.value || tooNarrow.value) return;
+  const { meanKiB: mean, stdKiB: std, minKiB: min = MIN_KIB, maxKiB: max = MAX_KIB } = policy.value;
+  if (min === max) return { peak: 240, curve: "" };
   const x = (size: number) => 480 * (size - min) / (max - min);
   if (!std) return { peak: x(mean), curve: "" };
   const start = Math.max(min, mean - 5 * std);
@@ -99,22 +106,24 @@ const chart = computed(() => {
         </span>
       </label>
       <div v-if="policy.shape" class="grid min-w-0 gap-3 rounded-xl bg-bg p-3">
-        <div class="grid gap-3 sm:grid-cols-2">
+        <div class="grid grid-cols-2 gap-3">
           <div v-for="{ key, min, max } in parameters" :key="key" class="grid min-w-0 gap-1">
             <label :for="uid + key" class="text-xs font-medium">{{ t('decoration.' + key) }} (KiB)</label>
             <input :id="uid + key" v-model.number="policy[key]" :name="key" type="number" required
               :min="min" :max="max" step="1" class="w-full min-w-0 rounded-lg border border-border bg-surface px-3 py-1.5 tabular-nums" />
-            <input v-model.number="policy[key]" type="range" :min="min" :max="max" step="1"
+            <input v-model.number="policy[key]" type="range"
+              :min="key === 'meanKiB' && validSizes ? policy.minKiB : min"
+              :max="key === 'meanKiB' && validSizes ? policy.maxKiB : max" step="1"
               :aria-label="t('decoration.' + key) + ' (KiB)'" class="w-full min-w-0 accent-brand" />
           </div>
         </div>
         <figure v-if="chart" class="min-w-0 text-xs text-fg-muted">
           <figcaption class="mb-2 flex flex-wrap justify-between gap-1">
-            <span>{{ t(policy.stdKiB ? "decoration.distribution" : "decoration.fixed") }}</span>
+            <span>{{ t(chart.curve ? "decoration.distribution" : "decoration.fixed") }}</span>
             <span class="font-medium text-fg tabular-nums">μ {{ policy.meanKiB }} KiB · σ {{ policy.stdKiB }} KiB</span>
           </figcaption>
           <svg viewBox="0 0 480 100" preserveAspectRatio="none" class="h-24 w-full overflow-visible text-brand"
-            role="img" :aria-label="t('decoration.chart', { mean: policy.meanKiB, std: policy.stdKiB })">
+            role="img" :aria-label="t('decoration.chart', { mean: policy.meanKiB, std: policy.stdKiB, min: policy.minKiB, max: policy.maxKiB })">
             <path d="M0 100H480 M0 52H480 M0 4H480" stroke="currentColor" stroke-opacity=".18" />
             <template v-if="chart.curve">
               <path :d="chart.curve + ' L480,100 H0 Z'" fill="currentColor" fill-opacity=".13" />
@@ -123,10 +132,11 @@ const chart = computed(() => {
             <line :x1="chart.peak" :x2="chart.peak" y1="4" y2="100" stroke="currentColor"
               :stroke-dasharray="chart.curve ? '4 4' : undefined" :stroke-width="chart.curve ? 1.5 : 4" />
           </svg>
-          <div class="mt-1 flex justify-between tabular-nums"><span>{{ MIN_KIB }} KiB</span><span>{{ MAX_KIB }} KiB</span></div>
-          <p class="mt-2">{{ t(policy.stdKiB ? "decoration.truncated" : "decoration.zero") }}</p>
+          <div v-if="policy.minKiB === policy.maxKiB" class="mt-1 text-center tabular-nums">{{ policy.minKiB }} KiB</div>
+          <div v-else class="mt-1 flex justify-between tabular-nums"><span>{{ policy.minKiB }} KiB</span><span>{{ policy.maxKiB }} KiB</span></div>
+          <p class="mt-2">{{ t(chart.curve ? "decoration.truncated" : "decoration.zero") }}</p>
         </figure>
-        <p v-else role="alert" class="text-xs text-danger">{{ t("decoration.invalid") }}</p>
+        <p v-else role="alert" class="text-xs text-danger">{{ t(tooNarrow ? "decoration.tooNarrow" : "decoration.invalid") }}</p>
       </div>
     </div>
 
@@ -159,11 +169,12 @@ const chart = computed(() => {
           </span>
         </label>
         <p class="text-xs text-fg-muted">
-          <span v-if="external && policy.dense">{{ t("decoration.denseUpgrade") }}</span>
           {{ t("decoration.carrierHint") }}
           <span v-if="policy.shape">{{ t("decoration.rounding") }}</span>
         </p>
       </div>
     </fieldset>
+    <p v-if="external && (policy.dense || ((policy.shape || policy.carrier !== 'raw') && hasCustomBounds(policy)))"
+      class="text-xs font-medium">{{ t("decoration.upgrade") }}</p>
   </div>
 </template>

@@ -7,6 +7,8 @@ export interface DecorationPolicy {
   shape: boolean;
   meanKiB: number;
   stdKiB: number;
+  minKiB?: number;
+  maxKiB?: number;
   carrier: Carrier;
   dense?: boolean;
 }
@@ -25,7 +27,11 @@ const FORMATS = {
 };
 
 export function defaultPolicy(): DecorationPolicy {
-  return { shape: false, meanKiB: 1024, stdKiB: 256, carrier: "raw" };
+  return { shape: false, meanKiB: 1024, stdKiB: 256, minKiB: MIN_KIB, maxKiB: MAX_KIB, carrier: "raw" };
+}
+
+export function hasCustomBounds(p?: DecorationPolicy): boolean {
+  return (p?.minKiB ?? MIN_KIB) !== MIN_KIB || (p?.maxKiB ?? MAX_KIB) !== MAX_KIB;
 }
 
 function format(carrier: Carrier) {
@@ -42,13 +48,59 @@ export function validateDensity(carrier: Carrier, dense = false): void {
   }
 }
 
+export function hasValidSizes(p: DecorationPolicy): boolean {
+  const { minKiB = MIN_KIB, maxKiB = MAX_KIB, meanKiB, stdKiB } = p;
+  return Number.isInteger(minKiB) && Number.isInteger(maxKiB) && Number.isInteger(meanKiB) &&
+    MIN_KIB <= minKiB && minKiB <= meanKiB && meanKiB <= maxKiB && maxKiB <= MAX_KIB &&
+    Number.isInteger(stdKiB) && stdKiB >= 0 && stdKiB <= MAX_STD_KIB;
+}
+
 export function validatePolicy(p: DecorationPolicy): void {
-  if (!p || typeof p.shape !== "boolean" ||
-      !Number.isInteger(p.meanKiB) || p.meanKiB < MIN_KIB || p.meanKiB > MAX_KIB ||
-      !Number.isInteger(p.stdKiB) || p.stdKiB < 0 || p.stdKiB > MAX_STD_KIB) {
+  if (!p || typeof p.shape !== "boolean" || !hasValidSizes(p)) {
     throw new Error("Invalid storage decoration settings.");
   }
   validateDensity(p.carrier, p.dense);
+  if (isRangeTooNarrow(p)) throw new Error("No complete media object fits the selected size range.");
+}
+
+export function isRangeTooNarrow(p: DecorationPolicy): boolean {
+  const { minKiB = MIN_KIB, maxKiB = MAX_KIB } = p;
+  return p.shape && p.carrier !== "raw" && geometry(p.carrier, maxKiB * 1024).size < minKiB * 1024;
+}
+
+/** First budget whose whole rows satisfy the lower bound of a validated policy.
+ * Both densities produce the same object size for a given budget. */
+export function minimumTarget(p: DecorationPolicy): number {
+  const min = (p.minKiB ?? MIN_KIB) * 1024;
+  if (p.carrier === "raw") return min;
+  let low = min, high = (p.maxKiB ?? MAX_KIB) * 1024;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (geometry(p.carrier, mid).size < min) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+function sampleBytes(min: number, max: number, mean: number, std: number): number {
+  if (std === 0 || min === max) return mean;
+  const pair = new Uint32Array(2);
+  for (;;) {
+    crypto.getRandomValues(pair);
+    if (max - min <= 2 * std) {
+      // A uniform proposal stays efficient even for a 1 KiB interval at σ = 2048 KiB.
+      // Give each integer byte count, including both endpoints, equal weight.
+      const bucket = Math.floor(2 ** 32 / (max - min + 1));
+      const x = min + Math.floor(pair[0] / bucket);
+      if (x > max) continue;
+      const z = (x - mean) / std;
+      if (pair[1] / 2 ** 32 < Math.exp(-0.5 * z * z)) return x;
+    } else {
+      const z = Math.sqrt(-2 * Math.log((pair[0] + 1) / 2 ** 32)) * Math.cos(2 * Math.PI * pair[1] / 2 ** 32);
+      const target = Math.round(mean + std * z);
+      if (target >= min && target <= max) return target;
+    }
+  }
 }
 
 export function sampleTarget(p: DecorationPolicy, remaining: number): number {
@@ -60,15 +112,10 @@ export function sampleTarget(p: DecorationPolicy, remaining: number): number {
     const bytes = p.carrier === "raw" ? remaining : remaining * (p.dense ? 1 : 2) + 16384;
     return Math.min(MAX, Math.max(MIN, bytes));
   }
-  if (!p.stdKiB) return p.meanKiB * 1024;
-  const pair = new Uint32Array(2);
-  // Rejection sampling avoids spikes at either end from clamping the tails.
-  for (;;) {
-    crypto.getRandomValues(pair);
-    const z = Math.sqrt(-2 * Math.log((pair[0] + 1) / 2 ** 32)) * Math.cos(2 * Math.PI * pair[1] / 2 ** 32);
-    const target = Math.round(1024 * (p.meanKiB + p.stdKiB * z));
-    if (target >= MIN && target <= MAX) return target;
-  }
+  const min = (p.minKiB ?? MIN_KIB) * 1024;
+  const max = (p.maxKiB ?? MAX_KIB) * 1024;
+  const target = sampleBytes(min, max, p.meanKiB * 1024, p.stdKiB * 1024);
+  return p.carrier !== "raw" && geometry(p.carrier, target).size < min ? minimumTarget(p) : target;
 }
 
 /** A whole scanline per frame is the smallest size increment. Both densities

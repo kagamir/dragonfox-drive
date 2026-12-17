@@ -63,7 +63,7 @@ class ServerInteropTest {
             val blobs = File(work, "data/blobs")
             val objects = blobs.listFiles()!!.toList()
             assertEquals(3, objects.size)
-            assertTrue(objects.all { it.isFile && it.extension == "bmp" && it.length() in 64000L..65536L })
+            assertTrue(objects.all { it.isFile && it.extension == "bmp" && it.length() == 65718L })
             val peer = DriveClient(client.session) {}
             assertEquals(policy, peer.storageDecoration())
             peer.storageDecoration(DecorationPolicy())
@@ -84,13 +84,15 @@ class ServerInteropTest {
             val image = peer.createTextFile(child.id, "encoded.txt", "PNG")
             assertEquals("PNG", peer.openHomeText(image).text)
             val png = blobs.listFiles()!!.single { it.extension == "png" }
-            assertTrue(png.length() in 64000L..65536L)
+            assertEquals(65889L, png.length())
             assertEquals("PNG", String(png.readBytes(), 1, 3, Charsets.US_ASCII))
-            val dense = policy.copy(carrier = "png", dense = true)
+            val dense = policy.copy(carrier = "png", dense = true, minKiB = 68, meanKiB = 69, maxKiB = 70, stdKiB = 2048)
             assertEquals(dense, peer.storageDecoration(dense))
             assertEquals(dense, client.storageDecoration())
             val denseImage = peer.createTextFile(child.id, "dense.txt", original)
-            assertEquals(2, blobs.listFiles()!!.count { it.extension == "png" && it != png })
+            val denseParts = blobs.listFiles()!!.filter { it.extension == "png" && it != png }
+            assertEquals(2, denseParts.size)
+            assertTrue(denseParts.all { it.length() in (68L * 1024)..(70L * 1024) })
             peer.storageDecoration(DecorationPolicy())
             assertEquals(original, peer.openHomeText(denseImage).text)
             assertEquals("PNG", peer.openHomeText(image).text)

@@ -87,7 +87,7 @@ private fun openCatalog(master: ByteArray, row: JSONObject): Catalog {
         WireCrypto.unb64(row.getString("nonce")), aad(id))
     val catalog = JSONObject(plain.toString(Charsets.UTF_8))
     val version = catalog.get("version")
-    require(version is Number && version.toDouble() == version.toInt().toDouble() && version.toInt() in 1..3) {
+    require(version is Number && version.toDouble() == version.toInt().toDouble() && version.toInt() in 1..4) {
         "不支持的外部库版本"
     }
     val config = catalog.getJSONObject("config")
@@ -115,7 +115,8 @@ private fun openCatalog(master: ByteArray, row: JSONObject): Catalog {
         } else null,
     )
     require(settings.revision > 0 && settings.protocol in setOf("webdav", "s3") && settings.mode in setOf("direct", "relay"))
-    require(version.toInt() == 3 || !settings.needsDenseCatalog(files)) { "稠密数据需要外部库版本 3" }
+    require(version.toInt() >= 3 || !settings.needsDenseCatalog(files)) { "稠密数据需要外部库版本 3 或更高" }
+    require(version.toInt() >= 4 || settings.decoration?.customBounds != true) { "自定义整形范围需要外部库版本 4" }
     return Catalog(settings, files)
 }
 
@@ -152,6 +153,8 @@ class ExternalLibraries(private val client: DriveClient) {
 
     private fun commit(library: ExternalLibrary, files: List<JSONObject>): Long {
         val version = when {
+            // Older clients would ignore the limits and could drop them on the next edit.
+            library.decoration?.customBounds == true -> 4
             library.needsDenseCatalog(files) -> 3
             library.decoration != null || library.folders.isNotEmpty() || files.any { it.has("layout") } -> 2
             else -> 1

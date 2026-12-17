@@ -89,6 +89,31 @@ describe("encrypted external tree", () => {
     }
   });
 
+  it("requires v4 only while the library has custom size limits", async () => {
+    const put = vi.spyOn(http, "put");
+    const aad = new TextEncoder().encode(`dragonfox.external.v1:${library.id}`);
+    const defaults = { shape: true, meanKiB: 1024, stdKiB: 256, carrier: "png" as const, minKiB: 64, maxKiB: 4096 };
+    for (const [change, expected] of [
+      [{ minKiB: 512 }, 4], [{ maxKiB: 1536, dense: true }, 4], [{ dense: true }, 3], [{}, 2],
+    ] as const) {
+      const config = { ...library.config, decoration: { ...defaults, ...change } };
+      put.mockResolvedValueOnce(Response.json({ revision: 7 }));
+      const updated = await saveLibrary(key, { ...library, config });
+      const body = put.mock.calls.at(-1)![1] as { nonce: string; ciphertext: string };
+      const row = { ...body, id: library.id, revision: 7 };
+      const plain = await decrypt(key, fromBase64(row.ciphertext), fromBase64(row.nonce), aad);
+      const catalog = JSON.parse(new TextDecoder().decode(plain));
+      expect(catalog.version).toBe(expected);
+      await expect(openLibrary(key, row)).resolves.toEqual(updated);
+      if (expected === 4) {
+        const old = await encrypt(key, new TextEncoder().encode(JSON.stringify({ ...catalog, version: 3 })), aad);
+        await expect(openLibrary(key, {
+          ...row, nonce: toBase64(old.iv), ciphertext: toBase64(old.ciphertext),
+        })).rejects.toThrow("v4");
+      }
+    }
+  });
+
   it("rejects orphaned files, cycles, invalid layouts and removal of folders", async () => {
     const put = vi.spyOn(http, "put");
     await expect(saveLibrary(key, { ...library, files: [file] })).rejects.toThrow("tree");

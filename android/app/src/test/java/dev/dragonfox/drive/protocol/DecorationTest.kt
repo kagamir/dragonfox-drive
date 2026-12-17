@@ -19,6 +19,13 @@ class DecorationTest {
         val policy = DecorationPolicy(shape = true, meanKiB = 128, stdKiB = 0, carrier = "pdf")
         assertEquals(policy, DecorationPolicy.fromJson(policy.toJson()))
         assertFalse(policy.toJson().has("dense"))
+        assertFalse(policy.toJson().has("minKiB"))
+        assertFalse(policy.toJson().has("maxKiB"))
+        for (bounded in listOf(policy.copy(minKiB = 96), policy.copy(maxKiB = 160),
+            policy.copy(minKiB = 96, maxKiB = 160, dense = true))) {
+            assertTrue(bounded.customBounds)
+            assertEquals(bounded, DecorationPolicy.fromJson(bounded.toJson()))
+        }
         assertEquals(policy, DecorationPolicy.fromJson(policy.toJson().put("dense", false)))
         val dense = policy.copy(dense = true)
         assertEquals(dense, DecorationPolicy.fromJson(dense.toJson()))
@@ -30,7 +37,10 @@ class DecorationTest {
         assertEquals(".png", Decoration.extension("png"))
         for ((key, value) in listOf("carrier" to "exe", "meanKiB" to 63, "meanKiB" to 4097,
             "meanKiB" to "256", "stdKiB" to 0.1, "stdKiB" to 2049, "stdKiB" to -1, "shape" to 1,
-            "dense" to "false", "dense" to 1, "dense" to org.json.JSONObject.NULL)) {
+            "dense" to "false", "dense" to 1, "dense" to org.json.JSONObject.NULL,
+            "minKiB" to 63, "minKiB" to 129, "minKiB" to "96", "minKiB" to 64.1,
+            "maxKiB" to 4097, "maxKiB" to 127, "maxKiB" to "256", "maxKiB" to 2048.5,
+            "minKiB" to org.json.JSONObject.NULL, "maxKiB" to org.json.JSONObject.NULL)) {
             assertThrows(IllegalArgumentException::class.java) {
                 DecorationPolicy.fromJson(policy.toJson().put(key, value))
             }
@@ -49,6 +59,49 @@ class DecorationTest {
         for (mean in listOf(64, 4096)) {
             val extreme = policy.copy(meanKiB = mean, stdKiB = 2048)
             repeat(500) { assertTrue(extreme.sampleTarget(1) in target..4194304) }
+        }
+    }
+
+    @Test fun narrowAndFixedBoundsSampleQuicklyAtEitherEndpoint() {
+        val fixed = DecorationPolicy(shape = true, minKiB = 96, meanKiB = 96, maxKiB = 96, stdKiB = 2048)
+        assertEquals(96 * 1024, fixed.sampleTarget(1))
+        for (mean in listOf(96, 97)) {
+            val narrow = fixed.copy(maxKiB = 97, meanKiB = mean)
+            val samples = List(512) { narrow.sampleTarget(17) }
+            assertTrue(samples.all { it in (96 * 1024)..(97 * 1024) })
+            assertTrue(samples.toSet().size > 100)
+        }
+        val wide = fixed.copy(minKiB = 80, maxKiB = 150, stdKiB = 24)
+        repeat(512) { assertTrue(wide.sampleTarget(1) in (80 * 1024)..(150 * 1024)) }
+        val off = fixed.copy(shape = false, carrier = "png")
+        assertEquals(target, off.sampleTarget(1))
+        assertTrue(off.sampleTarget(100_000) > 96 * 1024)
+    }
+
+    @Test fun shapedMediaRespectsBothPhysicalBoundsIncludingTheLastPaddedObject() {
+        for ((carrier, firstSize) in mapOf("bmp" to 65718, "png" to 65889, "pdf" to 65648, "avi" to 66568)) {
+            val fixed = DecorationPolicy(shape = true, meanKiB = 64, stdKiB = 0, carrier = carrier)
+            assertEquals(firstSize, fixed.sampleTarget(1))
+            assertTrue(Decoration.geometry(carrier, firstSize - 1).size < target)
+            assertEquals(firstSize, Decoration.geometry(carrier, firstSize).size)
+            for (dense in listOf(false, true)) {
+                val policy = fixed.copy(minKiB = 96, meanKiB = 96, maxKiB = 100, stdKiB = 2048, dense = dense)
+                repeat(128) {
+                    val budget = policy.sampleTarget(1)
+                    val size = Decoration.geometry(carrier, budget, dense).size
+                    assertTrue(size in (96 * 1024)..(100 * 1024))
+                }
+                val encoded = Decoration.encodePart(carrier, policy.sampleTarget(1), byteArrayOf(42), dense)
+                assertTrue(encoded.size in (96 * 1024)..(100 * 1024))
+            }
+        }
+        // AVI needs another complete row in each frame, 8 bytes more than the upper limit.
+        assertFalse(DecorationPolicy.fitsBounds("avi", 64, 65))
+        assertThrows(IllegalArgumentException::class.java) {
+            DecorationPolicy(shape = true, meanKiB = 64, maxKiB = 65, carrier = "avi")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            DecorationPolicy(shape = true, meanKiB = 64, maxKiB = 64, carrier = "png")
         }
     }
 

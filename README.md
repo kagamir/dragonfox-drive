@@ -93,13 +93,15 @@ You can use the drive as soon as `/api/health` returns `ok`.
 
 The two settings work independently.
 
-- **Shape object sizes** by setting the mean and standard deviation in KiB.
-  The graph previews the target distribution. Targets are sampled between
-  64 and 4096 KiB. A standard deviation of zero fixes the target size.
+- **Shape object sizes** by setting the minimum, maximum, mean and standard
+  deviation in KiB. The graph previews the distribution within the selected
+  range (default 64–4096 KiB). Keep the mean between the limits. A standard
+  deviation of zero fixes the target size.
 - **Hide ciphertext in pixels** using generated PNG or BMP images, uncompressed AVI
-  videos or the image on a PDF page. Each final object fits its target after
-  rounding down to whole pixel rows. The app writes no payload after the end
-  of the file. Keep the original bytes, since conversion can destroy the data.
+  videos or the image on a PDF page. With shaping enabled, the size limits
+  include the container and padding. Widen the range if no whole number of
+  pixel rows fits. The app writes no payload after the end of the file.
+  Keep the original bytes, since conversion can destroy the data.
 
 Each format button estimates how much of a full object can hold ciphertext.
 Standard pixel storage takes about twice the ciphertext size before padding.

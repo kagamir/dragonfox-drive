@@ -5,14 +5,21 @@
     <string name="storage_scope">对所有设备新上传的文件生效。已存储的文件保留原有格式。</string>
     <string name="storage_save">保存设置</string>
     <string name="storage_shape">文件大小整形</string>
+    <string name="storage_min">最小值</string>
+    <string name="storage_max">最大值</string>
     <string name="storage_mean">均值</string>
     <string name="storage_std">标准差</string>
-    <string name="storage_curve">目标大小按正态分布在 64–4096 KiB 之间取样。标准差为 0 时目标大小固定。每个加密块的最后一片会填充至目标大小。</string>
+    <string name="storage_bounds_invalid">最小值和最大值须为 64–4096 KiB 的整数，最小值不能超过最大值。</string>
+    <string name="storage_mean_invalid">均值须为最小值到最大值之间的整数，可等于任一边界。</string>
+    <string name="storage_std_invalid">标准差须为 0–2048 KiB 的整数。</string>
+    <string name="storage_bounds_narrow">当前范围过窄，所选格式按整行像素存储后无法满足上下限。请扩大范围或更换格式。</string>
+    <string name="storage_curve">目标大小按正态分布在 %1$d–%2$d KiB 之间取样。标准差为 0 时目标大小固定。每个加密块的最后一片会填充。</string>
+    <string name="storage_fixed">目标大小固定为 %1$d KiB。每个加密块的最后一片会填充。</string>
     <string name="storage_carrier">像素隐写</string>
     <string name="storage_none">关闭</string>
     <string name="storage_data_share">按 %1$d KiB 估算满载时的有效数据占比。填充会降低实际占比。</string>
     <string name="storage_dense">稠密数据格式</string>
     <string name="storage_dense_hint">开启后，RGB 各通道的 8 位全部用于存储，容量翻倍，画面会变成彩色噪点。</string>
-    <string name="storage_dense_upgrade">开启前请更新所有客户端，旧版将无法打开此库。</string>
-    <string name="storage_media">实际大小按完整像素行向下取整。编辑或转码可能破坏数据。</string>
+    <string name="storage_library_upgrade">保存前请更新所有客户端，旧版将无法打开使用这些设置的外部库。</string>
+    <string name="storage_media">实际大小在所选范围内按完整像素行调整。编辑或转码可能破坏数据。</string>
 </resources>

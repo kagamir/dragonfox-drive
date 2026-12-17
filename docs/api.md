@@ -210,7 +210,8 @@ PUT accepts the complete policy and returns the saved value. Defaults are
 { "shape": false, "meanKiB": 1024, "stdKiB": 256, "carrier": "raw" }
 ```
 
-- `shape` samples each physical size independently from a normal distribution truncated to 64–4096 KiB. Use integer `meanKiB` from 64 to 4096 and integer `stdKiB` from 0 to 2048. Zero requests a fixed target. Media sizes round down to whole rows or frames.
+- `shape` enables independent sampling from a truncated normal distribution. Use integer `stdKiB` from 0 to 2048. Zero requests a fixed target at `meanKiB`.
+- Optional integers `minKiB` and `maxKiB` default to 64 and 4096 respectively. Responses omit each bound at its default. All policies must satisfy `64 ≤ minKiB ≤ meanKiB ≤ maxKiB ≤ 4096`. With shaping enabled, the inclusive limits apply to each final object including headers and padding. The server rejects a range that cannot fit a complete object in the selected format. Disabling shaping leaves the limits inactive.
 - `carrier` accepts `raw`, `png`, `bmp`, `avi` or `pdf`. Media carriers embed ciphertext and any random padding in pixel samples. Store objects byte for byte. Image optimization and video transcoding can destroy data.
 - `dense` is an optional boolean. Omission means false, including for old policies. Set it to true to use 8 bits per color sample for media. The server rejects true with `raw` and omits the field when false.
 

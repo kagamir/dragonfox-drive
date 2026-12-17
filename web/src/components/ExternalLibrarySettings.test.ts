@@ -118,7 +118,7 @@ it("retests credentials, transfer mode, carrier and density changes", async () =
   await page.get('input[value="png"]').setValue(true);
   await test();
   await page.get("[name=dense]").setValue(true);
-  expect(page.text()).toContain(t("decoration.denseUpgrade"));
+  expect(page.text()).toContain(t("decoration.upgrade"));
   expect(page.text()).not.toContain(t("external.testPassed"));
   await submit();
   expect(testConnection).toHaveBeenCalledTimes(5);

@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource as label
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
@@ -29,17 +30,30 @@ import kotlinx.coroutines.launch
 import kotlin.math.exp
 
 /** Keep incomplete numeric edits separate from the validated wire policy. */
-internal class DecorationForm(shape: Boolean, mean: String, std: String, carrier: String, dense: Boolean) {
+internal class DecorationForm(
+    shape: Boolean, mean: String, std: String, carrier: String, dense: Boolean,
+    min: String = "64", max: String = "4096",
+) {
     var shape by mutableStateOf(shape)
     var mean by mutableStateOf(mean)
     var std by mutableStateOf(std)
+    var min by mutableStateOf(min)
+    var max by mutableStateOf(max)
     var carrier by mutableStateOf(carrier)
         private set
     var dense by mutableStateOf(dense)
 
-    val meanValue get() = mean.toIntOrNull()?.takeIf { it in 64..4096 }
+    val minValue get() = min.toIntOrNull()?.takeIf { it in 64..4096 }
+    val maxValue get() = max.toIntOrNull()?.takeIf { it in 64..4096 }
+    val bounds: IntRange? get() {
+        val lower = minValue ?: return null
+        val upper = maxValue ?: return null
+        return (lower..upper).takeUnless { it.isEmpty() }
+    }
+    val meanValue get() = mean.toIntOrNull()?.takeIf { it in (bounds ?: 64..4096) }
     val stdValue get() = std.toIntOrNull()?.takeIf { it in 0..2048 }
-    val valid get() = !shape || (meanValue != null && stdValue != null)
+    val valid get() = !shape || (meanValue != null && stdValue != null &&
+        bounds?.let { DecorationPolicy.fitsBounds(carrier, it.first, it.last) } == true)
     val previewKiB get() = if (shape) meanValue ?: 1024 else 1024
 
     fun selectCarrier(value: String) {
@@ -49,7 +63,13 @@ internal class DecorationForm(shape: Boolean, mean: String, std: String, carrier
 
     fun dataShare(value: String): String {
         if (value == "raw") return "100%"
-        val geometry = Decoration.geometry(value, previewKiB * 1024, dense)
+        var target = previewKiB * 1024
+        val range = bounds
+        if (shape && range != null && meanValue != null) {
+            val first = DecorationPolicy.minimumTarget(value, range.first, range.last) ?: return "—"
+            target = maxOf(target, first)
+        }
+        val geometry = Decoration.geometry(value, target, dense)
         val percent = 100.0 * geometry.capacity / geometry.size
         // Leave 100% for the format without any container overhead.
         return if (percent >= 99.95) ">99.9%" else "≈%.1f%%".format(Locale.ROOT, percent)
@@ -57,14 +77,17 @@ internal class DecorationForm(shape: Boolean, mean: String, std: String, carrier
 
     fun policy(): DecorationPolicy {
         require(valid)
-        return DecorationPolicy(shape, meanValue ?: 1024, stdValue ?: 256, carrier, dense)
+        // Incomplete edits to hidden fields must not block disabling shaping.
+        val range = bounds?.takeIf { meanValue != null } ?: 64..4096
+        return DecorationPolicy(shape, meanValue ?: 1024, stdValue ?: 256, carrier, dense,
+            minKiB = range.first, maxKiB = range.last)
     }
 
     companion object {
         val saver = listSaver<DecorationForm, Any>(
-            save = { listOf(it.shape, it.mean, it.std, it.carrier, it.dense) },
+            save = { listOf(it.shape, it.mean, it.std, it.carrier, it.dense, it.min, it.max) },
             restore = { DecorationForm(it[0] as Boolean, it[1] as String, it[2] as String, it[3] as String,
-                it.getOrNull(4) == true) },
+                it.getOrNull(4) == true, it.getOrNull(5) as? String ?: "64", it.getOrNull(6) as? String ?: "4096") },
         )
     }
 }
@@ -72,7 +95,8 @@ internal class DecorationForm(shape: Boolean, mean: String, std: String, carrier
 @Composable
 internal fun rememberDecorationForm(policy: DecorationPolicy, vararg keys: Any): DecorationForm =
     rememberSaveable(*keys, saver = DecorationForm.saver) {
-        DecorationForm(policy.shape, policy.meanKiB.toString(), policy.stdKiB.toString(), policy.carrier, policy.dense)
+        DecorationForm(policy.shape, policy.meanKiB.toString(), policy.stdKiB.toString(), policy.carrier, policy.dense,
+            policy.minKiB.toString(), policy.maxKiB.toString())
     }
 
 @Composable
@@ -126,22 +150,34 @@ internal fun StorageDecorationScreen(model: DriveModel, close: () -> Unit) {
 internal fun DecorationFields(form: DecorationForm, enabled: Boolean) {
     Text(label(R.string.storage_title), style = MaterialTheme.typography.titleMedium)
     Text(label(R.string.storage_scope), style = MaterialTheme.typography.bodySmall)
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().toggleable(value = form.shape, enabled = enabled, role = Role.Switch,
+        onValueChange = { form.shape = it }), verticalAlignment = Alignment.CenterVertically) {
         Text(label(R.string.storage_shape), Modifier.weight(1f))
-        Switch(checked = form.shape, enabled = enabled, onCheckedChange = { form.shape = it })
+        Switch(checked = form.shape, enabled = enabled, onCheckedChange = null)
     }
     if (form.shape) {
+        val bounds = form.bounds
+        val reversed = form.minValue != null && form.maxValue != null && bounds == null
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val keyboard = KeyboardOptions(keyboardType = KeyboardType.Number)
-            OutlinedTextField(form.mean, { form.mean = it }, Modifier.weight(1f), singleLine = true, enabled = enabled,
-                keyboardOptions = keyboard, label = { Text(label(R.string.storage_mean)) },
-                isError = form.meanValue == null, supportingText = { Text("64–4096 KiB") })
-            OutlinedTextField(form.std, { form.std = it }, Modifier.weight(1f), singleLine = true, enabled = enabled,
-                keyboardOptions = keyboard, label = { Text(label(R.string.storage_std)) },
-                isError = form.stdValue == null, supportingText = { Text("0–2048 KiB") })
+            SizeField(R.string.storage_min, form.min, enabled, reversed || form.minValue == null, "64–4096") { form.min = it }
+            SizeField(R.string.storage_max, form.max, enabled, reversed || form.maxValue == null, "64–4096") { form.max = it }
         }
-        if (form.valid) DistributionPreview(form.policy())
-        Text(label(R.string.storage_curve), style = MaterialTheme.typography.bodySmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val meanHint = bounds?.let { "${it.first}–${it.last}" } ?: "64–4096"
+            SizeField(R.string.storage_mean, form.mean, enabled, form.meanValue == null, meanHint) { form.mean = it }
+            SizeField(R.string.storage_std, form.std, enabled, form.stdValue == null, "0–2048") { form.std = it }
+        }
+        if (form.valid) {
+            DistributionPreview(form.policy())
+        } else {
+            val error = when {
+                bounds == null -> R.string.storage_bounds_invalid
+                form.meanValue == null -> R.string.storage_mean_invalid
+                form.stdValue == null -> R.string.storage_std_invalid
+                else -> R.string.storage_bounds_narrow
+            }
+            Text(label(error), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
     }
     Text(label(R.string.storage_carrier), style = MaterialTheme.typography.titleSmall)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -170,35 +206,49 @@ internal fun DecorationFields(form: DecorationForm, enabled: Boolean) {
 }
 
 @Composable
+private fun RowScope.SizeField(title: Int, value: String, enabled: Boolean, invalid: Boolean, hint: String,
+    change: (String) -> Unit) {
+    OutlinedTextField(value, change, Modifier.weight(1f).testTag("storage-field-$title"),
+        enabled = enabled, singleLine = true, isError = invalid,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        label = { Text(label(title)) }, supportingText = { Text("$hint KiB") })
+}
+
+@Composable
 private fun DistributionPreview(policy: DecorationPolicy) {
     val color = MaterialTheme.colorScheme.primary
     val axis = MaterialTheme.colorScheme.outlineVariant
+    val span = policy.maxKiB - policy.minKiB
+    val fixed = span == 0 || policy.stdKiB == 0
     Canvas(Modifier.fillMaxWidth().height(88.dp).padding(horizontal = 2.dp, vertical = 4.dp)) {
         val h = size.height
         val w = size.width
         drawLine(axis, Offset(0f, h), Offset(w, h), 1.dp.toPx())
-        val center = w * (policy.meanKiB - 64) / 4032f
-        drawLine(color.copy(alpha = if (policy.stdKiB == 0) 1f else 0.35f), Offset(center, h), Offset(center, 0f), 2.dp.toPx())
-        if (policy.stdKiB > 0) {
+        fun x(kib: Float) = if (span == 0) w / 2 else w * (kib - policy.minKiB) / span
+        val center = x(policy.meanKiB.toFloat())
+        drawLine(color.copy(alpha = if (fixed) 1f else 0.35f), Offset(center, h), Offset(center, 0f), 2.dp.toPx())
+        if (!fixed) {
             val path = Path()
-            val start = maxOf(64, policy.meanKiB - 5 * policy.stdKiB)
-            val end = minOf(4096, policy.meanKiB + 5 * policy.stdKiB)
+            val start = maxOf(policy.minKiB, policy.meanKiB - 5 * policy.stdKiB)
+            val end = minOf(policy.maxKiB, policy.meanKiB + 5 * policy.stdKiB)
             for (i in 0..256) {
                 val value = start + i * (end - start) / 256f
                 val z = (value - policy.meanKiB) / policy.stdKiB
-                val x = w * (value - 64) / 4032f
                 val y = h * (1f - exp(-0.5f * z * z))
-                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                if (i == 0) path.moveTo(x(value), y) else path.lineTo(x(value), y)
             }
             drawPath(path, color, style = Stroke(2.dp.toPx()))
-            path.lineTo(w * (end - 64) / 4032f, h)
-            path.lineTo(w * (start - 64) / 4032f, h)
+            path.lineTo(x(end.toFloat()), h)
+            path.lineTo(x(start.toFloat()), h)
             path.close()
             drawPath(path, color.copy(alpha = 0.12f))
         }
     }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text("64 KiB", style = MaterialTheme.typography.labelSmall)
-        Text("4096 KiB", style = MaterialTheme.typography.labelSmall)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = if (span == 0) Arrangement.Center else Arrangement.SpaceBetween) {
+        Text("${policy.minKiB} KiB", style = MaterialTheme.typography.labelSmall)
+        if (span != 0) Text("${policy.maxKiB} KiB", style = MaterialTheme.typography.labelSmall)
     }
+    Text(if (fixed) label(R.string.storage_fixed, policy.meanKiB)
+        else label(R.string.storage_curve, policy.minKiB, policy.maxKiB),
+        style = MaterialTheme.typography.bodySmall)
 }

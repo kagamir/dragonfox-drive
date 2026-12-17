@@ -6,6 +6,7 @@ import java.security.SecureRandom
 import java.util.zip.Adler32
 import java.util.zip.CRC32
 import kotlin.math.PI
+import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -25,14 +26,20 @@ data class DecorationPolicy(
     val stdKiB: Int = 256,
     val carrier: String = "raw",
     val dense: Boolean = false,
+    val minKiB: Int = 64,
+    val maxKiB: Int = 4096,
 ) {
+    val minimumTarget: Int
+
     init {
-        require(meanKiB in 64..4096 && stdKiB in 0..2048)
+        require(minKiB >= 64 && maxKiB <= 4096 && meanKiB in minKiB..maxKiB && stdKiB in 0..2048)
         require(carrier in setOf("raw", "bmp", "png", "avi", "pdf"))
         require(!dense || carrier != "raw")
+        minimumTarget = if (shape) requireNotNull(minimumTarget(carrier, minKiB, maxKiB)) else MIN_TARGET
     }
 
     val active get() = shape || carrier != "raw"
+    val customBounds get() = minKiB != 64 || maxKiB != 4096
 
     fun sampleTarget(remaining: Int): Int {
         require(remaining > 0)
@@ -41,19 +48,58 @@ data class DecorationPolicy(
             val samples = remaining * if (dense) 1L else 2L
             return (samples + 16384).coerceIn(MIN_TARGET.toLong(), MAX_TARGET.toLong()).toInt()
         }
-        if (stdKiB == 0) return meanKiB * 1024
-        // Reject outliers instead of clipping them into spikes at either size limit.
+        return maxOf(minimumTarget, sampleBytes())
+    }
+
+    private fun sampleBytes(): Int {
+        val mean = meanKiB * 1024
+        val sigma = stdKiB * 1024
+        if (sigma == 0 || minKiB == maxKiB) return mean
+        val low = minKiB * 1024
+        val high = maxKiB * 1024
+        // A normal proposal is prohibitively slow in a narrow interval.
+        // Uniform proposals there are accepted with probability at least exp(-2).
+        if (high - low <= 2 * sigma) {
+            while (true) {
+                val target = low + random.nextInt(high - low + 1)
+                val z = (target - mean).toDouble() / sigma
+                if (random.nextDouble() < exp(-0.5 * z * z)) return target
+            }
+        }
         while (true) {
-            val target = ((meanKiB + stdKiB * random.nextGaussian()) * 1024).roundToInt()
-            if (target in MIN_TARGET..MAX_TARGET) return target
+            val target = (mean + sigma * random.nextGaussian()).roundToInt()
+            if (target in low..high) return target
         }
     }
 
     fun toJson(): JSONObject = JSONObject().put("shape", shape)
         .put("meanKiB", meanKiB).put("stdKiB", stdKiB).put("carrier", carrier)
-        .apply { if (dense) put("dense", true) }
+        .apply {
+            if (dense) put("dense", true)
+            if (minKiB != 64) put("minKiB", minKiB)
+            if (maxKiB != 4096) put("maxKiB", maxKiB)
+        }
 
     companion object {
+        fun fitsBounds(carrier: String, minKiB: Int, maxKiB: Int): Boolean =
+            minKiB in 64..4096 && maxKiB in minKiB..4096 &&
+                Decoration.geometry(carrier, maxKiB * 1024).size >= minKiB * 1024
+
+        // Media can only grow by a complete scanline per frame. Find the
+        // first target whose encoded object reaches the requested lower bound.
+        fun minimumTarget(carrier: String, minKiB: Int, maxKiB: Int): Int? {
+            if (!fitsBounds(carrier, minKiB, maxKiB)) return null
+            val floor = minKiB * 1024
+            if (carrier == "raw") return floor
+            var low = floor
+            var high = maxKiB * 1024
+            while (low < high) {
+                val mid = (low + high) / 2
+                if (Decoration.geometry(carrier, mid).size < floor) low = mid + 1 else high = mid
+            }
+            return low
+        }
+
         fun fromJson(obj: JSONObject): DecorationPolicy {
             // JSONObject.getInt coerces fractions, strings and even overflowing numbers.
             fun integer(key: String): Int {
@@ -66,6 +112,8 @@ data class DecorationPolicy(
                 meanKiB = integer("meanKiB"), stdKiB = integer("stdKiB"),
                 carrier = obj.getString("carrier"),
                 dense = obj.readDense(),
+                minKiB = if (obj.has("minKiB")) integer("minKiB") else 64,
+                maxKiB = if (obj.has("maxKiB")) integer("maxKiB") else 4096,
             )
         }
     }

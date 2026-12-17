@@ -13,17 +13,24 @@ the connection editor.
 | Field | Allowed values | Effect on new files |
 | --- | --- | --- |
 | `shape` | boolean | Choose a target for each physical piece and pad unused capacity with random bytes. |
+| `minKiB` | optional integer 64–4096 | Inclusive minimum object size when shaping. Defaults to 64. |
+| `maxKiB` | optional integer 64–4096 | Inclusive maximum object size when shaping. Defaults to 4096. |
 | `meanKiB` | integer 64–4096 | Mean of the normal distribution before truncation. Defaults to 1024. |
 | `stdKiB` | integer 0–2048 | Standard deviation before truncation. Defaults to 256. Zero gives a fixed budget. |
 | `carrier` | `raw`, `png`, `bmp`, `avi`, `pdf` | Raw bytes or ciphertext embedded in a generated raster. |
 | `dense` | optional boolean, defaults to false | Use all 8 bits of each color sample. Only valid for media when true. |
 
-The graph shows relative probability density. With shaping enabled, the writer
-rounds a normal sample to bytes and redraws outside 65,536–4,194,304 bytes.
-Truncation shifts the observed mean and spread near either limit. Media sizes
-round down to complete scanlines within the target. The targets include all
-headers and indexes. For example, a fixed 1024 KiB target gives the following
-sizes on disk.
+Choose `minKiB ≤ meanKiB ≤ maxKiB`. The graph shows relative probability
+density within these limits. The writer samples a byte budget from the
+truncated normal distribution. Equal limits or zero deviation give a fixed
+target. Truncation can shift the observed mean and spread near either limit.
+
+Limits apply to the final size of each shaped object, including headers,
+indexes and padding. Media sizes round down to complete scanlines. If this
+would go below the minimum, the writer uses the smallest size the format
+can produce within the range. If none fits, widen the range or select
+another format before saving. For example, a fixed 1024 KiB target with
+the default limits gives the following sizes on disk.
 
 | Format | Object bytes | Standard capacity (bytes) | Dense capacity (bytes) |
 | --- | ---: | ---: | ---: |
@@ -46,7 +53,7 @@ chunk. Padding can be substantial for small files and when a tag spills over
 a fixed boundary. With shaping off, raw storage keeps the original bytes.
 Without shaping, media uses a budget of two bytes per remaining ciphertext
 byte in standard mode or one in dense mode, plus 16 KiB in both cases.
-The same target interval applies.
+This budget stays between 64 and 4096 KiB regardless of any saved limits.
 
 ## Local lifecycle
 
@@ -82,12 +89,18 @@ Back up the database and blobs from the same point in time.
 
 The client performs decoration before either direct or relayed transfers.
 The existing authenticated catalog envelope, AAD and revision checks are
-unchanged. A catalog using folders, decoration settings or any decorated files
-carries `version: 2` unless it needs v3. A library with none of these fields
-can still use v1. A dense policy or any dense file, including one pending
-deletion, requires `version: 3`. Turning dense mode off preserves v3 while
-such files remain. Upgrade all clients before enabling dense mode. Older
-clients cannot open a v3 catalog.
+unchanged. Upgrade all clients before changing a library's settings. Older
+clients cannot open catalogs with an unsupported version. The writer uses
+the highest version required by the catalog contents.
+
+- Version 1 supports plain files with no folders or decoration settings.
+- Version 2 adds folders, decoration settings and decorated files.
+- Version 3 adds dense packing. A dense policy or any dense file, including
+  one pending deletion, requires at least this version.
+- Version 4 adds custom size limits. Saving either limit at a nondefault
+  value requires this version, even with shaping temporarily disabled.
+  Restoring both defaults allows the writer to use an earlier version.
+  Existing files retain their recorded layouts.
 
 - `config.decoration` stores the optional policy for future uploads.
 - `folders` contains objects with `id`, `name` and optional `parentId`. Each

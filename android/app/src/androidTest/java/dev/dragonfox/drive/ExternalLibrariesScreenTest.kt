@@ -66,7 +66,7 @@ class ExternalLibrariesScreenTest {
                 val dense = context.getString(R.string.storage_dense)
                 screen.onNodeWithText(dense).assertDoesNotExist()
                 screen.onNodeWithText("PNG").assertTextContains("≈50.0%").performScrollTo().performClick()
-                val upgrade = context.getString(R.string.storage_dense_upgrade)
+                val upgrade = context.getString(R.string.storage_library_upgrade)
                 screen.onNodeWithText(upgrade).assertDoesNotExist()
                 screen.onNodeWithText(dense).performScrollTo().assertIsOff().performClick().assertIsOn()
                 screen.onNodeWithText(upgrade).assertExists()
@@ -91,11 +91,15 @@ class ExternalLibrariesScreenTest {
 
                 // A name-only edit of an existing library must still work while the provider is offline.
                 api.save(ExternalLibrary("Old archive", "https://127.0.0.1/dav/", mode = "relay",
-                    decoration = DecorationPolicy(carrier = "png", dense = true)))
+                    decoration = DecorationPolicy(shape = true, carrier = "png", dense = true,
+                        minKiB = 512, maxKiB = 1536)))
                 screen.onNodeWithContentDescription(context.getString(R.string.df_back)).performClick()
                 screen.waitUntil(30_000) { screen.onAllNodesWithText("Old archive").fetchSemanticsNodes().isNotEmpty() }
                 screen.onNodeWithContentDescription(context.getString(R.string.df_home_actions_for, "Old archive")).performClick()
                 screen.onNodeWithText(context.getString(R.string.df_edit)).performClick()
+                screen.onNodeWithTag("storage-field-${R.string.storage_min}").assertTextContains("512")
+                screen.onNodeWithTag("storage-field-${R.string.storage_max}").assertTextContains("1536")
+                screen.onNodeWithText(context.getString(R.string.storage_curve, 512, 1536)).assertExists()
                 field(R.string.df_home_name, "Archive")
                 dismissKeyboard()
                 screen.onNodeWithText(context.getString(R.string.ext_save)).performScrollTo().performClick()
@@ -107,6 +111,8 @@ class ExternalLibrariesScreenTest {
                 assertEquals("webdav", stored.protocol)
                 assertEquals("png", stored.decoration?.carrier)
                 assertEquals(true, stored.decoration?.dense)
+                assertEquals(512, stored.decoration?.minKiB)
+                assertEquals(1536, stored.decoration?.maxKiB)
 
                 screen.onNodeWithContentDescription(context.getString(R.string.df_back)).performClick()
                 screen.onNodeWithTag("tab-home").performClick()
