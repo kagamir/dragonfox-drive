@@ -1,5 +1,6 @@
 package dev.dragonfox.drive
 
+import android.view.WindowInsets
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.test.core.app.ActivityScenario
@@ -43,18 +44,32 @@ class ExternalLibrariesScreenTest {
                     screen.onNodeWithTag("external-field-$label")
                         .performScrollTo().performTextReplacement(value)
                 }
+                fun dismissKeyboard() {
+                    val ime = WindowInsets.Type.ime()
+                    scenario.onActivity { it.window.insetsController?.hide(ime) }
+                    screen.waitUntil(5_000) {
+                        var visible = false
+                        scenario.onActivity { visible = it.window.decorView.rootWindowInsets?.isVisible(ime) == true }
+                        !visible
+                    }
+                }
                 screen.onNodeWithText("S3").performScrollTo().performClick()
                 screen.onNodeWithTag("external-field-${R.string.ext_bucket}").assertExists()
                 screen.onNodeWithTag("external-field-${R.string.ext_secret}").assertExists()
                 screen.onNodeWithText("WebDAV").performScrollTo().performClick()
                 screen.onNodeWithTag("external-field-${R.string.ext_secret}").assertDoesNotExist()
+                // Check the credential notice before focusing an input. Scroll the next
+                // heading into view so the notice is clear of the viewport edge.
+                screen.onNodeWithText(context.getString(R.string.ext_relay)).performScrollTo().performClick()
+                screen.onNodeWithText(context.getString(R.string.storage_title)).performScrollTo()
+                screen.onNodeWithText(context.getString(R.string.ext_dav_relay_hint)).assertIsDisplayed()
+                screen.onNodeWithText("PNG").performScrollTo().performClick()
                 field(R.string.df_home_name, "Archive")
                 field(R.string.ext_dav_endpoint, "https://127.0.0.1/dav/")
-                screen.onNodeWithText(context.getString(R.string.ext_relay)).performScrollTo().performClick()
-                screen.onNodeWithText(context.getString(R.string.ext_dav_relay_hint)).performScrollTo().assertIsDisplayed()
-                screen.onNodeWithText("PNG").performScrollTo().performClick()
+                dismissKeyboard()
                 // The relay rejects loopback before dialing. Both actions must keep the draft unpublished.
                 val api = ExternalLibraries(client)
+                val rejection = context.getString(R.string.ext_put_error, context.getString(R.string.ext_target_error))
                 for (action in listOf(R.string.ext_test, R.string.ext_save)) {
                     val button = hasText(context.getString(action)) and isEnabled()
                     screen.onNode(button).performScrollTo().performClick()
@@ -62,6 +77,7 @@ class ExternalLibrariesScreenTest {
                         screen.onAllNodesWithTag("external-error").fetchSemanticsNodes().isNotEmpty() &&
                             screen.onAllNodes(button).fetchSemanticsNodes().isNotEmpty()
                     }
+                    screen.onNodeWithTag("external-error").assertTextEquals(rejection).assertIsDisplayed()
                     assertEquals(0, api.snapshot().size)
                 }
 
@@ -73,6 +89,7 @@ class ExternalLibrariesScreenTest {
                 screen.onNodeWithContentDescription(context.getString(R.string.df_home_actions_for, "Old archive")).performClick()
                 screen.onNodeWithText(context.getString(R.string.df_edit)).performClick()
                 field(R.string.df_home_name, "Archive")
+                dismissKeyboard()
                 screen.onNodeWithText(context.getString(R.string.ext_save)).performScrollTo().performClick()
                 screen.waitUntil(30_000) { screen.onAllNodesWithText("Archive").fetchSemanticsNodes().isNotEmpty() &&
                     screen.onAllNodesWithText(context.getString(R.string.ext_save)).fetchSemanticsNodes().isEmpty() }
