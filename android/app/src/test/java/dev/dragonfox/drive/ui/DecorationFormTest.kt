@@ -8,6 +8,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DecorationFormTest {
+    @Test fun flatteningIsIndependentOfOtherSettingsAndSurvivesRestoration() {
+        val form = DecorationForm(false, "1024", "256", "raw", false)
+        assertFalse(form.flat)
+        assertFalse(form.policy().active)
+        form.flat = true
+        val scope = object : SaverScope { override fun canBeSaved(value: Any) = true }
+        val restored = with(DecorationForm.saver) { restore(requireNotNull(scope.save(form))) }!!
+        assertEquals(DecorationPolicy(flat = true), restored.policy())
+        assertTrue(restored.policy().active)
+        assertFalse(restored.policy().decoratesBytes)
+    }
+
     @Test fun shareUsesTheActualCarrierSizeAndTracksTheTargetMean() {
         val form = DecorationForm(false, "64", "0", "png", false)
         val formats = listOf("raw", "png", "bmp", "avi", "pdf")

@@ -2,6 +2,7 @@ import { StorageError, type StorageMethod } from "./storageError";
 
 const MAX_OBJECT_BYTES = 4 * 1024 * 1024 + 16;
 const OBJECT_PATH = /\/dfx-(?:[0-9a-f]{32}-(0|[1-9][0-9]{0,9})|test-[0-9a-f]{32})(?:\.(?:bmp|png|avi|pdf))?$/;
+const BUCKET_PATH = /\/dfx-[0-9a-f]{2}$/;
 const PROVIDER_HEADERS = new Set(["authorization", "content-type", "x-amz-date", "x-amz-content-sha256"]);
 
 interface ObjectRequest {
@@ -16,15 +17,20 @@ export async function directObjectRequest(
 ): Promise<{ status: number; body?: ArrayBuffer }> {
   const url = new URL(input.url);
   const object = OBJECT_PATH.exec(url.pathname);
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash
-    || !object || (object[1] !== undefined && Number(object[1]) > 0xffffffff) || !["GET", "PUT", "DELETE"].includes(input.method)) {
+  const validTarget = input.method === "MKCOL"
+    ? BUCKET_PATH.test(url.pathname) && input.body === undefined
+    : object && (object[1] === undefined || Number(object[1]) <= 0xffffffff) && ["GET", "PUT", "DELETE"].includes(input.method);
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || !validTarget) {
     throw new Error("Invalid external object request");
   }
-  const limit = object[1] === undefined ? 64 * 1024 : MAX_OBJECT_BYTES;
+  const limit = object?.[1] === undefined ? 64 * 1024 : MAX_OBJECT_BYTES;
   const headers = new Headers(input.headers);
   const auth = headers.get("authorization");
-  if ([...headers.keys()].some(key => !PROVIDER_HEADERS.has(key.toLowerCase()))
-    || (auth && !/^(Basic |AWS4-HMAC-SHA256 )/.test(auth))) {
+  const davCollection = input.method === "MKCOL";
+  const validAuth = !auth || auth.startsWith("Basic ") || (!davCollection && auth.startsWith("AWS4-HMAC-SHA256 "));
+  const validHeaders = [...headers.keys()].every(key => davCollection
+    ? key.toLowerCase() === "authorization" : PROVIDER_HEADERS.has(key.toLowerCase()));
+  if (!validHeaders || !validAuth) {
     throw new Error("Invalid storage authorization headers");
   }
   const res = await fetch(url, {

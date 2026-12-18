@@ -11,6 +11,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.AEADBadTagException
 
@@ -20,26 +21,41 @@ class ExternalDecorationTest {
     private fun client(server: MockWebServer, master: String = WireCrypto.b64(key)): DriveClient =
         DriveClient(DriveSession(server.url("/").toString(), "account", "test", master, "token", "refresh")) {}
 
-    private class Relay : Dispatcher() {
+    internal class Relay : Dispatcher() {
         val objects = ConcurrentHashMap<String, ByteArray>()
+        val collections = mutableListOf<String>()
         @Volatile var row: JSONObject? = null
         @Volatile var failPart = -1
+        @Volatile var failDelete = false
+        @Volatile var rejectNextCommit = false
 
         override fun dispatch(request: RecordedRequest): MockResponse {
             val target = request.getHeader("X-DF-Target")
             if (target != null) {
                 return when (request.method) {
+                    "POST" -> {
+                        collections.add(target)
+                        MockResponse().setResponseCode(204)
+                    }
                     "PUT" -> {
                         objects[target] = request.body.readByteArray()
                         MockResponse().setResponseCode(if (objects.size == failPart) 502 else 204)
                     }
                     "GET" -> objects[target]?.let { MockResponse().setBody(Buffer().write(it)) }
                         ?: MockResponse().setResponseCode(404)
-                    "DELETE" -> MockResponse().setResponseCode(if (objects.remove(target) == null) 404 else 204)
+                    "DELETE" -> MockResponse().setResponseCode(when {
+                        failDelete -> 502
+                        objects.remove(target) == null -> 404
+                        else -> 204
+                    })
                     else -> MockResponse().setResponseCode(405)
                 }
             }
             if (request.method == "GET") return MockResponse().setBody(row?.let { JSONArray().put(it).toString() } ?: "[]")
+            if (rejectNextCommit) {
+                rejectNextCommit = false
+                return MockResponse().setResponseCode(409)
+            }
             val body = JSONObject(request.body.readUtf8())
             val revision = body.getLong("expected_revision")
             if (revision != (row?.getLong("revision") ?: 0L)) return MockResponse().setResponseCode(409)
@@ -55,6 +71,7 @@ class ExternalDecorationTest {
         readFixture(version = 2, dense = false)
         readFixture(version = 3, dense = true)
         readFixture(version = 4, dense = true)
+        readFixture(version = 5, dense = true)
     }
 
     private fun readFixture(version: Int, dense: Boolean) {
@@ -71,20 +88,28 @@ class ExternalDecorationTest {
             val relay = Relay()
             relay.row = fixture.getJSONObject("row")
             val id = fixture.getString("fileId")
-            relay.objects["https://dav.example/root/dfx-$id-0.avi"] = video
+            val base = if (version >= 5) "https://dav.example/root/dfx-${id.take(2)}" else "https://dav.example/root"
+            relay.objects["$base/dfx-$id-0.avi"] = video
             server.dispatcher = relay
             val api = ExternalLibraries(client(server, fixture.getString("masterKey")))
             val (library, files) = api.snapshot().entries.single()
-            val expected = policy.copy(carrier = "avi", dense = dense)
-            assertEquals(if (version == 4) expected.copy(minKiB = 80, meanKiB = 96, maxKiB = 112, stdKiB = 16)
+            val expected = policy.copy(carrier = "avi", dense = dense, flat = version >= 5)
+            assertEquals(if (version >= 4) expected.copy(minKiB = 80, meanKiB = 96, maxKiB = 112, stdKiB = 16)
                 else expected, library.decoration)
+            assertEquals(if (version >= 5) fixture.getString("mountParentId") else null, library.mountParentId)
             assertEquals(listOf("Trips", "京都"), library.folders.map { it.name })
             val file = files.single()
+            assertEquals(version >= 5, file.bucketed)
             assertEquals(fixture.getString("parentId"), file.parentId)
             assertEquals(fixture.getString("name"), file.name)
             val output = ByteArrayOutputStream()
             api.download(library, file, output)
             assertArrayEquals(WireCrypto.unb64(fixture.getString("plain")), output.toByteArray())
+            // After the first v5 edit, files created by an older client must
+            // still resolve to their original unbucketed paths.
+            api.save(library.copy(name = "Mounted"))
+            api.delete(api.snapshot().keys.single(), file)
+            assertTrue(relay.objects.isEmpty())
         }
     }
 
@@ -101,7 +126,7 @@ class ExternalDecorationTest {
                     WireCrypto.unb64(row.getString("nonce")), aad).decodeToString())
             }
             fun checkVersionGuard(requiredVersion: Int) {
-                assertEquals(requiredVersion, catalog().getInt("version"))
+                assertEquals(5, catalog().getInt("version"))
                 val actual = relay.row!!
                 for (version in 1 until requiredVersion) {
                     val changed = catalog().put("version", version)
@@ -119,18 +144,18 @@ class ExternalDecorationTest {
             assertEquals(bounded, latest().decoration)
             checkVersionGuard(4)
             api.save(latest().copy(decoration = classic))
-            assertEquals(2, catalog().getInt("version"))
+            assertEquals(5, catalog().getInt("version"))
             api.upload(latest(), "classic", "text/plain", bytes.inputStream())
             assertEquals(4, relay.objects.size)
             api.save(latest().copy(decoration = classic.copy(dense = true)))
-            checkVersionGuard(3)
+            checkVersionGuard(5)
             api.save(latest().copy(decoration = bounded.copy(dense = true)))
-            checkVersionGuard(4)
+            checkVersionGuard(5)
             api.upload(latest(), "dense", "text/plain", bytes.inputStream())
             assertEquals(6, relay.objects.size)
             assertEquals(2, relay.objects.values.count { it.size in (70 * 1024)..(74 * 1024) })
             api.save(latest().copy(decoration = null))
-            checkVersionGuard(3) // Only the dense layout still requires a version guard.
+            checkVersionGuard(5) // The files retain their own bucket and layout information.
             val rows = catalog().getJSONArray("files")
             assertFalse(rows.getJSONObject(0).getJSONObject("layout").has("dense"))
             assertTrue(rows.getJSONObject(1).getJSONObject("layout").getBoolean("dense"))
@@ -142,9 +167,9 @@ class ExternalDecorationTest {
             }
             api.delete(library, files.single { it.name == "dense" })
             assertEquals(4, relay.objects.size)
-            assertEquals(2, catalog().getInt("version"))
+            assertEquals(5, catalog().getInt("version"))
             api.delete(latest(), files.single { it.name == "classic" })
-            assertEquals(1, catalog().getInt("version"))
+            assertEquals(5, catalog().getInt("version"))
             assertTrue(relay.objects.isEmpty())
         }
     }
@@ -186,16 +211,19 @@ class ExternalDecorationTest {
             api.upload(latest(), "Private.jpg", "image/jpeg", plain.inputStream(), sub.id)
             val file = api.snapshot().values.single().single()
             assertEquals(sub.id, file.parentId)
+            val base = "https://store.example/root/dfx-${file.id.take(2)}"
+            assertEquals(listOf(base), relay.collections)
             assertEquals(3, relay.objects.size)
             for (i in 0..2) {
-                val bytes = relay.objects.getValue("https://store.example/root/dfx-${file.id}-$i.pdf")
+                val bytes = relay.objects.getValue("$base/dfx-${file.id}-$i.pdf")
                 assertEquals(65648, bytes.size)
                 assertEquals("%PDF-", String(bytes, 0, 5, Charsets.US_ASCII))
             }
             val row = relay.row!!
             val catalog = JSONObject(WireCrypto.open(key, WireCrypto.unb64(row.getString("ciphertext")),
                 WireCrypto.unb64(row.getString("nonce")), "dragonfox.external.v1:${initial.id}".toByteArray()).decodeToString())
-            assertEquals(2, catalog.getInt("version"))
+            assertEquals(5, catalog.getInt("version"))
+            assertTrue(catalog.getJSONArray("files").getJSONObject(0).getBoolean("bucketed"))
             assertFalse(catalog.getJSONArray("folders").getJSONObject(0).has("parentId"))
             assertEquals("[65648,65648,65648]", catalog.getJSONArray("files").getJSONObject(0)
                 .getJSONObject("layout").getJSONArray("targets").toString())
@@ -206,7 +234,7 @@ class ExternalDecorationTest {
             val output = ByteArrayOutputStream()
             api.download(changed, file, output)
             assertArrayEquals(plain, output.toByteArray())
-            val part = relay.objects.getValue("https://store.example/root/dfx-${file.id}-1.pdf")
+            val part = relay.objects.getValue("$base/dfx-${file.id}-1.pdf")
             part[1024] = (part[1024].toInt() xor 1).toByte()
             assertThrows(AEADBadTagException::class.java) { api.download(changed, file, ByteArrayOutputStream()) }
             api.delete(changed, file)
@@ -223,11 +251,12 @@ class ExternalDecorationTest {
             server.dispatcher = relay
             val api = ExternalLibraries(client(server))
             api.save(initial.copy(protocol = "s3", bucket = "bucket", prefix = "prefix", accessKey = "access",
-                secretKey = "secret", decoration = policy.copy(carrier = "png")))
+                secretKey = "secret", decoration = policy.copy(carrier = "png", flat = true)))
             val library = api.snapshot().keys.single()
             val bytes = ByteArray(45000) { it.toByte() }
             api.upload(library, "a/b.png", "image/png", bytes.inputStream())
             val file = api.snapshot().values.single().single()
+            assertFalse(file.bucketed)
             assertEquals(2, relay.objects.size)
             for (i in 0..1) {
                 val png = relay.objects.getValue("https://store.example/root/bucket/prefix/dfx-${file.id}-$i.png")
@@ -238,6 +267,14 @@ class ExternalDecorationTest {
             api.download(library, file, output)
             assertArrayEquals(bytes, output.toByteArray())
             api.delete(library, file)
+            assertTrue(relay.objects.isEmpty())
+            api.save(api.snapshot().keys.single().copy(decoration = null))
+            api.upload(api.snapshot().keys.single(), "test", "text/plain", bytes.inputStream())
+            val raw = api.snapshot().values.single().single()
+            assertTrue(raw.bucketed)
+            assertTrue(relay.collections.isEmpty())
+            assertEquals("https://store.example/root/bucket/prefix/dfx-${raw.id.take(2)}/dfx-${raw.id}-0", relay.objects.keys.single())
+            api.delete(library, raw)
             assertTrue(relay.objects.isEmpty())
         }
     }
@@ -276,6 +313,163 @@ class ExternalDecorationTest {
             }
             assertTrue(relay.objects.isEmpty())
             assertTrue(api.snapshot().values.single().isEmpty())
+        }
+    }
+
+    @Test fun mountedFolderChangesSurviveSettingsEditsAndKeepBothPhysicalLayoutsReadable() {
+        MockWebServer().use { server ->
+            val relay = Relay()
+            server.dispatcher = relay
+            val api = ExternalLibraries(client(server))
+            fun latest() = api.snapshot().keys.single()
+            val parent = java.util.UUID.randomUUID().toString()
+            api.save(initial.copy(mountParentId = parent, decoration = null))
+            val root = api.createFolder(latest(), "Trips")
+            val sub = api.createFolder(latest(), "Kyoto", root)
+            val dest = api.createFolder(latest(), "Photos")
+            val createdAt = Instant.parse("2026-05-01T12:13:00Z")
+            val content = "text".toByteArray()
+            val first = api.upload(latest(), "entry.txt", "text/plain", content.inputStream(), sub, createdAt)
+            assertEquals(createdAt.toString(), first.createdAt)
+            assertTrue(first.bucketed)
+            api.setFolderType(latest(), root, FolderType.PHOTOS)
+            api.setFolderType(latest(), null, FolderType.NORMAL)
+            api.save(latest().copy(name = "Mounted", decoration = DecorationPolicy(flat = true)))
+            val second = api.upload(latest(), "flat.txt", "text/plain", content.inputStream())
+            assertFalse(second.bucketed)
+            assertEquals(1, relay.collections.size)
+            assertEquals(20, relay.objects.getValue("https://store.example/root/dfx-${second.id}-0").size)
+            val originalPaths = relay.objects.keys.toSet()
+            val stale = latest()
+            api.rename(stale, first.id, "new.txt")
+            assertThrows(StatusException::class.java) { api.rename(stale, root, "Ignored") }
+            assertThrows(IllegalArgumentException::class.java) { api.rename(latest(), root, "Photos") }
+            assertThrows(IllegalArgumentException::class.java) { api.move(latest(), listOf(root), sub) }
+            assertThrows(IllegalArgumentException::class.java) { api.move(latest(), listOf(first.id, "unknown"), root) }
+            api.rename(latest(), root, "Albums")
+            api.move(latest(), listOf(root, second.id), dest)
+            val (lib, files) = api.snapshot().entries.single()
+            assertEquals(parent, lib.mountParentId)
+            assertEquals(FolderType.NORMAL, lib.viewMode)
+            assertEquals(ExternalFolder(root, "Albums", dest, FolderType.PHOTOS), lib.folders.single { it.id == root })
+            assertEquals("new.txt", files.single { it.id == first.id }.name)
+            assertEquals(dest, files.single { it.id == second.id }.parentId)
+            assertEquals(originalPaths, relay.objects.keys)
+            for (file in files) {
+                val output = ByteArrayOutputStream()
+                api.download(lib, file, output)
+                assertArrayEquals(content, output.toByteArray())
+            }
+            api.move(lib, listOf(second.id), null)
+            assertNull(api.snapshot().values.single().single { it.id == second.id }.parentId)
+            api.setFolderType(latest(), null, FolderType.AUTO)
+            assertEquals(FolderType.AUTO, latest().viewMode)
+        }
+    }
+
+    @Test fun batchRemovalChecksRevisionAndCanResumeRecursiveDeletionAfterInterruption() {
+        MockWebServer().use { server ->
+            val relay = Relay()
+            server.dispatcher = relay
+            val api = ExternalLibraries(client(server))
+            fun latest() = api.snapshot().keys.single()
+            fun upload(name: String, parent: String? = null) =
+                api.upload(latest(), name, "text/plain", name.byteInputStream(), parent)
+            api.save(initial.copy(decoration = null))
+            val root = api.createFolder(latest(), "Root")
+            val sub = api.createFolder(latest(), "Sub", root)
+            val kept = upload("kept")
+            val other = upload("other")
+            val stale = latest()
+            val nested = upload("nested", sub)
+            val ids = listOf(root, other.id)
+            assertThrows(StatusException::class.java) { api.deleteSelected(stale, ids) }
+            assertThrows(IllegalArgumentException::class.java) { api.deleteSelected(latest(), ids + "unknown") }
+            assertEquals(3, relay.objects.size)
+            relay.failDelete = true
+            assertThrows(IOException::class.java) { api.deleteSelected(latest(), ids) }
+            val (retry, files) = api.snapshot().entries.single()
+            assertEquals(2, retry.folders.size)
+            assertEquals(setOf(other.id, nested.id), files.filter { it.deleting }.map { it.id }.toSet())
+            relay.failDelete = false
+            api.deleteSelected(retry, ids)
+            assertEquals(kept, api.snapshot().values.single().single())
+            assertTrue(latest().folders.isEmpty())
+            assertEquals(1, relay.objects.size)
+        }
+    }
+
+    @Test fun textReplacementUsesNewObjectsAndDoesNotRollbackPublishedDataOnCleanupFailure() {
+        MockWebServer().use { server ->
+            val relay = Relay()
+            server.dispatcher = relay
+            val api = ExternalLibraries(client(server))
+            fun latest() = api.snapshot().keys.single()
+            api.save(initial.copy(decoration = null))
+            val old = api.upload(latest(), "note", "text/plain", "hello".byteInputStream())
+            val stale = latest()
+            api.save(stale.copy(decoration = DecorationPolicy(flat = true)))
+            assertThrows(StatusException::class.java) { api.replaceText(stale, old, "stale") }
+            relay.rejectNextCommit = true
+            assertThrows(StatusException::class.java) { api.replaceText(latest(), old, "conflict") }
+            assertEquals(old, api.snapshot().values.single().single())
+            assertEquals(1, relay.objects.size)
+            relay.failDelete = true
+            val updated = api.replaceText(latest(), old, "changed")
+            assertNotEquals(old.id, updated.id)
+            assertEquals(old.createdAt, updated.createdAt)
+            assertFalse(updated.bucketed)
+            val (current, files) = api.snapshot().entries.single()
+            assertEquals(updated, files.single { !it.deleting })
+            assertEquals(old.copy(deleting = true), files.single { it.deleting })
+            relay.failDelete = false
+            api.delete(current, old)
+            assertEquals(1, relay.objects.size)
+            val output = ByteArrayOutputStream()
+            api.download(latest(), updated, output)
+            assertEquals("changed", output.toString("UTF-8"))
+            val final = api.replaceText(latest(), updated, "complete")
+            assertEquals(final, api.snapshot().values.single().single())
+            assertEquals(1, relay.objects.size)
+        }
+    }
+
+    @Test fun rejectsInvalidV5FieldsAndCanSkipUnreadableCatalogsWithoutHidingRequestFailures() {
+        MockWebServer().use { server ->
+            val relay = Relay()
+            server.dispatcher = relay
+            val api = ExternalLibraries(client(server))
+            assertThrows(IllegalArgumentException::class.java) { api.save(initial.copy(mountParentId = "../external")) }
+            api.save(initial)
+            api.createFolder(api.snapshot().keys.single(), "folder")
+            api.upload(initial, "file", "text/plain", "data".byteInputStream())
+            val aad = "dragonfox.external.v1:${initial.id}".toByteArray()
+            val row = relay.row!!
+            val data = WireCrypto.open(key, WireCrypto.unb64(row.getString("ciphertext")),
+                WireCrypto.unb64(row.getString("nonce")), aad).decodeToString()
+            fun reject(change: (JSONObject) -> Unit) {
+                val altered = JSONObject(data).apply(change)
+                val sealed = WireCrypto.seal(key, altered.toString().toByteArray(), aad)
+                relay.row = JSONObject(row.toString()).put("nonce", WireCrypto.b64(sealed.iv))
+                    .put("ciphertext", WireCrypto.b64(sealed.bytes))
+                assertThrows(IllegalArgumentException::class.java) { api.snapshot() }
+            }
+            reject { it.getJSONObject("config").put("mountParentId", JSONObject.NULL) }
+            reject { it.getJSONObject("config").put("mountParentId", "not-a-uuid") }
+            reject { it.getJSONObject("config").put("viewMode", "auto") }
+            reject { it.getJSONArray("folders").getJSONObject(0).put("viewMode", false) }
+            reject { it.getJSONArray("files").getJSONObject(0).put("bucketed", "true") }
+            reject { it.getJSONObject("config").getJSONObject("decoration").put("flat", 1) }
+            reject { it.put("version", 4) }
+            val invalid = relay.row!!
+            server.dispatcher = okhttp3.mockwebserver.QueueDispatcher()
+            server.enqueue(MockResponse().setBody(JSONArray().put(invalid).put(row).toString()))
+            var skipped = 0
+            assertEquals(initial.id, api.snapshot { skipped++ }.keys.single().id)
+            assertEquals(1, skipped)
+            server.enqueue(MockResponse().setResponseCode(500))
+            assertThrows(StatusException::class.java) { api.snapshot { skipped++ } }
+            assertEquals(1, skipped)
         }
     }
 

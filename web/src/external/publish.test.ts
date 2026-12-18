@@ -33,6 +33,19 @@ describe("publishing uploaded ciphertext", () => {
     expect(deleteFileObjects).not.toHaveBeenCalled();
   });
 
+  it("keeps the physical location on the entry after a concurrent policy and mount change", async () => {
+    const ops = options();
+    const config = { ...library.config, mountParentId: crypto.randomUUID(), decoration: {
+      flat: true, shape: false, carrier: "raw" as const, meanKiB: 1024, stdKiB: 256,
+    } };
+    const uploaded = { ...entry, bucketed: true };
+    ops.save.mockRejectedValueOnce(conflict);
+    ops.latest.mockResolvedValueOnce({ ...library, revision: 2, config, files: [concurrent] });
+    const result = await publishUpload(library, uploaded, ops);
+    expect(result).toMatchObject({ revision: 3, config, files: [concurrent, uploaded] });
+    expect(deleteFileObjects).not.toHaveBeenCalled();
+  });
+
   it("discards uploaded chunks for a cancelled or explicitly rejected commit", async () => {
     const ops = options();
     ops.check.mockImplementationOnce(() => { throw new Error("cancelled"); });

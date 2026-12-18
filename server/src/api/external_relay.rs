@@ -32,7 +32,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 pub fn routes() -> Router<AppState> {
     Router::new().route(
         "/api/external-libraries/:id/object",
-        get(relay).put(relay).delete(relay),
+        get(relay).put(relay).delete(relay).post(relay),
     )
 }
 
@@ -140,6 +140,17 @@ fn valid_probe_name(name: &str) -> bool {
         .is_some_and(valid_id)
 }
 
+// The only WebDAV collections a mounted library may create are the 256
+// generated buckets. Never allow object operations on a whole collection.
+fn valid_bucket(name: &str) -> bool {
+    name.strip_prefix("dfx-").is_some_and(|suffix| {
+        suffix.len() == 2
+            && suffix
+                .bytes()
+                .all(|c| matches!(c, b'a'..=b'f' | b'0'..=b'9'))
+    })
+}
+
 fn valid_object_name(name: &str) -> bool {
     let Some((name, _)) = object_type(name) else {
         return false;
@@ -238,7 +249,9 @@ fn provider_error(method: &Method, status: StatusCode) -> Response {
         300..=399 => "redirect",
         401 => "auth",
         403 => "forbidden",
-        404 if *method != Method::PUT => return storage_error(StatusCode::NOT_FOUND, "missing"),
+        404 if matches!(*method, Method::GET | Method::DELETE) => {
+            return storage_error(StatusCode::NOT_FOUND, "missing")
+        }
         404 | 409 => "path",
         405 | 501 => "unsupported",
         408 | 504 => "timeout",
@@ -270,12 +283,18 @@ async fn relay(
     request: Request,
 ) -> Result<Response, ApiError> {
     let method = request.method().clone();
-    if !matches!(method, Method::GET | Method::PUT | Method::DELETE) {
+    if !matches!(
+        method,
+        Method::GET | Method::PUT | Method::DELETE | Method::POST
+    ) {
         return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
     }
     // Catalog IDs must be UUIDs. The reserved 'probe' path supports drafts and
     // cannot access real chunks, even if a client supplies a known chunk URL.
     let probe = id == "probe";
+    if probe && method == Method::POST {
+        return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
+    }
     if !probe {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM external_libraries \
@@ -314,7 +333,9 @@ async fn relay(
     } else {
         request
     };
-    let valid_name = if probe {
+    let valid_name = if method == Method::POST {
+        valid_bucket
+    } else if probe {
         valid_probe_name
     } else {
         valid_object_name
@@ -340,6 +361,26 @@ async fn forward(
     max: usize,
     read_limit: usize,
 ) -> Result<Response, ApiError> {
+    // POST on a bucket is a bodyless, idempotent "ensure collection" call.
+    // Apply the same destination and credential checks as transfers.
+    if request.method() == Method::POST {
+        let method = Method::from_bytes(b"MKCOL").expect("valid WebDAV method");
+        let remote = client
+            .request(method.clone(), url)
+            .headers(storage_headers(request.headers())?)
+            .send()
+            .await;
+        return Ok(match remote {
+            Ok(response)
+                if response.status().is_success()
+                    || response.status() == StatusCode::METHOD_NOT_ALLOWED =>
+            {
+                StatusCode::NO_CONTENT.into_response()
+            }
+            Ok(response) => provider_error(&method, response.status()),
+            Err(e) => transport_error(&e),
+        });
+    }
     let method = request.method().clone();
     let mime = url
         .path_segments()
@@ -454,6 +495,46 @@ mod tests {
         let response = provider_error(&Method::DELETE, StatusCode::NOT_FOUND);
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_storage_error(response, "missing").await;
+    }
+
+    #[tokio::test]
+    async fn only_catalogs_can_ensure_generated_bucket_collections() {
+        for suffix in 0..=255 {
+            let name = format!("dfx-{suffix:02x}");
+            assert!(valid_bucket(&name));
+            assert!(!valid_object_name(&name));
+            assert!(!valid_probe_name(&name));
+        }
+        for name in [
+            "dfx-0",
+            "dfx-0G",
+            "dfx-ff0",
+            "dfx-%ff",
+            "dfx-aa/",
+            "dfx-aa.png",
+            "..",
+        ] {
+            assert!(!valid_bucket(name));
+        }
+        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        let state = AppState::new(Arc::new(crate::config::Settings::default()), pool);
+        let request = Request::builder()
+            .method(Method::POST)
+            .header("x-df-target", "https://example.org/dav/dfx-0a")
+            .body(Body::empty())
+            .unwrap();
+        let response = relay(
+            State(state),
+            AuthUser {
+                user_id: "alice".into(),
+                device_id: "test".into(),
+            },
+            Path("probe".to_string()),
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
     #[tokio::test]
@@ -634,6 +715,21 @@ mod tests {
         let cipher = vec![0xab; 4096];
         let origin = Router::new()
             .route(
+                "/dfx-00",
+                axum::routing::any(
+                    |method: Method, headers: HeaderMap, body: Bytes| async move {
+                        assert_eq!(method.as_str(), "MKCOL");
+                        assert_eq!(headers[header::AUTHORIZATION], "Basic cGFzczpwYXNz");
+                        assert!(body.is_empty());
+                        StatusCode::CREATED
+                    },
+                ),
+            )
+            .route(
+                "/dfx-01",
+                axum::routing::any(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+            )
+            .route(
                 "/object.pdf",
                 put(|headers: HeaderMap, _: Bytes| async move {
                     assert_eq!(headers[header::CONTENT_TYPE], "application/pdf");
@@ -687,6 +783,19 @@ mod tests {
             .unwrap();
         let url = |path: &str| Url::parse(&format!("http://{address}/{path}")).unwrap();
         let empty = || Request::new(Body::empty());
+
+        for bucket in ["dfx-00", "dfx-01"] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .header(header::AUTHORIZATION, "Bearer drive-session")
+                .header("x-df-authorization", "Basic cGFzczpwYXNz")
+                .body(Body::empty())
+                .unwrap();
+            let response = forward(&client, url(bucket), request, MAX_OBJECT, MAX_OBJECT)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        }
 
         // Both Content-Length and lengthless browser/proxy uploads must work.
         let document = Request::builder()

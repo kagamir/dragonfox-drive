@@ -9,6 +9,8 @@ import { displayMime } from "@/util/media";
 import { embeddedJpeg, resizePhoto } from "@/util/photoThumbnail";
 import { useAuthStore } from "./auth";
 import { useFilesStore } from "./files";
+import { isMounted } from "@/util/mountId";
+import { useMountsStore } from "./mounts";
 
 const LARGE_PHOTO = 16 * 1024 * 1024;
 // Offer these formats to the browser's native image decoder. SVG uses the
@@ -53,7 +55,8 @@ export const useThumbnailsStore = defineStore("thumbnails", () => {
   }
 
   async function build(meta: FileMeta, signal: AbortSignal): Promise<Blob | null> {
-    const { fileKey, manifest } = await files.unlockFile(meta);
+    const mounted = isMounted(meta.id) ? useMountsStore().open(meta.id) : undefined;
+    const { fileKey, manifest } = mounted ?? await files.unlockFile(meta);
     const type = thumbnailMime(manifest.mime, manifest.name);
     const size = manifest.size;
     if (!type || !Number.isSafeInteger(size) || size <= 0 || size !== meta.total_size ||
@@ -64,14 +67,19 @@ export const useThumbnailsStore = defineStore("thumbnails", () => {
     const parts: Blob[] = [];
     for (let i = 0; i < meta.chunk_count; i++) {
       signal.throwIfAborted();
-      const response = await filesApi.getChunk(meta.id, i, signal);
       const expected = Math.min(FILE_CHUNK_SIZE, size - i * FILE_CHUNK_SIZE) + 16;
-      const declared = response.headers.get("Content-Length");
-      if (declared !== null && Number(declared) !== expected) {
-        await response.body?.cancel();
-        return null;
+      let ciphertext: Uint8Array;
+      if (mounted) {
+        ciphertext = await mounted.fetchChunk(i, signal);
+      } else {
+        const response = await filesApi.getChunk(meta.id, i, signal);
+        const declared = response.headers.get("Content-Length");
+        if (declared !== null && Number(declared) !== expected) {
+          await response.body?.cancel();
+          return null;
+        }
+        ciphertext = new Uint8Array(await response.arrayBuffer());
       }
-      const ciphertext = new Uint8Array(await response.arrayBuffer());
       if (ciphertext.byteLength !== expected) return null;
       signal.throwIfAborted();
       const plain = await cryptoApi.decryptChunk(fileKey, iv, i, ciphertext, manifest.content_id);

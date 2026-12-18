@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { setAuthToken } from "@/api/client";
 import type { ExternalLibrary } from "./catalog";
 import { directFetch } from "./directFetch";
-import { deleteChunk, getChunk, putChunk, validateConfig } from "./transport";
+import { deleteChunk, getChunk, prepareBucket, putChunk, validateConfig } from "./transport";
 
 vi.mock("./directFetch", () => ({ directFetch: vi.fn() }));
 const dav: ExternalLibrary = {
@@ -22,6 +22,29 @@ afterEach(() => {
 });
 
 describe("external object transports", () => {
+  it("creates a generated DAV bucket through the authenticated relay", async () => {
+    setAuthToken("dragonfox-session");
+    const local = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", local);
+    const relay = { ...dav, config: { ...dav.config, mode: "relay" as const } };
+    await prepareBucket(relay, fileId);
+    await putChunk(relay, fileId, 0, new Uint8Array(16), undefined, "raw", true);
+    const [url, init] = local.mock.calls[0]!;
+    expect(url).toBe(`/api/external-libraries/${dav.id}/object`);
+    expect(init.method).toBe("POST");
+    expect(init.body).toBeUndefined();
+    expect(init.headers).toMatchObject({
+      "X-DF-Target": "https://store.example/files/dfx-ab", "X-DF-Authorization": "Basic YTpwdw==",
+      Authorization: "Bearer dragonfox-session",
+    });
+    expect(local.mock.calls[1]![1].headers["X-DF-Target"]).toBe(`https://store.example/files/dfx-ab/dfx-${fileId}-0`);
+    await expect(prepareBucket({ ...relay, id: "probe" }, fileId)).rejects.toThrow("ID");
+    await expect(prepareBucket(relay, "../file")).rejects.toThrow("identity");
+    await prepareBucket(signed, fileId);
+    expect(local).toHaveBeenCalledTimes(2);
+    expect(directFetch).not.toHaveBeenCalled();
+  });
+
   it("sends WebDAV Basic credentials only to the configured URL", async () => {
     setAuthToken("dragonfox-session");
     const local = vi.fn();

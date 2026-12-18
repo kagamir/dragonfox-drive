@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { clearRefreshToken } from "@/api/client";
 import { FILE_CHUNK_SIZE } from "@/crypto/file";
 import type { ExternalLibrary } from "./catalog";
-import { deleteFileObjects, downloadFile, uploadFile } from "./files";
+import { chunkReader, deleteFileObjects, downloadFile, uploadFile } from "./files";
 import { directFetch } from "./directFetch";
 
 vi.mock("./directFetch", () => ({ directFetch: vi.fn() }));
@@ -29,12 +30,39 @@ it("round-trips an empty file as an authenticated object", async () => {
   expect(objects.size).toBe(0);
 });
 
+it("defaults to bucketed storage and preserves the file location when switching policies", async () => {
+  vi.mocked(directFetch).mockResolvedValueOnce(new Response(null, { status: 405 }));
+  const flat = { ...library, config: { ...library.config,
+    decoration: { shape: false, meanKiB: 1024, stdKiB: 256, carrier: "raw" as const, flat: true } } };
+  const old = await uploadFile(library, new File(["first"], "first.txt"));
+  const fresh = await uploadFile(flat, new File(["second"], "second.txt"));
+  const bucket = `${library.config.endpoint}/dfx-${old.id.slice(0, 2)}`;
+  expect(old.bucketed).toBe(true);
+  expect(fresh.bucketed).toBeUndefined();
+  expect(vi.mocked(directFetch).mock.calls.map(([url, init]) => [init.method, url])).toEqual([
+    ["MKCOL", bucket], ["PUT", `${bucket}/dfx-${old.id}-0`], ["PUT", `${library.config.endpoint}/dfx-${fresh.id}-0`],
+  ]);
+  expect(await (await downloadFile(flat, old)).text()).toBe("first");
+  expect(await (await downloadFile(library, fresh)).text()).toBe("second");
+  await deleteFileObjects(flat, old);
+  await deleteFileObjects(library, fresh);
+  expect(objects.size).toBe(0);
+});
+
+it("stops before uploading or deleting data if WebDAV collection creation fails", async () => {
+  vi.mocked(directFetch).mockResolvedValueOnce(new Response(null, { status: 403 }));
+  await expect(uploadFile(library, new File(["content"], "file.txt"))).rejects.toMatchObject({ method: "MKCOL", code: "forbidden" });
+  expect(directFetch).toHaveBeenCalledTimes(1);
+});
+
 it("encrypts multiple independently verified chunks and rejects a substituted tag", async () => {
   const plaintext = new Uint8Array(FILE_CHUNK_SIZE + 9).fill(42);
   const entry = await uploadFile(library, new File([plaintext], "private-name.txt", { type: "text/plain", lastModified: 1000 }));
   const [[firstUrl, first], [lastUrl, last]] = [...objects.entries()];
-  expect(firstUrl).toMatch(/\/dfx-[0-9a-f]{32}-0$/);
-  expect(lastUrl).toMatch(/\/dfx-[0-9a-f]{32}-1$/);
+  const bucket = `${library.config.endpoint}/dfx-${entry.id.slice(0, 2)}`;
+  expect(firstUrl).toBe(`${bucket}/dfx-${entry.id}-0`);
+  expect(lastUrl).toBe(`${bucket}/dfx-${entry.id}-1`);
+  expect(vi.mocked(directFetch).mock.calls.map(([, init]) => init.method)).toEqual(["MKCOL", "PUT", "PUT"]);
   expect(entry.createdAt).toBe("1970-01-01T00:00:01.000Z");
   expect(first.length).toBe(FILE_CHUNK_SIZE + 16);
   expect(first.slice(0, 32)).not.toEqual(plaintext.slice(0, 32));
@@ -67,6 +95,7 @@ it("reads the shared Android and Web catalog and ciphertext fixture", async () =
   vi.mocked(directFetch).mockResolvedValue(new Response(fromBase64(fixture.chunk)));
   const plain = await downloadFile({ ...decoded, config: { ...decoded.config, mode: "direct" } }, entry);
   expect(new Uint8Array(await plain.arrayBuffer())).toEqual(fromBase64(fixture.plain));
+  expect(vi.mocked(directFetch).mock.calls[0]![0]).toBe(`${decoded.config.endpoint}/dfx-${entry.id}-0`);
 });
 
 it.each([
@@ -77,11 +106,12 @@ it.each([
   ["pdf", ".pdf", "application/pdf", 1024, 65648],
 ] as const)("stores shaped %s pieces in a flat collection and reads using the saved layout", async (carrier, ext, mime, payloadOffset, target) => {
   const folder = { id: "de".repeat(16), name: "Private folder" };
-  const decoration = { shape: true, carrier, meanKiB: 64, stdKiB: 0 };
+  const decoration = { shape: true, carrier, meanKiB: 64, stdKiB: 0, flat: true };
   const decorated = { ...library, config: { ...library.config, decoration }, folders: [folder] };
   const data = new Uint8Array(150_000).fill(42);
   const file = new File([data], "private name.txt");
   const entry = await uploadFile(decorated, file, undefined, undefined, folder.id);
+  expect(entry.bucketed).toBeUndefined();
   expect(entry.parentId).toBe(folder.id);
   expect(objects.size).toBeGreaterThan(1);
   expect(entry.layout).toEqual({ carrier, targets: Array(objects.size).fill(target) });
@@ -126,10 +156,22 @@ it("preserves authentication boundaries and fills the last piece of each GCM chu
   data[FILE_CHUNK_SIZE] = 12;
   const entry = await uploadFile({ ...library, config: { ...library.config, decoration } }, new File([data], "a"));
   expect(entry.layout?.targets).toEqual(new Array(6).fill(1024 * 1024));
+  const read = chunkReader(library, entry);
+  vi.mocked(directFetch).mockClear();
+  for (const index of [-1, 0.5, NaN, 2]) await expect(read(index)).rejects.toThrow("index");
+  await expect(read(0, AbortSignal.abort())).rejects.toMatchObject({ name: "AbortError" });
+  expect(directFetch).not.toHaveBeenCalled();
+  // Seek to the final chunk before reading any of the first five pieces.
+  const tail = await read(1);
+  expect(tail).toHaveLength(17 + 16);
+  expect(directFetch).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(directFetch).mock.calls[0]![0]).toBe(`${library.config.endpoint}/dfx-${entry.id.slice(0, 2)}/dfx-${entry.id}-5`);
   const recovered = new Uint8Array(await (await downloadFile(library, entry)).arrayBuffer());
   expect(recovered.length).toBe(data.length);
   expect(recovered[FILE_CHUNK_SIZE]).toBe(12);
   expect(recovered[FILE_CHUNK_SIZE - 1]).toBe(31);
+  clearRefreshToken();
+  await expect(read(0)).rejects.toThrow("Account changed");
 });
 
 it("cleans up every attempted carrier after a lost response", async () => {
@@ -163,8 +205,9 @@ it("performs no transfer for malformed layouts or missing destinations", async (
   expect(directFetch).not.toHaveBeenCalled();
 });
 
-it.each([2, 3, 4])("reads shared v%d catalog and recovers a nested file from recorded AVI pixels", async version => {
-  const { default: fixture } = version === 4
+it.each([2, 3, 4, 5])("reads shared v%d catalog and recovers a nested file from recorded AVI pixels", async version => {
+  const { default: fixture } = version === 5
+    ? await import("../../../docs/fixtures/external-library-v5.json") : version === 4
     ? await import("../../../docs/fixtures/external-library-v4.json") : version === 3
     ? await import("../../../docs/fixtures/external-library-v3.json")
     : await import("../../../docs/fixtures/external-library-v2.json");
@@ -178,19 +221,24 @@ it.each([2, 3, 4])("reads shared v%d catalog and recovers a nested file from rec
   expect(decoded.folders?.find(folder => folder.id === entry.parentId)?.name).toBe("京都");
   expect(entry.layout?.dense ?? false).toBe(version >= 3);
   expect(decoded.config.decoration?.dense ?? false).toBe(version >= 3);
-  if (version === 4) expect(decoded.config.decoration).toMatchObject({ minKiB: 80, maxKiB: 112 });
+  if (version >= 4) expect(decoded.config.decoration).toMatchObject({ minKiB: 80, maxKiB: 112 });
+  expect(decoded.config.mountParentId).toBe("mountParentId" in fixture ? fixture.mountParentId : undefined);
+  expect(entry.bucketed ?? false).toBe(version === 5);
+  expect(decoded.config.decoration?.flat ?? false).toBe(version === 5);
   const media = encodePart("avi", fixture.target, new Uint8Array([0]), version >= 3);
   expect(media.length).toBe(fixture.mediaSize);
   media.set(fromBase64(fixture.firstPixels), 232);
   vi.mocked(directFetch).mockResolvedValue(new Response(media));
   const plain = await downloadFile({ ...decoded, config: { ...decoded.config, mode: "direct" } }, entry);
   expect(new Uint8Array(await plain.arrayBuffer())).toEqual(fromBase64(fixture.plain));
+  const path = version === 5 ? "/dfx-b7" : "";
+  expect(vi.mocked(directFetch).mock.calls[0]![0]).toBe(`${decoded.config.endpoint}${path}/dfx-${entry.id}-0.avi`);
 });
 
 it.each([false, true])("round-trips a PNG across deflate blocks through signed S3 relay (dense=%s)", async dense => {
   const remote: ExternalLibrary = { ...library, config: {
     name: "Bucket", protocol: "s3", endpoint: "https://s3.example", mode: "relay",
-    bucket: "images", prefix: "flat", accessKeyId: "example", secretAccessKey: "test",
+    bucket: "images", prefix: "media", accessKeyId: "example", secretAccessKey: "test",
     decoration: { shape: false, carrier: "png", meanKiB: 512, stdKiB: 0, dense },
   } };
   const relay = vi.fn(async (path: string, init: RequestInit) => {
@@ -199,7 +247,7 @@ it.each([false, true])("round-trips a PNG across deflate blocks through signed S
     expect(headers.get("X-DF-Authorization")).toMatch(/^AWS4-HMAC-SHA256 /);
     if (init.method === "PUT") expect(headers.get("Content-Type")).toBe("image/png");
     const url = headers.get("X-DF-Target")!;
-    expect(url).toMatch(/^https:\/\/s3\.example\/images\/flat\/dfx-[0-9a-f]{32}-0\.png$/);
+    expect(url).toMatch(/^https:\/\/s3\.example\/images\/media\/dfx-([0-9a-f]{2})\/dfx-\1[0-9a-f]{30}-0\.png$/);
     return provider(url, init);
   });
   vi.stubGlobal("fetch", relay);

@@ -49,18 +49,52 @@ describe("encrypted external tree", () => {
     layout: { carrier: "pdf" as const, targets: [65536, 65536] },
   };
 
-  it("seals logical folders, object maps and independent future settings in a v2 catalog", async () => {
-    const decoration = { shape: true, carrier: "avi" as const, meanKiB: 512, stdKiB: 128 };
-    const source = { ...library, folders: [nested, folder], files: [file], config: { ...library.config, decoration } };
+  it("seals the mount, views, mixed layouts and future upload policy in a v5 catalog", async () => {
+    const decoration = { shape: true, carrier: "avi" as const, meanKiB: 512, stdKiB: 128, flat: true };
+    const config = { ...library.config, decoration, mountParentId: crypto.randomUUID(), viewMode: "normal" as const };
+    const source: ExternalLibrary = { ...library, folders: [{ ...nested, viewMode: "photos" }, folder],
+      files: [file, { ...file, id: "bc".repeat(16), bucketed: true, deleting: true }], config };
     const put = vi.spyOn(http, "put").mockResolvedValue(Response.json({ revision: 7 }));
     const updated = await saveLibrary(key, source);
     const body = put.mock.calls[0]![1] as { nonce: string; ciphertext: string };
     expect(JSON.stringify(body)).not.toContain(folder.name);
+    expect(JSON.stringify(body)).not.toContain(config.mountParentId);
     const row = { ...body, id: library.id, revision: 7 };
     const aad = new TextEncoder().encode(`dragonfox.external.v1:${library.id}`);
     const plain = await decrypt(key, fromBase64(row.ciphertext), fromBase64(row.nonce), aad);
-    expect(JSON.parse(new TextDecoder().decode(plain)).version).toBe(2);
+    expect(JSON.parse(new TextDecoder().decode(plain)).version).toBe(5);
     await expect(openLibrary(key, row)).resolves.toEqual(updated);
+  });
+
+  it("rejects malformed layout flags, mount IDs and view modes before publishing", async () => {
+    const put = vi.spyOn(http, "put");
+    for (const mountParentId of [null, "", 1, folder.id, "../folder", library.id.toUpperCase()]) {
+      await expect(saveLibrary(key, { ...library, config: { ...library.config, mountParentId: mountParentId as string } }))
+        .rejects.toThrow("mount");
+    }
+    for (const bucketed of [null, 0, "false"]) {
+      await expect(saveLibrary(key, { ...library, files: [{ ...file, parentId: undefined, bucketed: bucketed as boolean }] }))
+        .rejects.toThrow("bucket");
+    }
+    await expect(saveLibrary(key, { ...library, config: { ...library.config, viewMode: "grid" as never } })).rejects.toThrow("view mode");
+    await expect(saveLibrary(key, { ...library, folders: [{ ...folder, viewMode: null as never }] })).rejects.toThrow("view mode");
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  it("forbids v5 mount and directory fields in catalogs readable by older writers", async () => {
+    const aad = new TextEncoder().encode(`dragonfox.external.v1:${library.id}`);
+    const config = library.config;
+    for (const change of [
+      { config: { ...config, mountParentId: crypto.randomUUID() } },
+      { config: { ...config, decoration: { carrier: "raw", shape: false, meanKiB: 512, stdKiB: 0, flat: false } } },
+      { files: [{ ...file, parentId: undefined, bucketed: true }] },
+    ]) {
+      const bytes = new TextEncoder().encode(JSON.stringify({ version: 4, config, files: [], ...change }));
+      const invalid = await encrypt(key, bytes, aad);
+      await expect(openLibrary(key, {
+        id: library.id, revision: 7, nonce: toBase64(invalid.iv), ciphertext: toBase64(invalid.ciphertext),
+      })).rejects.toThrow("v5");
+    }
   });
 
   it("requires v3 for a dense policy or any dense file, even during deletion", async () => {
@@ -78,7 +112,7 @@ describe("encrypted external tree", () => {
       const row = { ...body, id: library.id, revision: 7 };
       const plain = await decrypt(key, fromBase64(row.ciphertext), fromBase64(row.nonce), aad);
       const catalog = JSON.parse(new TextDecoder().decode(plain));
-      expect(catalog.version).toBe(3);
+      expect(catalog.version).toBe(5);
       await expect(openLibrary(key, row)).resolves.toEqual(updated);
       for (const version of [1, 2]) {
         const invalid = await encrypt(key, new TextEncoder().encode(JSON.stringify({ ...catalog, version })), aad);
@@ -89,7 +123,7 @@ describe("encrypted external tree", () => {
     }
   });
 
-  it("requires v4 only while the library has custom size limits", async () => {
+  it("retains the v4 minimum for custom bounds when reading older catalogs", async () => {
     const put = vi.spyOn(http, "put");
     const aad = new TextEncoder().encode(`dragonfox.external.v1:${library.id}`);
     const defaults = { shape: true, meanKiB: 1024, stdKiB: 256, carrier: "png" as const, minKiB: 64, maxKiB: 4096 };
@@ -103,8 +137,12 @@ describe("encrypted external tree", () => {
       const row = { ...body, id: library.id, revision: 7 };
       const plain = await decrypt(key, fromBase64(row.ciphertext), fromBase64(row.nonce), aad);
       const catalog = JSON.parse(new TextDecoder().decode(plain));
-      expect(catalog.version).toBe(expected);
+      expect(catalog.version).toBe(5);
       await expect(openLibrary(key, row)).resolves.toEqual(updated);
+      const legacy = await encrypt(key, new TextEncoder().encode(JSON.stringify({ ...catalog, version: expected })), aad);
+      await expect(openLibrary(key, {
+        ...row, nonce: toBase64(legacy.iv), ciphertext: toBase64(legacy.ciphertext),
+      })).resolves.toEqual(updated);
       if (expected === 4) {
         const old = await encrypt(key, new TextEncoder().encode(JSON.stringify({ ...catalog, version: 3 })), aad);
         await expect(openLibrary(key, {

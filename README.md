@@ -44,9 +44,17 @@ A self-hosted, end-to-end encrypted cloud drive. Organize files, share links, an
 In the web app, open **Settings → External libraries**. On Android, open
 **Account → External libraries**. Add an existing HTTPS WebDAV collection or
 an S3-compatible endpoint, bucket, region and optional object prefix. S3 uses
-path-style addressing and Signature Version 4. Open the library from the file
-browser to upload, download or delete files. Signing in on another device
-unlocks the same connections and file list.
+path-style addressing and Signature Version 4. Choose a local mount folder,
+or leave it at the root. The library appears under its own name in **My files**
+on the web and **Home** on Android. The mount follows the local folder when
+you move or rename it. If you delete its parent, the library returns to the
+root with its contents intact.
+
+Browse, preview, upload, download and manage files there. Move items within
+the same library. To move the whole mount, change its parent in the connection
+settings or move the library folder in the file browser. Public links and
+Android automatic sync use local storage. Update all clients before making
+changes to a library. Older clients cannot open the new v5 index.
 
 | Transfer mode | File data path | Setup |
 | --- | --- | --- |
@@ -81,18 +89,16 @@ files in the bucket or WebDAV collection stay outside its catalog.
 
 Open **Settings → Local storage** on the web or **Account → Local storage** on
 Android. For WebDAV and S3, edit the connection in **External libraries**.
-Each location has its own size and media settings. Changes apply to new uploads
-across devices. Existing files, resumed uploads and in-place edits keep their
-original encoding.
+Each location has its own directory, size and media settings. Changes apply
+to new uploads across devices. Existing objects stay at their original paths.
 
-All local objects live directly in `blobs/`. Each external library uses one
-collection or prefix. Create nested folders in the app as usual. Back up the
-database and blobs together before upgrading. The server moves older sharded
-chunks into the flat directory in the background while serving requests.
-You can use the drive as soon as `/api/health` returns `ok`.
+You can configure each setting independently.
 
-The two settings work independently.
-
+- **Flatten directories** is off by default. Local storage and external
+  libraries distribute new objects across up to 256 buckets. Enable it to
+  use one directory or prefix. Both layouts support nested folders in the
+  app. Bucketed WebDAV storage requires `MKCOL` permission. For direct web
+  transfers allow that method in the provider's CORS policy too.
 - **Shape object sizes** by setting the minimum, maximum, mean and standard
   deviation in KiB. The graph previews the distribution within the selected
   range (default 64–4096 KiB). Keep the mean between the limits. A standard

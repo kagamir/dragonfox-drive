@@ -215,13 +215,11 @@ PUT accepts the complete policy and returns the saved value. Defaults are
 - `carrier` accepts `raw`, `png`, `bmp`, `avi` or `pdf`. Media carriers embed ciphertext and any random padding in pixel samples. Store objects byte for byte. Image optimization and video transcoding can destroy data.
 - `dense` is an optional boolean. Omission means false, including for old policies. Set it to true to use 8 bits per color sample for media. The server rejects true with `raw` and omits the field when false.
 
-All accounts store objects directly under `<data_dir>/blobs/`. The API has
-no directory-layout setting. Encrypted folders and logical moves never affect
-physical paths. The server migrates old shards in the background. File and
-share downloads can read both layouts during the migration. Ciphertext stays
-unchanged. The server creates a hard link or verifies a copy, then commits
-the new mapping to SQLite before removing the old name. Failed migrations
-leave the source in place and log a warning for retry at the next startup.
+- `flat` is an optional boolean, omitted when false. By default the first two hex digits of each local object name select a directory below `<data_dir>/blobs/`. Set `flat` to true to write directly into `blobs/`.
+
+Encrypted folders and logical moves never affect physical paths. Existing
+flat objects and legacy shards remain readable at their recorded locations.
+No migration is required when switching this option.
 
 File creation snapshots the policy. A later change affects future files only,
 including uploads from Android. Resume and in-place edits use the original
@@ -605,6 +603,7 @@ ciphertexts use standard padded Base64.
 | PUT | `/api/external-libraries/:id` | `{expected_revision,nonce,ciphertext}` | `{revision}` |
 | DELETE | `/api/external-libraries/:id?revision=N` | — | 204 |
 | GET / PUT / DELETE | `/api/external-libraries/:id/object` | Relay headers, with binary ciphertext on PUT | Binary ciphertext on GET, 204 on successful PUT or DELETE |
+| POST | `/api/external-libraries/:id/object` | Relay headers for a generated WebDAV bucket, no body | 204 after ensuring the collection exists |
 | GET / PUT / DELETE | `/api/external-libraries/probe/object` | Same relay headers, with temporary test data on PUT | Test data on GET, 204 on successful PUT or DELETE |
 
 Use expected revision 0 to create a library. Each successful write advances
@@ -619,8 +618,15 @@ or SigV4 header in `X-DF-Authorization`. For S3 it also forwards
 address and rejects redirects. Direct mode sends provider headers straight to
 the configured endpoint.
 
-For saved libraries the final URL component must be `dfx-<id>-<index>` with an optional lowercase
-`.png`, `.bmp`, `.avi` or `.pdf` suffix. The ID is 32 lowercase hex digits and the
+For bucketed WebDAV writes, clients first ensure the collection exists
+with `MKCOL`. The relay accepts a POST only for a saved library and a path
+ending in `dfx-` followed by two lowercase hex digits. It sends a bodyless
+`MKCOL` and accepts a successful response or 405 for an existing collection.
+S3 uses the same prefix in the signed object path without creating a directory.
+
+For GET, PUT and DELETE in saved libraries the final URL component must be
+`dfx-<id>-<index>` with an optional lowercase `.png`, `.bmp`, `.avi` or
+`.pdf` suffix. The ID is 32 lowercase hex digits and the
 physical index is a canonical unsigned 32-bit decimal. The relay derives the
 upstream PUT content type from the suffix. Download responses to the app
 remain `application/octet-stream`. Both transfer modes use the same

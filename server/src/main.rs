@@ -81,7 +81,7 @@ async fn main() -> Result<()> {
         if let Err(error) = storage::maintain(&state).await {
             tracing::warn!(
                 ?error,
-                "storage cleanup or migration incomplete, retrying on next startup"
+                "storage cleanup incomplete, retrying on next startup"
             );
         }
     });

@@ -5,6 +5,20 @@ const url = "https://storage.example/library/dfx-0123456789abcdef0123456789abcde
 
 afterEach(() => vi.unstubAllGlobals());
 
+it("allows MKCOL only for generated WebDAV bucket names and without a body", async () => {
+  const send = vi.fn().mockResolvedValue(new Response(null, { status: 201 }));
+  vi.stubGlobal("fetch", send);
+  const bucket = "https://storage.example/library/dfx-a3";
+  const input = { url: bucket, method: "MKCOL" as const, headers: { Authorization: "Basic dTpw" } };
+  await expect(directObjectRequest(input)).resolves.toEqual({ status: 201 });
+  expect(send.mock.calls[0]![1]).toMatchObject({ method: "MKCOL", redirect: "manual", credentials: "omit" });
+  for (const patch of [
+    { url }, { url: bucket + "/" }, { url: bucket + "b" }, { url: bucket.replace("a3", "AA") },
+    { body: "data" }, { headers: { Authorization: "AWS4-HMAC-SHA256 signed" } }, { method: "DELETE" as const },
+  ]) await expect(directObjectRequest({ ...input, ...patch })).rejects.toThrow();
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
 it("confines provider credentials to the original HTTPS object request", async () => {
   const send = vi.fn().mockResolvedValue(new Response(new Uint8Array([1, 2])));
   vi.stubGlobal("fetch", send);

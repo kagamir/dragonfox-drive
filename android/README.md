@@ -39,15 +39,22 @@ Open **Account** to change the theme, scan interval or maximum folder depth, che
 
 In **Account → Local storage**, choose the layout for new uploads, including
 automatic backups. In **Account → External libraries**, edit a WebDAV or S3
-connection to set its own size distribution or media carrier. You can create
-folders inside an external library without creating provider directories.
+connection. Choose a local mount folder to display the library in **Home**.
+The default location is the root. Deleting the parent returns the library
+to the root and keeps its files. Use the usual file and gallery views for
+browsing, previews and transfers. Moves stay within a library. Sharing and
+automatic backups use local storage.
+
+**Flatten directories** is off by default. New objects use hash buckets.
+Turn it on to place them in a single directory. This setting is independent
+for each location. Existing files keep their original physical layout.
 With size shaping enabled, set the minimum and maximum object sizes
 (default 64–4096 KiB) and a mean within that range. The limits include
 media headers and padding. The graph updates as you edit the values.
 Format buttons estimate how much of a full object can hold encrypted data.
 **Dense data format** doubles pixel capacity and produces colored noise.
-Update the server and all clients first. Dense packing requires external
-catalog version 3 or later. Custom size limits require version 4.
+Update the server and all clients before editing a library or its contents.
+The first write saves a v5 catalog, which older clients cannot open.
 See [storage layout and limits](../docs/storage-decoration.md).
 
 ## Publishing APKs

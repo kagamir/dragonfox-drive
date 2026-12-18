@@ -1,6 +1,6 @@
 <resources>
     <string name="storage_local">本地存储</string>
-    <string name="storage_summary">文件大小整形和隐写</string>
+    <string name="storage_summary">目录布局、文件大小整形和隐写</string>
     <string name="storage_title">加密文件装饰</string>
     <string name="storage_scope">对所有设备新上传的文件生效。已存储的文件保留原有格式。</string>
     <string name="storage_save">保存设置</string>
@@ -20,6 +20,8 @@
     <string name="storage_data_share">按 %1$d KiB 估算满载时的有效数据占比。填充会降低实际占比。</string>
     <string name="storage_dense">稠密数据格式</string>
     <string name="storage_dense_hint">开启后，RGB 各通道的 8 位全部用于存储，容量翻倍，画面会变成彩色噪点。</string>
-    <string name="storage_library_upgrade">保存前请更新所有客户端，旧版将无法打开使用这些设置的外部库。</string>
+    <string name="storage_library_upgrade">请先更新所有客户端，旧版将无法打开保存后的外部库。</string>
     <string name="storage_media">实际大小在所选范围内按完整像素行调整。编辑或转码可能破坏数据。</string>
+    <string name="storage_flat">目录拉平</string>
+    <string name="storage_flat_hint">默认将加密分片按哈希分桶，开启后存放在同一目录。网盘里的文件夹层级不受影响。</string>
 </resources>

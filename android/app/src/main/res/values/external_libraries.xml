@@ -50,11 +50,13 @@
     <string name="ext_disconnect">Remove connection</string>
     <string name="ext_disconnect_name">Remove “%1$s” from this account?</string>
     <string name="ext_no_libraries">No external libraries connected.</string>
-    <string name="ext_no_files">This library is empty.</string>
-    <string name="ext_upload">Upload</string>
     <string name="ext_deleting">Deletion pending</string>
     <string name="ext_retry_delete">Retry deletion</string>
-    <string name="ext_transferring">Transferring files…</string>
-    <string name="ext_pick_again">Open the library and select the file again.</string>
     <string name="ext_reload_settings">Discard edits and load latest settings</string>
+    <string name="ext_mount_parent">Mount in</string>
+    <string name="ext_mount_hint">This library appears in Home as a folder with the library name. If the selected folder is deleted, the library appears at the root.</string>
+    <string name="ext_mount_reload_error">Unable to refresh external libraries. Refresh Home to retry.</string>
+    <string name="ext_mount_parent_delete">Mounted libraries inside will return to the root. Their files are preserved.</string>
+    <string name="ext_mount_skipped">Some external libraries could not be opened. Update all clients and refresh.</string>
+    <string name="ext_dav_buckets">Hash buckets require permission to create WebDAV directories (MKCOL).</string>
 </resources>

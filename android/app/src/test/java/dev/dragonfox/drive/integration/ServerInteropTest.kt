@@ -46,6 +46,15 @@ class ServerInteropTest {
                 assertEquals(null, error.leftover)
             }
             assertTrue(libraries.snapshot().isEmpty())
+            val config = ExternalLibrary("Archive", "https://127.0.0.1/dav/", mode = "relay")
+            libraries.save(config)
+            val saved = libraries.snapshot().keys.single()
+            val blocked = assertThrows(ExternalStorageException::class.java) {
+                libraries.upload(saved, "file", "text/plain", "test".byteInputStream())
+            }
+            assertEquals("target", blocked.code)
+            assertEquals("POST", blocked.method)
+            assertTrue(libraries.snapshot().values.single().isEmpty())
         }
     }
 
@@ -61,43 +70,47 @@ class ServerInteropTest {
             val original = "hello".repeat(15000)
             val file = client.createTextFile(child.id, "note.txt", original)
             val blobs = File(work, "data/blobs")
-            val objects = blobs.listFiles()!!.toList()
+            fun stored() = blobs.walkTopDown().filter { it.isFile }.toList()
+            val objects = stored()
             assertEquals(3, objects.size)
-            assertTrue(objects.all { it.isFile && it.extension == "bmp" && it.length() == 65718L })
+            assertTrue(objects.all { it.parentFile != blobs && it.extension == "bmp" && it.length() == 65718L })
             val peer = DriveClient(client.session) {}
             assertEquals(policy, peer.storageDecoration())
-            peer.storageDecoration(DecorationPolicy())
+            peer.storageDecoration(DecorationPolicy(flat = true))
+            assertTrue(client.storageDecoration().flat)
             peer.moveFile(file.id, folder.id)
-            assertEquals(objects.toSet(), blobs.listFiles()!!.toSet())
+            assertEquals(objects.toSet(), stored().toSet())
             val moved = peer.listFiles().single()
             assertEquals(folder.id, moved.parentId)
             val editor = peer.openHomeText(moved)
             assertEquals(original, editor.text)
             peer.saveHomeText(editor, "new")
             assertEquals("new", peer.openHomeText(peer.listFiles().single()).text)
-            assertEquals("bmp", blobs.listFiles()!!.single().extension)
-            // The default raw representation also lives in the single physical directory.
+            assertEquals("bmp", stored().single().extension)
+            assertNotEquals(blobs, stored().single().parentFile)
+            // The existing BMP stays bucketed while new raw and PNG files use flat storage.
             peer.createTextFile(child.id, "plain-layout.txt", "test")
-            assertTrue(blobs.listFiles()!!.all { it.isFile })
-            assertEquals(2, blobs.listFiles()!!.size)
-            peer.storageDecoration(policy.copy(carrier = "png"))
+            assertEquals(1, stored().count { it.parentFile == blobs })
+            assertEquals(2, stored().size)
+            peer.storageDecoration(policy.copy(carrier = "png", flat = true))
             val image = peer.createTextFile(child.id, "encoded.txt", "PNG")
             assertEquals("PNG", peer.openHomeText(image).text)
-            val png = blobs.listFiles()!!.single { it.extension == "png" }
+            val png = stored().single { it.extension == "png" }
+            assertEquals(blobs, png.parentFile)
             assertEquals(65889L, png.length())
             assertEquals("PNG", String(png.readBytes(), 1, 3, Charsets.US_ASCII))
             val dense = policy.copy(carrier = "png", dense = true, minKiB = 68, meanKiB = 69, maxKiB = 70, stdKiB = 2048)
             assertEquals(dense, peer.storageDecoration(dense))
             assertEquals(dense, client.storageDecoration())
             val denseImage = peer.createTextFile(child.id, "dense.txt", original)
-            val denseParts = blobs.listFiles()!!.filter { it.extension == "png" && it != png }
+            val denseParts = stored().filter { it.extension == "png" && it != png }
             assertEquals(2, denseParts.size)
-            assertTrue(denseParts.all { it.length() in (68L * 1024)..(70L * 1024) })
+            assertTrue(denseParts.all { it.parentFile != blobs && it.length() in (68L * 1024)..(70L * 1024) })
             peer.storageDecoration(DecorationPolicy())
             assertEquals(original, peer.openHomeText(denseImage).text)
             assertEquals("PNG", peer.openHomeText(image).text)
             peer.deleteFolder(folder.id)
-            assertTrue(blobs.listFiles()!!.isEmpty())
+            assertTrue(stored().isEmpty())
         }
     }
 

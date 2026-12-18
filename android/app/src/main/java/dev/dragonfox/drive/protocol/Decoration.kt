@@ -28,6 +28,7 @@ data class DecorationPolicy(
     val dense: Boolean = false,
     val minKiB: Int = 64,
     val maxKiB: Int = 4096,
+    val flat: Boolean = false,
 ) {
     val minimumTarget: Int
 
@@ -38,13 +39,14 @@ data class DecorationPolicy(
         minimumTarget = if (shape) requireNotNull(minimumTarget(carrier, minKiB, maxKiB)) else MIN_TARGET
     }
 
-    val active get() = shape || carrier != "raw"
+    val decoratesBytes get() = shape || carrier != "raw"
+    val active get() = flat || decoratesBytes
     val customBounds get() = minKiB != 64 || maxKiB != 4096
 
     fun sampleTarget(remaining: Int): Int {
         require(remaining > 0)
         if (!shape) {
-            if (!active) return remaining.coerceIn(MIN_TARGET, MAX_TARGET)
+            if (carrier == "raw") return remaining.coerceIn(MIN_TARGET, MAX_TARGET)
             val samples = remaining * if (dense) 1L else 2L
             return (samples + 16384).coerceIn(MIN_TARGET.toLong(), MAX_TARGET.toLong()).toInt()
         }
@@ -75,6 +77,7 @@ data class DecorationPolicy(
     fun toJson(): JSONObject = JSONObject().put("shape", shape)
         .put("meanKiB", meanKiB).put("stdKiB", stdKiB).put("carrier", carrier)
         .apply {
+            if (flat) put("flat", true)
             if (dense) put("dense", true)
             if (minKiB != 64) put("minKiB", minKiB)
             if (maxKiB != 4096) put("maxKiB", maxKiB)
@@ -114,6 +117,7 @@ data class DecorationPolicy(
                 dense = obj.readDense(),
                 minKiB = if (obj.has("minKiB")) integer("minKiB") else 64,
                 maxKiB = if (obj.has("maxKiB")) integer("maxKiB") else 4096,
+                flat = if (obj.has("flat")) requireNotNull(obj.get("flat") as? Boolean) else false,
             )
         }
     }

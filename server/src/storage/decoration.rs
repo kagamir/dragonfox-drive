@@ -41,6 +41,8 @@ pub enum Carrier {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flat: bool,
     pub shape: bool,
     #[serde(rename = "meanKiB")]
     pub mean_kib: u32,
@@ -67,6 +69,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            flat: false,
             shape: false,
             mean_kib: 1024,
             std_kib: 256,

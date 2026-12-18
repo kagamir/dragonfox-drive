@@ -22,7 +22,7 @@ import org.junit.runner.RunWith
 class ExternalLibrariesScreenTest {
     @get:Rule val screen = createEmptyComposeRule()
 
-    @Test fun settingsSaveAndRootBrowserSeeTheSameAccountLibrary() {
+    @Test fun libraryMountAppearsInsideTheChosenFolderInHome() {
         val server = InstrumentationRegistry.getArguments().getString("syncServer")
         assumeNotNull(server)
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -31,6 +31,7 @@ class ExternalLibrariesScreenTest {
         val vault = SessionVault(context)
         val original = vault.read()
         try {
+            val parent = client.createFolder(null, "Travel")
             vault.save(client.session)
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 screen.waitUntil(30_000) { screen.onAllNodesWithTag("tab-account").fetchSemanticsNodes().isNotEmpty() }
@@ -63,11 +64,12 @@ class ExternalLibrariesScreenTest {
                 screen.onNodeWithText(context.getString(R.string.ext_relay)).performScrollTo().performClick()
                 screen.onNodeWithText(context.getString(R.string.storage_title)).performScrollTo()
                 screen.onNodeWithText(context.getString(R.string.ext_dav_relay_hint)).assertIsDisplayed()
+                val flat = context.getString(R.string.storage_flat)
+                screen.onNodeWithText(flat).performScrollTo().assertIsOff()
                 val dense = context.getString(R.string.storage_dense)
                 screen.onNodeWithText(dense).assertDoesNotExist()
                 screen.onNodeWithText("PNG").assertTextContains("≈50.0%").performScrollTo().performClick()
                 val upgrade = context.getString(R.string.storage_library_upgrade)
-                screen.onNodeWithText(upgrade).assertDoesNotExist()
                 screen.onNodeWithText(dense).performScrollTo().assertIsOff().performClick().assertIsOn()
                 screen.onNodeWithText(upgrade).assertExists()
                 screen.onNodeWithText("PNG").assertTextContains("≈99.9%")
@@ -89,7 +91,7 @@ class ExternalLibrariesScreenTest {
                     assertEquals(0, api.snapshot().size)
                 }
 
-                // A name-only edit of an existing library must still work while the provider is offline.
+                // Editing a mount and its storage layout must work while the provider is offline.
                 api.save(ExternalLibrary("Old archive", "https://127.0.0.1/dav/", mode = "relay",
                     decoration = DecorationPolicy(shape = true, carrier = "png", dense = true,
                         minKiB = 512, maxKiB = 1536)))
@@ -100,6 +102,11 @@ class ExternalLibrariesScreenTest {
                 screen.onNodeWithTag("storage-field-${R.string.storage_min}").assertTextContains("512")
                 screen.onNodeWithTag("storage-field-${R.string.storage_max}").assertTextContains("1536")
                 screen.onNodeWithText(context.getString(R.string.storage_curve, 512, 1536)).assertExists()
+                screen.onNodeWithText(flat).performScrollTo().assertIsOff().performClick().assertIsOn()
+                screen.onNodeWithTag("mount-parent").performScrollTo().performClick()
+                screen.onNodeWithTag("home-destination-" + parent.id).performClick()
+                screen.onNodeWithTag("mount-confirm").performClick()
+                screen.onNodeWithTag("mount-parent").assertTextContains("/Travel")
                 field(R.string.df_home_name, "Archive")
                 dismissKeyboard()
                 screen.onNodeWithText(context.getString(R.string.ext_save)).performScrollTo().performClick()
@@ -107,6 +114,8 @@ class ExternalLibrariesScreenTest {
                     screen.onAllNodesWithText(context.getString(R.string.ext_save)).fetchSemanticsNodes().isEmpty() }
                 val stored = api.snapshot().keys.single()
                 assertEquals("Archive", stored.name)
+                assertEquals(parent.id, stored.mountParentId)
+                assertEquals(true, stored.decoration?.flat)
                 assertEquals("relay", stored.mode)
                 assertEquals("webdav", stored.protocol)
                 assertEquals("png", stored.decoration?.carrier)
@@ -116,24 +125,38 @@ class ExternalLibrariesScreenTest {
 
                 screen.onNodeWithContentDescription(context.getString(R.string.df_back)).performClick()
                 screen.onNodeWithTag("tab-home").performClick()
-                screen.onNodeWithTag("home-external-libraries").performClick()
-                screen.waitUntil(30_000) { screen.onAllNodesWithText("Archive").fetchSemanticsNodes().isNotEmpty() }
-                screen.onNodeWithText("Archive").performClick()
-                val empty = context.getString(R.string.ext_no_files)
+                fun openFolder(name: String) {
+                    val row = hasText(name) and hasClickAction() and isEnabled()
+                    screen.waitUntil(30_000) { screen.onAllNodes(row).fetchSemanticsNodes().isNotEmpty() }
+                    screen.onNode(row).performClick()
+                }
+                val travel = hasText("Travel") and hasClickAction() and isEnabled()
+                screen.waitUntil(30_000) { screen.onAllNodes(travel).fetchSemanticsNodes().isNotEmpty() }
+                screen.onNodeWithText("Archive").assertDoesNotExist()
+                screen.onNode(travel).performClick()
+                openFolder("Archive")
+                val empty = context.getString(R.string.df_empty_drive_folder)
                 screen.waitUntil(30_000) { screen.onAllNodesWithText(empty).fetchSemanticsNodes().isNotEmpty() }
                 scenario.recreate()
                 screen.waitUntil(30_000) { screen.onAllNodesWithText(empty).fetchSemanticsNodes().isNotEmpty() }
                 screen.onNodeWithText("Archive").assertIsDisplayed()
+                screen.onNodeWithText("/Travel/Archive").assertIsDisplayed()
 
                 // The provider is deliberately unreachable. Creating a folder only updates the encrypted catalog.
-                screen.onNodeWithContentDescription(context.getString(R.string.df_home_new_folder)).performClick()
-                screen.onNode(hasSetTextAction()).performTextReplacement("Trips")
-                screen.onNodeWithText(context.getString(R.string.df_home_create)).performClick()
-                val trips = hasText("Trips") and hasClickAction() and isEnabled()
-                screen.waitUntil(30_000) { screen.onAllNodes(trips).fetchSemanticsNodes().isNotEmpty() }
-                screen.onNode(trips).performClick()
-                screen.onNodeWithText(context.getString(R.string.df_empty_drive_folder)).assertIsDisplayed()
+                screen.onNodeWithTag("home-add").performClick()
+                screen.onNodeWithTag("home-new-folder").performClick()
+                screen.onNodeWithTag("home-name").performTextReplacement("Trips")
+                screen.onNodeWithTag("home-confirm").performClick()
+                openFolder("Trips")
+                screen.onNodeWithText(empty).assertIsDisplayed()
+                screen.onNodeWithText("/Travel/Archive/Trips").assertIsDisplayed()
                 assertEquals("Trips", api.snapshot().keys.single().folders.single().name)
+                assertEquals(listOf(parent.id), client.listFolders().map { it.id })
+                val back = context.getString(R.string.df_back)
+                screen.onNodeWithContentDescription(back).performClick()
+                screen.onNodeWithContentDescription(back).performClick()
+                screen.onNodeWithText("/Travel").assertIsDisplayed()
+                screen.onNodeWithText("Archive").assertIsDisplayed()
             }
         } finally {
             if (original == null) vault.clear() else vault.save(original)

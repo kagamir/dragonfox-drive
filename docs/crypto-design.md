@@ -295,7 +295,10 @@ verifies the expected length and GCM tag before releasing its plaintext.
 Version 3 uses the same encryption and records dense packing separately in
 the upload policy and each dense file's layout. Full-byte pixel samples look
 like noise. Version 4 adds custom minimum and maximum object sizes to the
-upload policy. It retains the per-file layout and catalog encryption.
+upload policy. Version 5 adds the local mount parent UUID, display mode and
+a per-file bucket flag inside the encrypted catalog. Each bucket uses the
+first two hex digits of the random file ID. Older objects keep their flat
+paths. Neither the mount nor its local parent wraps the library's file keys.
 See [physical storage](storage-decoration.md) for details.
 The provider can observe object sizes, counts, timing
 and which chunks belong to the same file. The encrypted catalog and account

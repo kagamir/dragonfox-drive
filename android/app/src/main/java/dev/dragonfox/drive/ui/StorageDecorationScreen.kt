@@ -32,8 +32,9 @@ import kotlin.math.exp
 /** Keep incomplete numeric edits separate from the validated wire policy. */
 internal class DecorationForm(
     shape: Boolean, mean: String, std: String, carrier: String, dense: Boolean,
-    min: String = "64", max: String = "4096",
+    min: String = "64", max: String = "4096", flat: Boolean = false,
 ) {
+    var flat by mutableStateOf(flat)
     var shape by mutableStateOf(shape)
     var mean by mutableStateOf(mean)
     var std by mutableStateOf(std)
@@ -80,14 +81,15 @@ internal class DecorationForm(
         // Incomplete edits to hidden fields must not block disabling shaping.
         val range = bounds?.takeIf { meanValue != null } ?: 64..4096
         return DecorationPolicy(shape, meanValue ?: 1024, stdValue ?: 256, carrier, dense,
-            minKiB = range.first, maxKiB = range.last)
+            minKiB = range.first, maxKiB = range.last, flat = flat)
     }
 
     companion object {
         val saver = listSaver<DecorationForm, Any>(
-            save = { listOf(it.shape, it.mean, it.std, it.carrier, it.dense, it.min, it.max) },
+            save = { listOf(it.shape, it.mean, it.std, it.carrier, it.dense, it.min, it.max, it.flat) },
             restore = { DecorationForm(it[0] as Boolean, it[1] as String, it[2] as String, it[3] as String,
-                it.getOrNull(4) == true, it.getOrNull(5) as? String ?: "64", it.getOrNull(6) as? String ?: "4096") },
+                it.getOrNull(4) == true, it.getOrNull(5) as? String ?: "64", it.getOrNull(6) as? String ?: "4096",
+                it.getOrNull(7) == true) },
         )
     }
 }
@@ -96,7 +98,7 @@ internal class DecorationForm(
 internal fun rememberDecorationForm(policy: DecorationPolicy, vararg keys: Any): DecorationForm =
     rememberSaveable(*keys, saver = DecorationForm.saver) {
         DecorationForm(policy.shape, policy.meanKiB.toString(), policy.stdKiB.toString(), policy.carrier, policy.dense,
-            policy.minKiB.toString(), policy.maxKiB.toString())
+            policy.minKiB.toString(), policy.maxKiB.toString(), policy.flat)
     }
 
 @Composable
@@ -150,6 +152,13 @@ internal fun StorageDecorationScreen(model: DriveModel, close: () -> Unit) {
 internal fun DecorationFields(form: DecorationForm, enabled: Boolean) {
     Text(label(R.string.storage_title), style = MaterialTheme.typography.titleMedium)
     Text(label(R.string.storage_scope), style = MaterialTheme.typography.bodySmall)
+    Row(Modifier.fillMaxWidth().toggleable(value = form.flat, enabled = enabled, role = Role.Switch,
+        onValueChange = { form.flat = it }), verticalAlignment = Alignment.CenterVertically) {
+        Text(label(R.string.storage_flat), Modifier.weight(1f))
+        Switch(checked = form.flat, enabled = enabled, onCheckedChange = null)
+    }
+    Text(label(R.string.storage_flat_hint), style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
     Row(Modifier.fillMaxWidth().toggleable(value = form.shape, enabled = enabled, role = Role.Switch,
         onValueChange = { form.shape = it }), verticalAlignment = Alignment.CenterVertically) {
         Text(label(R.string.storage_shape), Modifier.weight(1f))

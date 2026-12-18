@@ -1,5 +1,5 @@
-//! Immutable objects live directly under `<data_dir>/blobs/`. Logical folders
-//! are encrypted metadata. Reads also support shards awaiting migration.
+//! Each immutable chunk generation records its placement under `blobs/`.
+//! Logical folders remain independent encrypted metadata.
 
 pub mod decoration;
 mod legacy;
@@ -13,8 +13,7 @@ use crate::state::AppState;
 
 /// This work can overlap requests. Never reset staging flags here.
 pub async fn maintain(state: &AppState) -> Result<()> {
-    objects::cleanup(state, None).await?;
-    legacy::migrate(state).await
+    objects::cleanup(state, None).await
 }
 
 #[cfg(test)]
@@ -48,7 +47,7 @@ async fn read_mapped(
         if let Some(bytes) = legacy::read(state, file, idx, u64::try_from(size)?).await? {
             return Ok(Some(bytes));
         }
-        // Migration can commit and unlink the shard between lookup and open.
+        // An edit can commit and unlink the shard between lookup and open.
         // Recheck once. A deleted row or a genuinely missing shard stays absent.
         row = mapping(state, file, idx).await?;
     }

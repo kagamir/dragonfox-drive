@@ -40,6 +40,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.dragonfox.drive.R
+import dev.dragonfox.drive.mounts.inFolders
 import dev.dragonfox.drive.sync.FileAccess
 import dev.dragonfox.drive.sync.SyncEngine
 import dev.dragonfox.drive.sync.SyncMode
@@ -133,9 +134,13 @@ private fun SignedInApp(model: DriveModel, engine: SyncEngine) {
             } else holder.SaveableStateProvider(tab.name) {
                 when (tab) {
                     DriveTab.HOME -> model.photoLoader?.let { loader ->
-                        CloudBrowser(model.cloudFolders, model.cloudFiles, model::refreshDrive, model::setFolderType,
+                        val mounts = model.mounts
+                        val folders = remember(model.cloudFolders, mounts) { mounts.inFolders(model.cloudFolders) }
+                        val files = remember(model.cloudFiles, mounts) { model.cloudFiles + mounts.flatMap { it.files } }
+                        val deleting = remember(mounts) { mounts.flatMapTo(mutableSetOf()) { it.pending } }
+                        CloudBrowser(folders, files, model::refreshDrive, model::setFolderType,
                             loader::load, management = model, transferManager = model.manualTransfers,
-                            openExternal = { externalOpen = true },
+                            pendingDeletes = deleting,
                             itemTool = { tool, file, dismiss -> HomeItemTool(tool, file, model, dismiss) })
                     }
                     DriveTab.SYNC -> SyncTab(model, engine)

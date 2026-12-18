@@ -1,5 +1,6 @@
 <resources>
     <string name="ext_libraries">外部连接库</string>
+    <string name="ext_dav_buckets">使用哈希分桶时，需要允许 WebDAV 创建目录（MKCOL）。</string>
     <string name="ext_manage_connections">管理 WebDAV 和 S3 连接</string>
     <string name="ext_add">添加外部库</string>
     <string name="ext_edit">编辑外部库</string>
@@ -50,11 +51,12 @@
     <string name="ext_disconnect">移除连接</string>
     <string name="ext_disconnect_name">从账号移除“%1$s”的连接？</string>
     <string name="ext_no_libraries">还没有连接外部库。</string>
-    <string name="ext_no_files">此外部库为空。</string>
-    <string name="ext_upload">上传</string>
     <string name="ext_deleting">待完成删除</string>
     <string name="ext_retry_delete">重试删除</string>
-    <string name="ext_transferring">正在传输文件…</string>
-    <string name="ext_pick_again">请打开外部库并重新选择文件。</string>
     <string name="ext_reload_settings">放弃编辑并加载最新设置</string>
+    <string name="ext_mount_parent">本地挂载目录</string>
+    <string name="ext_mount_hint">外部库会以库名显示在主页的所选目录中。目录被删除后，外部库会显示在根目录。</string>
+    <string name="ext_mount_reload_error">外部库加载失败，请刷新主页重试。</string>
+    <string name="ext_mount_parent_delete">其中挂载的外部库将移至根目录，库内文件会保留。</string>
+    <string name="ext_mount_skipped">部分外部库无法打开，请更新所有客户端后刷新。</string>
 </resources>

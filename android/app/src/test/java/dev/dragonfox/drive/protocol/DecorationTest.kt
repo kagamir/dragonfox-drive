@@ -21,6 +21,12 @@ class DecorationTest {
         assertFalse(policy.toJson().has("dense"))
         assertFalse(policy.toJson().has("minKiB"))
         assertFalse(policy.toJson().has("maxKiB"))
+        assertFalse(policy.toJson().has("flat"))
+        val flat = DecorationPolicy(flat = true)
+        assertTrue(flat.active)
+        assertFalse(flat.decoratesBytes)
+        assertEquals(flat, DecorationPolicy.fromJson(flat.toJson()))
+        assertEquals(policy, DecorationPolicy.fromJson(policy.toJson().put("flat", false)))
         for (bounded in listOf(policy.copy(minKiB = 96), policy.copy(maxKiB = 160),
             policy.copy(minKiB = 96, maxKiB = 160, dense = true))) {
             assertTrue(bounded.customBounds)
@@ -38,6 +44,7 @@ class DecorationTest {
         for ((key, value) in listOf("carrier" to "exe", "meanKiB" to 63, "meanKiB" to 4097,
             "meanKiB" to "256", "stdKiB" to 0.1, "stdKiB" to 2049, "stdKiB" to -1, "shape" to 1,
             "dense" to "false", "dense" to 1, "dense" to org.json.JSONObject.NULL,
+            "flat" to "true", "flat" to 0, "flat" to org.json.JSONObject.NULL,
             "minKiB" to 63, "minKiB" to 129, "minKiB" to "96", "minKiB" to 64.1,
             "maxKiB" to 4097, "maxKiB" to 127, "maxKiB" to "256", "maxKiB" to 2048.5,
             "minKiB" to org.json.JSONObject.NULL, "maxKiB" to org.json.JSONObject.NULL)) {

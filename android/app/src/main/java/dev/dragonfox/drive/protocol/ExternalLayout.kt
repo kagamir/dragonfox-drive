@@ -37,8 +37,17 @@ internal class ExternalLayout private constructor(val carrier: String, val targe
     }
 }
 
-data class ExternalFolder(val id: String, val name: String, val parentId: String? = null) {
+data class ExternalFolder(
+    val id: String, val name: String, val parentId: String? = null, val viewMode: FolderType = FolderType.AUTO,
+) {
     internal fun json(): JSONObject = JSONObject().put("id", id).put("name", name).put("parentId", parentId)
+        .put("viewMode", viewMode.wire)
+}
+
+internal fun JSONObject.externalViewMode(): FolderType {
+    if (!has("viewMode")) return FolderType.AUTO
+    val mode = requireNotNull(get("viewMode") as? String)
+    return requireNotNull(FolderType.entries.find { it.wire == mode }) { "无效的文件夹类型" }
 }
 
 internal fun validExternalFolderName(name: String): Boolean =
@@ -52,10 +61,16 @@ internal fun readExternalFolders(catalog: JSONObject): List<ExternalFolder> {
     val array = catalog.getJSONArray("folders")
     val folders = List(array.length()) { i ->
         val row = array.getJSONObject(i)
-        ExternalFolder(row.getString("id"), row.getString("name"), row.externalParent())
+        ExternalFolder(row.getString("id"), row.getString("name"), row.externalParent(), row.externalViewMode())
     }
+    validateExternalFolders(folders)
+    return folders
+}
+
+internal fun validateExternalFolders(folders: List<ExternalFolder>) {
     val index = folders.associateBy { it.id }
-    require(index.size == folders.size && folders.map { it.parentId to it.name }.toSet().size == folders.size)
+    require(index.size == folders.size)
+    require(folders.map { it.parentId to it.name }.toSet().size == folders.size) { "已存在同名文件夹" }
     // Validate the entire forest in linear time, without recursion on untrusted depths.
     val visited = mutableSetOf<String>()
     for (folder in folders) {
@@ -68,5 +83,4 @@ internal fun readExternalFolders(catalog: JSONObject): List<ExternalFolder> {
         }
         visited.addAll(path)
     }
-    return folders
 }

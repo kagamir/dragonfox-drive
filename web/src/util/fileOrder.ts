@@ -1,7 +1,7 @@
 import type { FileMeta } from "@/api/types";
 
 export type Entry =
-  | { kind: "folder"; folder: { id: string; name: string; createdAt?: string } }
+  | { kind: "folder"; folder: { id: string; name: string; createdAt?: string; provider?: string } }
   | { kind: "file"; file: FileMeta };
 
 export type SortKey = "createdAt" | "capturedAt" | "name" | "size" | "status";

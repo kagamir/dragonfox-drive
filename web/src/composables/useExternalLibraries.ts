@@ -1,20 +1,37 @@
 import { onMounted, onScopeDispose, ref, shallowRef } from "vue";
-import { useI18n } from "vue-i18n";
+import { i18n } from "@/locales";
 import { ApiError, trackSession } from "@/api/client";
 import { listLibraries, saveLibrary, type ExternalLibrary } from "@/external/catalog";
 import { StorageError } from "@/external/transport";
 import { useAuthStore } from "@/stores/auth";
 
-/** Keep decrypted credentials scoped to the open settings or library view. */
 export function useExternalLibraries() {
+  const session = createLibrarySession();
+  onMounted(session.refresh);
+  onScopeDispose(session.clear);
+  return session;
+}
+
+/** Each view owns its decrypted catalogs. A late response must never restore
+ * credentials after the view closes or the account changes. */
+export function createLibrarySession() {
   const auth = useAuthStore();
-  const { t } = useI18n();
+  const { t } = i18n.global;
   const libraries = shallowRef<ExternalLibrary[]>([]);
   const loading = ref(true);
   const loadError = ref(false);
   const unreadable = ref(0);
-  let active = true;
+  let generation = 0;
   let refreshId = 0;
+
+  function clear() {
+    generation++;
+    refreshId++;
+    libraries.value = [];
+    unreadable.value = 0;
+    loadError.value = false;
+    loading.value = false;
+  }
 
   function key() {
     if (!auth.masterKey) throw new Error(t("external.locked"));
@@ -27,17 +44,20 @@ export function useExternalLibraries() {
     loading.value = true;
     try {
       const result = await listLibraries(key());
-      if (!active || !sameSession() || current !== refreshId) return;
-      libraries.value = result.libraries;
+      if (!sameSession() || current !== refreshId) return;
+      libraries.value = result.libraries.map(row => {
+        const known = libraries.value.find(item => item.id === row.id);
+        return known && known.revision > row.revision ? known : row;
+      });
       unreadable.value = result.unreadable;
       loadError.value = false;
     } catch {
-      if (active && current === refreshId) {
+      if (sameSession() && current === refreshId) {
         loadError.value = true;
         libraries.value = [];
       }
     } finally {
-      if (active && current === refreshId) loading.value = false;
+      if (current === refreshId) loading.value = false;
     }
   }
 
@@ -47,9 +67,11 @@ export function useExternalLibraries() {
   }
 
   async function save(library: ExternalLibrary) {
+    const start = generation;
     const sameSession = trackSession();
     const updated = await saveLibrary(key(), library);
-    if (active && sameSession()) {
+    if (generation === start && sameSession() &&
+        !libraries.value.some(row => row.id === updated.id && row.revision > updated.revision)) {
       libraries.value = [...libraries.value.filter(row => row.id !== updated.id), updated];
     }
     return updated;
@@ -74,7 +96,5 @@ export function useExternalLibraries() {
     return t("external.operationFailed");
   }
 
-  onMounted(refresh);
-  onScopeDispose(() => { active = false; });
-  return { libraries, loading, loadError, unreadable, refresh, latest, save, explain };
+  return { libraries, loading, loadError, unreadable, refresh, latest, save, explain, clear };
 }

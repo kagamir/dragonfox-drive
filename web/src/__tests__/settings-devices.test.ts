@@ -35,6 +35,7 @@ vi.mock("vue-router", () => ({
   RouterLink: { template: "<a><slot /></a>" },
 }));
 
+vi.mock("../stores/folders", () => ({ useFoldersStore: () => ({ folders: [], loadTree: vi.fn() }) }));
 vi.mock("../stores/files", () => ({
   useFilesStore: () => ({ refresh: vi.fn().mockResolvedValue(undefined), displayNames: {} }),
 }));

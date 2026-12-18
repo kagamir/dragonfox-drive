@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import dev.dragonfox.drive.transfer.ManualTransfers
 import dev.dragonfox.drive.R
 import dev.dragonfox.drive.gallery.LoadedPhoto
+import dev.dragonfox.drive.mounts.mountPath
 import dev.dragonfox.drive.protocol.CloudFile
 import dev.dragonfox.drive.protocol.CloudFolder
 import dev.dragonfox.drive.protocol.FolderType
@@ -51,7 +52,7 @@ internal fun CloudBrowser(
     onExit: (() -> Unit)? = null,
     management: HomeManagement? = null,
     transferManager: ManualTransfers? = null,
-    openExternal: (() -> Unit)? = null,
+    pendingDeletes: Set<String> = emptySet(),
     itemTool: (@Composable (HomeTool, CloudFile, () -> Unit) -> Unit)? = null,
 ) {
     var folderId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -59,7 +60,7 @@ internal fun CloudBrowser(
     var fileSort by rememberSaveable { mutableStateOf(HomeSort.NEWEST) }
     var photoSort by rememberSaveable { mutableStateOf(HomeSort.CAPTURE_NEWEST) }
     val folder = folders.find { it.id == folderId }
-    val photo = files.find { it.id == photoId }
+    val photo = files.find { it.id == photoId && it.id !in pendingDeletes }
     val folderFiles = remember(files, folderId) { files.filter { it.parentId == folderId } }
     val gallery = folder != null && shouldShowPhotos(folder.type, folderFiles)
     val sort = if (gallery) photoSort else fileSort
@@ -69,6 +70,9 @@ internal fun CloudBrowser(
     val entries = remember(folderFiles, sort) { sort.orderFiles(folderFiles) }
     val itemsHere = remember(children, entries) {
         children.map { HomeItem(it.id, true, it.name) } + entries.map { HomeItem(it.id, false, it.name) }
+    }
+    val selectable = remember(itemsHere, pendingDeletes) {
+        itemsHere.filterNot { item -> item.id in pendingDeletes || item.id.mountPath()?.let { it.itemId == null } == true }
     }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -90,7 +94,7 @@ internal fun CloudBrowser(
     var toolTarget by rememberSaveable(stateSaver = toolFileSaver) { mutableStateOf<CloudFile?>(null) }
     val toolFile = toolTarget?.let { target -> files.find { it.id == target.id } ?: target }
     val selectionSet = remember(selection) { selection.toHashSet() }
-    val chosen = remember(itemsHere, selectionSet) { itemsHere.filter { it.key in selectionSet } }
+    val chosen = remember(selectable, selectionSet) { selectable.filter { it.key in selectionSet } }
     val targets = remember(itemsHere, targetKeys) {
         val keys = targetKeys.toHashSet()
         itemsHere.filter { it.key in keys }
@@ -176,7 +180,7 @@ internal fun CloudBrowser(
     BackHandler(enabled = canGoBack, onBack = ::back)
     val grid = key(folderId, sort) { rememberLazyGridState() }
     if (photo != null) {
-        val images = remember(entries) { entries.filter { it.isImage } }
+        val images = remember(entries, pendingDeletes) { entries.filter { it.isImage && it.id !in pendingDeletes } }
         val index = images.indexOfFirst { it.id == photo.id }
         val navigation = if (images.size > 1 && index >= 0) MediaNavigation(index, images.size,
             images.getOrNull(index - 1)?.let { before -> { photoId = before.id } },
@@ -188,10 +192,10 @@ internal fun CloudBrowser(
         if (selecting) {
             HomeHeader(label(R.string.df_home_selected, chosen.size), ::back) {
                 IconButton(onClick = {
-                    selection = if (chosen.size == itemsHere.size) arrayListOf() else ArrayList(itemsHere.map { it.key })
+                    selection = if (chosen.size == selectable.size) arrayListOf() else ArrayList(selectable.map { it.key })
                 }, modifier = Modifier.testTag("home-select-all")) {
                     Icon(painterResource(R.drawable.df_home_select_all),
-                        label(if (chosen.size == itemsHere.size) R.string.df_home_clear else R.string.df_home_select_all))
+                        label(if (chosen.size == selectable.size) R.string.df_home_clear else R.string.df_home_select_all))
                 }
                 IconButton(onClick = { choose(HomeAction.MOVE, chosen) }, modifier = Modifier.testTag("home-move")) {
                     Icon(painterResource(R.drawable.df_home_move), label(R.string.df_home_move))
@@ -202,11 +206,6 @@ internal fun CloudBrowser(
             }
         } else {
             HomeHeader(folder?.name ?: label(R.string.df_root), if (canGoBack) ::back else null) {
-                if (folderId == null && openExternal != null) {
-                    IconButton(onClick = openExternal, modifier = Modifier.testTag("home-external-libraries")) {
-                        Icon(painterResource(R.drawable.df_cloud), label(R.string.ext_libraries))
-                    }
-                }
                 HomeSortMenu(sort, gallery) { if (gallery) photoSort = it else fileSort = it }
                 if (folder != null) Box {
                     IconButton(onClick = { showTypes = true }, enabled = !loading && !saving) {
@@ -262,36 +261,47 @@ internal fun CloudBrowser(
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(label(R.string.df_empty_drive_folder)) }
         } else {
             val row: @Composable (HomeItem, CloudFile?, Boolean) -> Unit = { item, file, tile ->
-                val checked = item.key in selectionSet
+                val mount = item.id.mountPath()
+                val root = mount != null && mount.itemId == null
+                val deleting = item.id in pendingDeletes
+                val canSelect = !root && !deleting
+                val checked = canSelect && item.key in selectionSet
                 val open: () -> Unit = {
                     when {
-                        selecting -> toggle(item)
+                        selecting -> if (canSelect) toggle(item)
+                        deleting -> rowMenu = item.key
                         item.isFolder -> folderId = item.id
                         file?.isImage == true -> photoId = item.id
                         file != null && itemTool != null && canEditHomeFile(file) -> choose(HomeAction.EDIT, listOf(item))
                         management != null -> rowMenu = item.key
                     }
                 }
-                val enabled = !saving && !loading
+                val enabled = !saving && !loading && (!selecting || canSelect)
                 val gestures = Modifier.testTag("home-row-" + item.id)
-                    .combinedClickable(enabled = enabled, onLongClick = management?.let { { toggle(item) } },
+                    .combinedClickable(enabled = enabled, onLongClick = management?.takeIf { canSelect }?.let { { toggle(item) } },
                         onLongClickLabel = label(R.string.df_home_select), onClick = open)
                     .semantics { if (selecting) selected = checked }
                 val accessory: @Composable () -> Unit = {
-                    if (selecting) Checkbox(checked, onCheckedChange = null)
+                    if (selecting) { if (canSelect) Checkbox(checked, onCheckedChange = null) }
                     else if (management != null) HomeMore(item, rowMenu == item.key, enabled,
                         { rowMenu = if (it) item.key else null }, file != null && itemTool != null && canEditHomeFile(file),
-                        file != null && itemTool != null, file != null && transfers != null, transfers?.busy == true,
+                        file != null && mount == null && itemTool != null, file != null && transfers != null, transfers?.busy == true,
+                        mountRoot = root, deleting = deleting,
                         onAction = { command -> choose(command, listOf(item)) })
                     else if (!tile && (item.isFolder || file?.isImage == true))
                         Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null)
                 }
-                if (tile && file != null) PhotoTile(file, loadPhoto, gestures, accessory, selecting || management != null)
+                if (tile && file != null && !deleting) PhotoTile(file, loadPhoto, gestures, accessory, selecting || management != null)
                 else ListItem(headlineContent = { Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
                     colors = ListItemDefaults.colors(containerColor = if (checked) MaterialTheme.colorScheme.secondaryContainer
                         else MaterialTheme.colorScheme.surface),
-                    supportingContent = file?.let { { Text(Formatter.formatShortFileSize(context, it.size)) } },
-                    leadingContent = { Icon(painterResource(if (item.isFolder) R.drawable.df_folder else R.drawable.df_local_file),
+                    supportingContent = file?.let { { Text(if (deleting) label(R.string.ext_deleting)
+                        else Formatter.formatShortFileSize(context, it.size)) } },
+                    leadingContent = { Icon(painterResource(when {
+                        root -> R.drawable.df_cloud
+                        item.isFolder -> R.drawable.df_folder
+                        else -> R.drawable.df_local_file
+                    }),
                         null, tint = if (item.isFolder) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant) },
                     trailingContent = accessory, modifier = gestures)
             }
@@ -302,7 +312,7 @@ internal fun CloudBrowser(
                     row(HomeItem(child.id, true, child.name), null, false)
                 }
                 items(entries, key = { it.id }, span = { file ->
-                    GridItemSpan(if (gallery && file.isImage) 1 else maxLineSpan)
+                    GridItemSpan(if (gallery && file.isImage && file.id !in pendingDeletes) 1 else maxLineSpan)
                 }) { file ->
                     row(HomeItem(file.id, false, file.name), file, gallery && file.isImage)
                 }

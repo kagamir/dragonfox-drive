@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onScopeDispose, ref, shallowRef, watch } from "vue";
+import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { CircleCheck, PlugZap } from "lucide-vue-next";
 import { trackSession } from "@/api/client";
 import { useConfirm } from "@/composables/useConfirm";
 import { useToast } from "@/composables/useToast";
 import { useExternalLibraries } from "@/composables/useExternalLibraries";
+import { useFoldersStore } from "@/stores/folders";
 import { removeLibrary, type ExternalConfig, type ExternalLibrary } from "@/external/catalog";
 import { testConnection, validateConfig, validateConnection } from "@/external/transport";
 import { defaultPolicy, hasValidSizes, isRangeTooNarrow } from "@/storage/decoration";
@@ -17,6 +18,8 @@ import DfModal from "@/components/ui/DfModal.vue";
 const { t } = useI18n();
 const confirm = useConfirm();
 const toast = useToast();
+const local = useFoldersStore();
+onMounted(() => local.loadTree());
 const { libraries, loading, loadError, unreadable, refresh, save, explain } = useExternalLibraries();
 const initial = shallowRef<ExternalLibrary>();
 const form = ref<ExternalConfig>();
@@ -25,7 +28,7 @@ const valid = computed(() => hasValidSizes(decoration.value) && !isRangeTooNarro
 const error = ref("");
 const action = ref<"testing" | "saving" | "removing">();
 const busy = computed(() => !!action.value);
-const result = ref<"passed" | "failed">();
+const tested = ref(false);
 let controller: AbortController | undefined;
 onScopeDispose(() => controller?.abort());
 
@@ -34,11 +37,35 @@ function hasEntries(library?: ExternalLibrary) {
 }
 const targetLocked = computed(() => hasEntries(initial.value));
 
+// Save the parent ID so that a local rename or move keeps the mount in place.
+// Walk from the root only. Other mounts are never valid destinations.
+const mountPaths = computed(() => {
+  const children = new Map<string | null, typeof local.folders>();
+  for (const folder of local.folders) {
+    const siblings = children.get(folder.parentId) ?? [];
+    siblings.push(folder);
+    children.set(folder.parentId, siblings);
+  }
+  const paths = new Map<string, string>();
+  const queue: (string | null)[] = [null];
+  for (const parent of queue) {
+    const path = parent ? paths.get(parent) : t("drive.myFiles");
+    for (const folder of children.get(parent) ?? []) {
+      if (paths.has(folder.id)) continue;
+      paths.set(folder.id, `${path} / ${folder.name}`);
+      queue.push(folder.id);
+    }
+  }
+  return paths;
+});
+const mountOptions = computed(() => [...mountPaths.value].sort((a, b) => a[1].localeCompare(b[1])));
+const mountMissing = computed(() => form.value?.mountParentId && !mountPaths.value.has(form.value.mountParentId));
+
 function edit(library?: ExternalLibrary) {
   initial.value = library;
   decoration.value = { ...defaultPolicy(), ...library?.config.decoration };
-  form.value = library ? { ...library.config } : {
-    name: "", protocol: "webdav", mode: "direct", endpoint: "", region: "us-east-1",
+  form.value = library ? { mountParentId: "", ...library.config } : {
+    name: "", protocol: "webdav", mode: "direct", endpoint: "", region: "us-east-1", mountParentId: "",
   };
   error.value = "";
 }
@@ -46,7 +73,7 @@ function edit(library?: ExternalLibrary) {
 function reset() {
   form.value = undefined;
   initial.value = undefined;
-  result.value = undefined;
+  tested.value = false;
   error.value = "";
 }
 
@@ -54,11 +81,12 @@ function close() {
   if (!busy.value) reset();
 }
 
-// Display names and size distribution parameters don't affect the test object.
+// The mount and display name live in the encrypted catalog, independent of the provider.
 function sameConnection(a: ExternalConfig, b: ExternalConfig) {
   const keys: (keyof ExternalConfig)[] = a.protocol === "webdav"
-    ? ["username", "password"] : ["bucket", "region", "prefix", "accessKeyId", "secretAccessKey"];
+    ? ["username", "password"] : ["bucket", "prefix", "accessKeyId", "secretAccessKey"];
   return a.protocol === b.protocol && a.mode === b.mode && a.endpoint === b.endpoint
+    && (a.protocol !== "s3" || (a.region || "us-east-1") === (b.region || "us-east-1"))
     && (a.decoration?.carrier ?? "raw") === (b.decoration?.carrier ?? "raw")
     && (a.decoration?.dense ?? false) === (b.decoration?.dense ?? false)
     && keys.every(key => (a[key] ?? "") === (b[key] ?? ""));
@@ -70,8 +98,9 @@ const configDraft = computed<ExternalConfig | undefined>(() => {
   const policy = decoration.value;
   const common = {
     name: draft.name.trim(), endpoint: draft.endpoint.trim(), mode: draft.mode,
-    // Leave untouched libraries readable by clients using the original catalog.
-    decoration: policy.shape || policy.carrier !== "raw" ? { ...policy } : undefined,
+    ...(draft.mountParentId && { mountParentId: draft.mountParentId }),
+    ...(draft.viewMode && { viewMode: draft.viewMode }),
+    decoration: policy.flat || policy.shape || policy.carrier !== "raw" ? { ...policy } : undefined,
   };
   return draft.protocol === "webdav"
     ? { ...common, protocol: "webdav", username: draft.username, password: draft.password }
@@ -80,7 +109,7 @@ const configDraft = computed<ExternalConfig | undefined>(() => {
 });
 
 watch(configDraft, (next, previous) => {
-  if (!next || !previous || !sameConnection(previous, next)) result.value = undefined;
+  if (!next || !previous || !sameConnection(previous, next)) tested.value = false;
   error.value = "";
 });
 
@@ -100,12 +129,12 @@ async function submit(saveAfterTest: boolean) {
   const { signal } = controller;
   try {
     const unchanged = initial.value?.revision && sameConnection(initial.value.config, config);
-    if (!saveAfterTest || result.value === "failed" || (!unchanged && result.value !== "passed")) {
+    if (!saveAfterTest || (!unchanged && !tested.value)) {
       action.value = "testing";
-      result.value = undefined;
+      tested.value = false;
       await testConnection(config, signal);
       if (signal.aborted || !sameSession()) return;
-      result.value = "passed";
+      tested.value = true;
     }
     if (!saveAfterTest) return;
     action.value = "saving";
@@ -118,8 +147,7 @@ async function submit(saveAfterTest: boolean) {
   } catch (e) {
     if (signal.aborted || !sameSession()) return;
     error.value = explain(e);
-    if (action.value === "testing") result.value = "failed";
-    else await refresh();
+    if (action.value === "saving") await refresh();
   } finally {
     action.value = undefined;
     controller = undefined;
@@ -163,7 +191,10 @@ async function disconnect(library: ExternalLibrary) {
       <ul class="divide-y divide-border">
         <li v-for="library in libraries" :key="library.id" class="flex flex-wrap items-center gap-2 py-3">
           <div class="min-w-40 flex-1">
-            <RouterLink :to="{ name: 'external', params: { id: library.id } }" class="break-words font-medium text-brand hover:underline">{{ library.config.name }}</RouterLink>
+            <RouterLink :to="{ name: 'drive', query: { mount: library.id } }" class="break-words font-medium text-brand hover:underline">{{ library.config.name }}</RouterLink>
+            <p v-if="!local.loading && !local.error" class="break-words text-xs text-fg-muted">
+              {{ mountPaths.get(library.config.mountParentId ?? '') ?? t("drive.myFiles") }} / {{ library.config.name }}
+            </p>
             <p class="text-xs text-fg-muted">{{ library.config.protocol === "s3" ? "S3" : "WebDAV" }} · {{ t("external." + library.config.mode) }}</p>
           </div>
           <DfButton size="sm" variant="ghost" :disabled="busy" @click="edit(library)">{{ t("drive.edit") }}</DfButton>
@@ -179,10 +210,10 @@ async function disconnect(library: ExternalLibrary) {
         <label>{{ t("external.name") }}<input v-model="form.name" required maxlength="200" /></label>
         <div class="grid gap-3 sm:grid-cols-2">
           <label>{{ t("external.protocol") }}
-            <select v-model="form.protocol" :disabled="targetLocked"><option value="webdav">WebDAV</option><option value="s3">S3</option></select>
+            <select v-model="form.protocol" name="protocol" :disabled="targetLocked"><option value="webdav">WebDAV</option><option value="s3">S3</option></select>
           </label>
           <label>{{ t("external.mode") }}
-            <select v-model="form.mode"><option value="direct">{{ t("external.direct") }}</option><option value="relay">{{ t("external.relay") }}</option></select>
+            <select v-model="form.mode" name="mode"><option value="direct">{{ t("external.direct") }}</option><option value="relay">{{ t("external.relay") }}</option></select>
           </label>
         </div>
         <p class="text-xs text-fg-muted">{{ form.mode === "direct" ? t("external.directHint") : t("external.relayHint") }}</p>
@@ -204,17 +235,34 @@ async function disconnect(library: ExternalLibrary) {
           <label>Access Key ID<input v-model="form.accessKeyId" required autocomplete="off" autocapitalize="none" spellcheck="false" /></label>
           <label>Secret Access Key<input v-model="form.secretAccessKey" type="password" required autocomplete="new-password" /></label>
         </template>
+        <div class="grid min-w-0 gap-1 border-t border-border pt-3">
+          <label class="min-w-0">{{ t("external.mountParent") }}
+            <select v-model="form.mountParentId" name="mountParentId" :disabled="local.loading || !!local.error">
+              <option value="">{{ t("drive.myFiles") }} ({{ t("drive.root") }})</option>
+              <option v-if="mountMissing" :value="form.mountParentId" disabled>
+                {{ local.loading || local.error ? t("external.mountCurrent") : t("external.mountFallback") }}
+              </option>
+              <option v-for="[id, path] in mountOptions" :key="id" :value="id">{{ path }}</option>
+            </select>
+          </label>
+          <div v-if="local.error" class="flex items-center gap-2 text-xs text-danger">
+            {{ t("external.mountLoadFailed") }}
+            <DfButton variant="ghost" size="sm" @click="local.loadTree()">{{ t("external.retry") }}</DfButton>
+          </div>
+          <p v-else-if="local.loading" class="text-xs text-fg-muted">{{ t("common.loading") }}</p>
+          <p v-else class="text-xs text-fg-muted">{{ t("external.mountHint") }}</p>
+        </div>
         <section class="grid min-w-0 gap-3 border-t border-border pt-3">
           <h3 class="font-semibold text-fg">{{ t("decoration.title") }}</h3>
           <p class="text-xs text-fg-muted">{{ t("decoration.externalHint") }}</p>
-          <DecorationControls v-model="decoration" external />
+          <DecorationControls v-model="decoration" :external="form.protocol" />
         </section>
       </fieldset>
       <div class="grid min-w-0 gap-3 border-t border-border pt-3">
         <p v-if="error" role="alert" class="break-words text-sm text-danger">{{ error }}</p>
-        <div v-else role="status" class="flex items-center gap-2 text-sm" :class="result === 'passed' ? 'text-success' : 'text-fg-muted'">
-          <CircleCheck v-if="result === 'passed'" class="size-4 shrink-0" aria-hidden="true" />
-          {{ t(action === "testing" ? "external.testing" : result === "passed" ? "external.testPassed" : "external.testHint") }}
+        <div v-else role="status" class="flex items-center gap-2 text-sm" :class="tested ? 'text-success' : 'text-fg-muted'">
+          <CircleCheck v-if="tested" class="size-4 shrink-0" aria-hidden="true" />
+          {{ t(action === "testing" ? "external.testing" : tested ? "external.testPassed" : "external.testHint") }}
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2">
           <DfButton variant="ghost" :disabled="busy || !valid" :loading="action === 'testing'" @click="submit(false)">

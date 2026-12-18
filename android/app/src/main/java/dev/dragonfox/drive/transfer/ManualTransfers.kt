@@ -8,6 +8,7 @@ import dev.dragonfox.drive.protocol.CloudFile
 import dev.dragonfox.drive.protocol.CloudFolder
 import dev.dragonfox.drive.protocol.DriveClient
 import dev.dragonfox.drive.protocol.StatusException
+import dev.dragonfox.drive.protocol.ExternalStorageException
 import java.io.IOException
 import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
@@ -139,7 +140,11 @@ class ManualTransfers(
                 lease?.close()
                 if (!closed) {
                     if (phase == TransferPhase.DONE) request = null
-                    active.update { it.copy(phase = phase, error = failure?.localizedMessage) }
+                    val message = when (failure) {
+                        is ExternalStorageException -> app.storageMessage(failure)
+                        else -> failure?.localizedMessage
+                    }
+                    active.update { it.copy(phase = phase, error = message) }
                     if ((failure as? StatusException)?.status == 401) onExpired()
                     else if (task is TransferRequest.Upload && lease != null) scope.launch {
                         // A cancelled batch may already have finalized files or created its directory.
@@ -159,9 +164,9 @@ class ManualTransfers(
         }
         active.update { it.copy(total = items.count { item -> !item.file.directory }) }
         checkActive()
-        val folders = client.listFolders()
-        if (task.parentId != null && folders.none { it.id == task.parentId }) throw IOException(app.getString(R.string.transfer_folder_missing))
-        val remote = ImportTree(folders, client.listFiles())
+        val location = TransferLocation(client, task.parentId)
+        if (!location.hasFolder(task.parentId)) throw IOException(app.getString(R.string.transfer_folder_missing))
+        val remote = ImportTree(location.folders, location.files)
         val destinations = mutableMapOf<ImportItem, String>()
         for (item in items) {
             checkActive()
@@ -171,7 +176,7 @@ class ManualTransfers(
             if (file.directory) {
                 destinations[item] = remote.folder(parentId, file.name) { name ->
                     checkActive()
-                    client.createFolder(parentId, name)
+                    location.createFolder(parentId, name)
                 }.id
                 continue
             }
@@ -184,12 +189,12 @@ class ManualTransfers(
                 }
                 val name = remote.availableName(parentId, file.name, source.size) { candidate ->
                     checkActive()
-                    val existing = candidate.sha256 ?: client.contentSha256(candidate, checkActive)
+                    val existing = candidate.sha256 ?: location.contentSha256(candidate, checkActive)
                     hash.equals(existing, ignoreCase = true)
                 }
                 if (name != null) {
                     checkActive()
-                    remote.record(client.uploadStream(parentId, name, source.size, file.mime, documents.createdAt(file), source.open) { sent ->
+                    remote.record(location.upload(parentId, name, file.mime, documents.createdAt(file), source, checkActive) { sent ->
                         checkActive()
                         active.update { it.copy(bytes = sent) }
                     })
@@ -207,12 +212,12 @@ class ManualTransfers(
         var destinationChanged = false
         try {
             checkActive()
-            client.listFolders()
-            val current = client.listFiles().find { it.id == file.id && it.revision == file.revision }
+            val location = TransferLocation(client, file.id)
+            val current = location.files.find { it.id == file.id && it.revision == file.revision }
                 ?: throw IOException(app.getString(R.string.transfer_file_changed))
             withScratchFile(app.cacheDir) { temp ->
                 val digest = MessageDigest.getInstance("SHA-256")
-                client.readFile(current, checkActive) { bytes ->
+                location.read(current, checkActive) { bytes ->
                     temp.write(bytes)
                     digest.update(bytes)
                     active.update { it.copy(bytes = it.bytes + bytes.size) }

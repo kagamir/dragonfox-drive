@@ -1,5 +1,5 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { flushPromises, mount } from "@vue/test-utils";
+import { flushPromises, mount, RouterLinkStub } from "@vue/test-utils";
 import { ApiError } from "@/api/client";
 import { listLibraries, saveLibrary, type ExternalLibrary } from "@/external/catalog";
 import { StorageError, testConnection } from "@/external/transport";
@@ -7,12 +7,19 @@ import { i18n } from "@/locales";
 import ExternalLibrarySettings from "./ExternalLibrarySettings.vue";
 
 vi.mock("@/stores/auth", () => ({ useAuthStore: () => ({ masterKey: new Uint8Array(32) }) }));
+vi.mock("@/stores/folders", () => ({ useFoldersStore: () => local }));
 vi.mock("@/external/catalog", () => ({ listLibraries: vi.fn(), saveLibrary: vi.fn() }));
 vi.mock("@/external/transport", async (original) => ({
   ...await original<typeof import("@/external/transport")>(), testConnection: vi.fn(),
 }));
 
 const t = i18n.global.t;
+const parent = crypto.randomUUID();
+const child = crypto.randomUUID();
+const local = {
+  folders: [{ id: child, name: "Summer", parentId: parent }, { id: parent, name: "Photos", parentId: null }],
+  loadTree: vi.fn(), error: null as string | null,
+};
 const library: ExternalLibrary = {
   id: crypto.randomUUID(), files: [], revision: 1,
   config: { name: "Media", protocol: "webdav", mode: "direct", endpoint: "https://example.test/dav/" },
@@ -20,14 +27,15 @@ const library: ExternalLibrary = {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  local.error = null;
   vi.mocked(testConnection).mockResolvedValue(undefined);
   vi.mocked(saveLibrary).mockResolvedValue(library);
 });
 
-async function editor(edit = false) {
-  vi.mocked(listLibraries).mockResolvedValue({ libraries: edit ? [library] : [], unreadable: 0 });
+async function editor(edit = false, entry = library) {
+  vi.mocked(listLibraries).mockResolvedValue({ libraries: edit ? [entry] : [], unreadable: 0 });
   const page = mount(ExternalLibrarySettings, { global: {
-    plugins: [i18n], stubs: { RouterLink: true, DfModal: { template: "<div><slot /></div>" } },
+    plugins: [i18n], stubs: { RouterLink: RouterLinkStub, DfModal: { template: "<div><slot /></div>" } },
   } });
   await flushPromises();
   const button = (key: string) => page.findAll("button").find(b => b.text() === t(key))!;
@@ -47,6 +55,76 @@ async function editor(edit = false) {
   };
   return { page, name, test, submit };
 }
+
+it("mounts an existing non-empty library beneath a local folder without testing the provider", async () => {
+  const entry: ExternalLibrary = {
+    ...library, folders: [{ id: "a".repeat(32), name: "Archive" }], config: { ...library.config, viewMode: "photos" },
+  };
+  const { page, submit } = await editor(true, entry);
+  expect(local.loadTree).toHaveBeenCalledOnce();
+  expect(page.getComponent(RouterLinkStub).props("to")).toEqual({ name: "drive", query: { mount: entry.id } });
+  expect(page.get("input[type=url]").attributes("disabled")).toBeDefined();
+  const picker = page.get<HTMLSelectElement>("select[name=mountParentId]");
+  expect(picker.element.value).toBe("");
+  expect(picker.element.disabled).toBe(false);
+  expect(picker.findAll("option").map(o => o.text())).toEqual([
+    `${t("drive.myFiles")} (${t("drive.root")})`, `${t("drive.myFiles")} / Photos`, `${t("drive.myFiles")} / Photos / Summer`,
+  ]);
+  await picker.setValue(child);
+  expect(entry.config.mountParentId).toBeUndefined();
+  await submit();
+  expect(testConnection).not.toHaveBeenCalled();
+  expect(vi.mocked(saveLibrary).mock.calls[0]![1]).toEqual({
+    ...entry, config: { ...entry.config, mountParentId: child },
+  });
+});
+
+it("shows the saved mount and can move it back to the root by omitting the folder ID", async () => {
+  const { page, submit } = await editor(true, { ...library, config: { ...library.config, mountParentId: child } });
+  const picker = page.get<HTMLSelectElement>("select[name=mountParentId]");
+  expect(picker.element.value).toBe(child);
+  expect(page.get("li").text()).toContain(`${t("drive.myFiles")} / Photos / Summer / Media`);
+  await picker.setValue("");
+  await submit();
+  expect(testConnection).not.toHaveBeenCalled();
+  expect(vi.mocked(saveLibrary).mock.calls[0]![1].config).not.toHaveProperty("mountParentId");
+});
+
+it("allows a mount-only edit for an offline S3 library using the default region", async () => {
+  const entry: ExternalLibrary = {
+    ...library, config: { ...library.config, protocol: "s3", bucket: "media", accessKeyId: "id", secretAccessKey: "key" },
+  };
+  const { page, test, submit } = await editor(true, entry);
+  expect(page.text()).not.toContain(t("external.webdavBuckets"));
+  vi.mocked(testConnection).mockRejectedValue(new StorageError("network", "PUT"));
+  await test();
+  expect(page.get("[role=alert]").text()).toContain(t("external.storage.network"));
+  await page.get("select[name=mountParentId]").setValue(parent);
+  await submit();
+  expect(testConnection).toHaveBeenCalledOnce();
+  expect(vi.mocked(saveLibrary).mock.calls[0]![1].config.mountParentId).toBe(parent);
+});
+
+it("identifies a deleted mount parent and lets the user pick a new one", async () => {
+  const entry = { ...library, config: { ...library.config, mountParentId: crypto.randomUUID() } };
+  const { page, submit } = await editor(true, entry);
+  expect(page.get("li").text()).toContain(`${t("drive.myFiles")} / Media`);
+  expect(page.get("select[name=mountParentId] option:disabled").text()).toBe(t("external.mountFallback"));
+  await page.get("select[name=mountParentId]").setValue(parent);
+  await submit();
+  expect(vi.mocked(saveLibrary).mock.calls[0]![1].config.mountParentId).toBe(parent);
+});
+
+it("preserves the saved mount if local folders fail to load", async () => {
+  const mountParentId = crypto.randomUUID();
+  local.error = "network";
+  const { page, name, submit } = await editor(true, { ...library, config: { ...library.config, mountParentId } });
+  expect(page.get("select[name=mountParentId]").attributes("disabled")).toBeDefined();
+  expect(page.text()).toContain(t("external.mountLoadFailed"));
+  await name.setValue("New name");
+  await submit();
+  expect(vi.mocked(saveLibrary).mock.calls[0]![1].config.mountParentId).toBe(mountParentId);
+});
 
 it("checks an unsaved draft without saving, then reuses success for the same connection", async () => {
   const { page, name, test, submit } = await editor();
@@ -113,7 +191,7 @@ it("retests credentials, transfer mode, carrier and density changes", async () =
   await page.get("input[autocomplete=off]").setValue("account");
   await page.get("input[type=password]").setValue("changed");
   await test();
-  await page.findAll("select")[1]!.setValue("relay");
+  await page.get("select[name=mode]").setValue("relay");
   await test();
   await page.get('input[value="png"]').setValue(true);
   await test();

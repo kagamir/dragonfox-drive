@@ -47,12 +47,22 @@ private fun encodeSegment(segment: String): String {
     }
 }
 
-internal fun externalUrl(library: ExternalLibrary, fileId: String, index: Int, carrier: String = "raw"): HttpUrl {
-    require(externalFileId.matches(fileId) && index >= 0)
-    return storageUrl(library, "dfx-$fileId-$index" + Decoration.extension(carrier))
+// File IDs are random 128-bit values. Their first byte spreads files over
+// 256 buckets and keeps every part of the same file in a single collection.
+private fun bucketName(fileId: String): String {
+    require(externalFileId.matches(fileId))
+    return "dfx-${fileId.take(2)}"
 }
 
-private fun storageUrl(library: ExternalLibrary, objectName: String): HttpUrl {
+internal fun externalUrl(
+    library: ExternalLibrary, fileId: String, index: Int, carrier: String = "raw", bucketed: Boolean = false,
+): HttpUrl {
+    require(externalFileId.matches(fileId) && index >= 0)
+    val name = "dfx-$fileId-$index" + Decoration.extension(carrier)
+    return if (bucketed) storageUrl(library, bucketName(fileId), name) else storageUrl(library, name)
+}
+
+private fun storageUrl(library: ExternalLibrary, vararg suffix: String): HttpUrl {
     val uri = URI(library.endpoint)
     require(uri.scheme.equals("https", ignoreCase = true) && uri.rawAuthority != null &&
         '@' !in uri.rawAuthority && uri.rawQuery == null && uri.rawFragment == null && '\\' !in library.endpoint) {
@@ -82,7 +92,7 @@ private fun storageUrl(library: ExternalLibrary, objectName: String): HttpUrl {
         }
         else -> throw IllegalArgumentException("未知的存储协议")
     }
-    path += objectName
+    path += suffix
     return endpoint.newBuilder().encodedPath(path.joinToString("/", prefix = "/", transform = ::encodeSegment)).build()
 }
 
@@ -136,7 +146,7 @@ internal fun storageErrorCode(method: String, status: Int): String = when (statu
     in 300..399 -> "redirect"
     401 -> "auth"
     403 -> "forbidden"
-    404 -> if (method == "PUT") "path" else "missing"
+    404 -> if (method == "PUT" || method == "MKCOL") "path" else "missing"
     409 -> "path"
     405, 501 -> "unsupported"
     408, 504 -> "timeout"
@@ -147,11 +157,17 @@ internal fun storageErrorCode(method: String, status: Int): String = when (statu
     else -> "provider"
 }
 
-internal class ExternalTransport(private val client: DriveClient) {
+internal class ExternalTransport(private val client: DriveClient, private val provider: OkHttpClient = providerHttp) {
+    fun ensureBucket(library: ExternalLibrary, fileId: String) {
+        if (library.protocol == "webdav") {
+            send(library, "MKCOL", storageUrl(library, bucketName(fileId)), "raw")
+        }
+    }
+
     fun transfer(
         library: ExternalLibrary, method: String, fileId: String, index: Int,
-        body: ByteArray? = null, expectedBytes: Int = 0, carrier: String = "raw"
-    ): ByteArray = send(library, method, externalUrl(library, fileId, index, carrier), carrier, body, expectedBytes)
+        body: ByteArray? = null, expectedBytes: Int = 0, carrier: String = "raw", bucketed: Boolean = false,
+    ): ByteArray = send(library, method, externalUrl(library, fileId, index, carrier, bucketed), carrier, body, expectedBytes)
 
     /** Use a separate namespace so cleanup can never address an actual library object. */
     fun testConnection(library: ExternalLibrary) {
@@ -205,15 +221,18 @@ internal class ExternalTransport(private val client: DriveClient) {
                 forwarded.remove("Authorization")?.let { forwarded["X-DF-Authorization"] = it }
                 forwarded["X-DF-Target"] = url.toString()
                 val path = if (probe) probePath else "/api/external-libraries/${library.id}/object"
-                return client.request(method, path, body, binary = true, expectedBytes = expectedBytes, relayHeaders = forwarded)
+                val relayMethod = if (method == "MKCOL") "POST" else method
+                return client.request(relayMethod, path, body, binary = true, expectedBytes = expectedBytes, relayHeaders = forwarded)
             }
             require(library.mode == "direct")
             val builder = Request.Builder().url(url)
             headers.forEach { (name, value) -> builder.header(name, value) }
             val payload = body?.toRequestBody(Decoration.contentType(carrier).toMediaType())
-            val call = providerHttp.newCall(builder.method(method, payload).build())
+            val call = provider.newCall(builder.method(method, payload).build())
             if (probe) call.timeout().timeout(probeTimeout(method), TimeUnit.SECONDS)
             call.execute().use { response ->
+                // RFC 4918 §9.3.1 returns 405 when the collection already exists.
+                if (method == "MKCOL" && response.code == 405) return ByteArray(0)
                 if (!response.isSuccessful) throw ExternalStorageException(method, storageErrorCode(method, response.code))
                 if (method != "GET") return ByteArray(0)
                 val result = response.body ?: throw ExternalStorageException(method, "invalid_data")

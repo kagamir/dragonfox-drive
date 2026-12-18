@@ -1,6 +1,6 @@
 <resources>
     <string name="storage_local">Local storage</string>
-    <string name="storage_summary">Object sizes and media carriers</string>
+    <string name="storage_summary">Directory layout, object sizes and media carriers</string>
     <string name="storage_title">Encrypted file storage</string>
     <string name="storage_scope">Applies to new uploads across your devices. Existing files keep their original layout.</string>
     <string name="storage_save">Save settings</string>
@@ -20,6 +20,8 @@
     <string name="storage_data_share">Each percentage estimates how much of a full %1$d KiB object holds file data. Padding reduces this share.</string>
     <string name="storage_dense">Dense data format</string>
     <string name="storage_dense_hint">Use all 8 bits of each RGB channel to double capacity. The image will look like colored noise.</string>
-    <string name="storage_library_upgrade">Update all clients before saving. Older versions cannot open this library with these settings.</string>
+    <string name="storage_library_upgrade">Update all clients before saving. Earlier versions cannot open the updated library.</string>
     <string name="storage_media">Sizes adjust to whole pixel rows within the selected range. Editing or converting these files can destroy the data.</string>
+    <string name="storage_flat">Flatten directories</string>
+    <string name="storage_flat_hint">By default, encrypted objects are grouped into hash buckets. Turn this on to store them in one directory. Your folders in the drive stay the same.</string>
 </resources>

@@ -4,6 +4,7 @@ import { pngGeometry, readPng, writePng } from "./png";
  * records byte budgets, never file names, offsets or lengths in carrier pixels. */
 export type Carrier = "raw" | "png" | "bmp" | "avi" | "pdf";
 export interface DecorationPolicy {
+  flat?: boolean;
   shape: boolean;
   meanKiB: number;
   stdKiB: number;
@@ -27,7 +28,7 @@ const FORMATS = {
 };
 
 export function defaultPolicy(): DecorationPolicy {
-  return { shape: false, meanKiB: 1024, stdKiB: 256, minKiB: MIN_KIB, maxKiB: MAX_KIB, carrier: "raw" };
+  return { flat: false, shape: false, meanKiB: 1024, stdKiB: 256, minKiB: MIN_KIB, maxKiB: MAX_KIB, carrier: "raw" };
 }
 
 export function hasCustomBounds(p?: DecorationPolicy): boolean {
@@ -56,7 +57,7 @@ export function hasValidSizes(p: DecorationPolicy): boolean {
 }
 
 export function validatePolicy(p: DecorationPolicy): void {
-  if (!p || typeof p.shape !== "boolean" || !hasValidSizes(p)) {
+  if (!p || typeof p.shape !== "boolean" || (p.flat !== undefined && typeof p.flat !== "boolean") || !hasValidSizes(p)) {
     throw new Error("Invalid storage decoration settings.");
   }
   validateDensity(p.carrier, p.dense);

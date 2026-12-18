@@ -7,6 +7,9 @@ import { validateLayout, type ExternalLayout } from "./layout";
 
 export interface ExternalConfig {
   name: string;
+  /** Local folder UUID. Omitted mounts appear at the drive root. */
+  mountParentId?: string;
+  viewMode?: "normal" | "photos";
   protocol: "webdav" | "s3";
   mode: "direct" | "relay";
   endpoint: string;
@@ -29,6 +32,8 @@ export interface ExternalFile {
   key: string;
   iv: string;
   deleting?: boolean;
+  /** Physical location at upload time. All entries before v5 were flat. */
+  bucketed?: boolean;
   layout?: ExternalLayout;
   parentId?: string;
 }
@@ -37,6 +42,7 @@ export interface ExternalFolder {
   id: string;
   name: string;
   parentId?: string;
+  viewMode?: "normal" | "photos";
 }
 
 export interface ExternalLibrary {
@@ -55,11 +61,11 @@ interface SealedRecord {
 }
 
 const collection = "/api/external-libraries";
-const libraryId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const encoder = new TextEncoder();
 
 function recordContext(id: string): Uint8Array {
-  if (!libraryId.test(id)) throw new Error("Invalid external library ID");
+  if (!uuidV4.test(id)) throw new Error("Invalid external library ID");
   return encoder.encode(`dragonfox.external.v1:${id}`);
 }
 
@@ -70,13 +76,14 @@ export function validFolderName(name: string): boolean {
 
 // Every folder has a single parent. A walk from the root must visit them all,
 // even for very deep catalogs. Unreachable folders are orphans or cycles.
-function validateTree(files: ExternalFile[], folders: ExternalFolder[] = []) {
+function validateTree(version: number, files: ExternalFile[], folders: ExternalFolder[] = []) {
   if (!Array.isArray(folders)) throw new Error("Invalid external folders.");
   const children = new Map<string | undefined, Map<string, string>>();
   const ids = new Set(files.map(file => file.id));
   for (const folder of folders) {
     if (!folder || typeof folder.id !== "string" || !/^[0-9a-f]{32}$/.test(folder.id) ||
         ids.has(folder.id) || !validFolderName(folder.name)) throw new Error("Invalid external folder.");
+    validateViewMode(version, folder.viewMode);
     ids.add(folder.id);
     const siblings = children.get(folder.parentId) ?? new Map<string, string>();
     if (siblings.has(folder.name)) throw new Error("Duplicate folder name.");
@@ -92,16 +99,36 @@ function validateTree(files: ExternalFile[], folders: ExternalFolder[] = []) {
   }
 }
 
-// A client that only understands nibble packing must never rewrite a dense
-// layout. Keep v3 until both the setting and the last dense object are gone.
-function usesDenseStorage(config: ExternalConfig, files: ExternalFile[]) {
-  return config.decoration?.dense || files.some(file => file.layout?.dense);
+function validateViewMode(version: number, mode: unknown) {
+  if (mode !== undefined && (version < 5 || (mode !== "normal" && mode !== "photos"))) {
+    throw new Error("Invalid external folder view mode.");
+  }
+}
+
+function validateStorage(version: number, config: ExternalConfig, files: ExternalFile[]) {
+  const { decoration, mountParentId } = config;
+  validateViewMode(version, config.viewMode);
+  if (mountParentId !== undefined && (typeof mountParentId !== "string" || !uuidV4.test(mountParentId))) {
+    throw new Error("Invalid mount parent ID.");
+  }
+  if (decoration !== undefined) validatePolicy(decoration);
+  for (const file of files) {
+    if (file.bucketed !== undefined && typeof file.bucketed !== "boolean") throw new Error("Invalid bucket flag.");
+    validateLayout(file.size, file.layout);
+  }
+  if (version < 3 && (decoration?.dense || files.some(file => file.layout?.dense))) {
+    throw new Error("Dense storage requires catalog v3.");
+  }
+  if (version < 4 && hasCustomBounds(decoration)) throw new Error("Custom size limits require catalog v4.");
+  if (version < 5 && (mountParentId !== undefined || decoration?.flat !== undefined || files.some(file => file.bucketed !== undefined))) {
+    throw new Error("Mounts and directory layout require catalog v5.");
+  }
 }
 
 export async function openLibrary(key: RawKey, row: SealedRecord): Promise<ExternalLibrary> {
   const plaintext = await decrypt(key, fromBase64(row.ciphertext), fromBase64(row.nonce), recordContext(row.id));
   const { version, config, files, folders } = JSON.parse(new TextDecoder().decode(plaintext));
-  if (![1, 2, 3, 4].includes(version) || !Number.isSafeInteger(row.revision) || row.revision < 1 ||
+  if (![1, 2, 3, 4, 5].includes(version) || !Number.isSafeInteger(row.revision) || row.revision < 1 ||
       !config || typeof config.name !== "string" || typeof config.endpoint !== "string" ||
       !["webdav", "s3"].includes(config.protocol) || !["direct", "relay"].includes(config.mode) ||
       !Array.isArray(files) || files.some((f: ExternalFile) => !f || typeof f.id !== "string" || !/^[0-9a-f]{32}$/.test(f.id) ||
@@ -112,11 +139,8 @@ export async function openLibrary(key: RawKey, row: SealedRecord): Promise<Exter
       new Set(files.map((f: ExternalFile) => f.id)).size !== files.length) {
     throw new Error("Invalid external library catalog");
   }
-  if (config.decoration !== undefined) validatePolicy(config.decoration);
-  for (const file of files) validateLayout(file.size, file.layout);
-  if (version < 3 && usesDenseStorage(config, files)) throw new Error("Dense storage requires catalog v3.");
-  if (version < 4 && hasCustomBounds(config.decoration)) throw new Error("Custom size limits require catalog v4.");
-  validateTree(files, folders);
+  validateStorage(version, config, files);
+  validateTree(version, files, folders);
   return { id: row.id, revision: row.revision, config, files, folders };
 }
 
@@ -130,14 +154,11 @@ export async function listLibraries(key: RawKey) {
 export async function saveLibrary(key: RawKey, library: ExternalLibrary): Promise<ExternalLibrary> {
   const sameSession = trackSession();
   const { config, files, folders } = library;
-  if (config.decoration !== undefined) validatePolicy(config.decoration);
-  for (const file of files) validateLayout(file.size, file.layout);
-  validateTree(files, folders);
-  // Clients that ignore custom limits could upload out-of-range objects.
-  // Recorded file targets stay self-contained when the policy is reset.
-  const version = hasCustomBounds(config.decoration) ? 4
-    : usesDenseStorage(config, files) ? 3
-    : config.decoration || folders?.length || files.some(file => file.layout) ? 2 : 1;
+  // Every writer must understand the new default for future uploads, even
+  // when the library is still empty or contains only legacy flat objects.
+  const version = 5;
+  validateStorage(version, config, files);
+  validateTree(version, files, folders);
   const plaintext = encoder.encode(JSON.stringify({ version, config, files, folders: folders?.length ? folders : undefined }));
   const sealed = await encrypt(key, plaintext, recordContext(library.id));
   if (!sameSession()) throw new Error("Account changed");

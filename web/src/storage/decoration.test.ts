@@ -19,7 +19,7 @@ describe("size shaping bounds", () => {
   const legacy = { shape: true, carrier: "raw" as const, meanKiB: 1024, stdKiB: 256 };
 
   it("accepts legacy policies while validating each supplied limit without coercion", () => {
-    expect(defaultPolicy()).toMatchObject({ minKiB: 64, maxKiB: 4096 });
+    expect(defaultPolicy()).toMatchObject({ minKiB: 64, maxKiB: 4096, flat: false });
     expect(hasCustomBounds()).toBe(false);
     expect(hasCustomBounds(defaultPolicy())).toBe(false);
     expect(hasCustomBounds(legacy)).toBe(false);
@@ -106,7 +106,8 @@ describe("size shaping bounds", () => {
 
 describe("physical storage layout", () => {
   it("rejects malformed settings and unauthenticated allocation sizes", () => {
-    for (const change of [{ shape: 0 }, { carrier: "toString" }, { meanKiB: 63 }, { dense: true },
+    for (const change of [{ shape: 0 }, { flat: null }, { flat: 1 }, { flat: "false" },
+      { carrier: "toString" }, { meanKiB: 63 }, { dense: true },
       { carrier: "png", dense: null }, { carrier: "bmp", dense: 0 }, { carrier: "pdf", dense: "false" },
       { stdKiB: NaN }, { stdKiB: 2049 }, { meanKiB: 0.5 }, { meanKiB: 4097 }]) {
       expect(() => validatePolicy({ ...defaultPolicy(), ...change } as ReturnType<typeof defaultPolicy>)).toThrow();

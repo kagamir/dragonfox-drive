@@ -64,9 +64,10 @@ export function validateConnection(config: ExternalConfig): void {
   }
 }
 
-function target(config: ExternalConfig, relayId: string, name: string, carrier: Carrier) {
+function target(config: ExternalConfig, relayId: string, name: string, carrier: Carrier, directory?: string) {
   const url = endpointUrl(config.endpoint);
   const components = config.protocol === "s3" ? [config.bucket!, ...prefixSegments(config.prefix)] : [];
+  if (directory) components.push(directory);
   components.push(name);
   const base = url.pathname.replace(/\/+$/, "").split("/").map(s => uriSegment(decodeURIComponent(s))).join("/");
   url.pathname = base + "/" + components.map(uriSegment).join("/");
@@ -74,15 +75,25 @@ function target(config: ExternalConfig, relayId: string, name: string, carrier: 
 }
 type Target = ReturnType<typeof target>;
 
-function chunkTarget(library: Connection, fileId: string, index: number, carrier: Carrier): Target {
+function validateFile(library: Connection, fileId: string): void {
   validateConfig(library.config);
-  if (!/^[a-f0-9]{32}$/.test(fileId) || !Number.isInteger(index) || index < 0 || index > 0xffffffff) {
-    throw new Error("Invalid external object identity.");
-  }
+  if (!/^[a-f0-9]{32}$/.test(fileId)) throw new Error("Invalid external object identity.");
   if (library.config.mode === "relay" && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(library.id)) {
     throw new Error("Invalid external library ID.");
   }
-  return target(library.config, library.id, `dfx-${fileId}-${index}${extension(carrier)}`, carrier);
+}
+
+// File IDs are uniformly random. Group all pieces of a file in one of 256
+// directories without revealing the user's logical hierarchy to the provider.
+const bucketName = (id: string) => `dfx-${id.slice(0, 2)}`;
+
+function chunkTarget(library: Connection, fileId: string, index: number, carrier: Carrier, bucketed: boolean): Target {
+  validateFile(library, fileId);
+  if (!Number.isInteger(index) || index < 0 || index > 0xffffffff || typeof bucketed !== "boolean") {
+    throw new Error("Invalid external object identity.");
+  }
+  return target(library.config, library.id, `dfx-${fileId}-${index}${extension(carrier)}`, carrier,
+    bucketed ? bucketName(fileId) : undefined);
 }
 
 async function objectRequest(
@@ -106,7 +117,10 @@ async function objectRequest(
       const res = await directFetch(url.href, {
         method, body: data, headers, signal, credentials: "omit", redirect: "manual", referrerPolicy: "no-referrer",
       });
-      if (!res.ok) throw new StorageError(providerCode(res.status, method), method, `Storage returned HTTP ${res.status}`);
+      // WebDAV returns 405 when the collection already exists.
+      if (!res.ok && !(method === "MKCOL" && res.status === 405)) {
+        throw new StorageError(providerCode(res.status, method), method, `Storage returned HTTP ${res.status}`);
+      }
       return res;
     }
 
@@ -118,7 +132,7 @@ async function objectRequest(
       delete headers.Authorization;
     }
     return await request<Response | undefined>(`/api/external-libraries/${relayId}/object`, {
-      method, headers, rawBody: data, rawResponse: true, signal, redirect: "error",
+      method: method === "MKCOL" ? "POST" : method, headers, rawBody: data, rawResponse: true, signal, redirect: "error",
     });
   } catch (error) {
     if (signal?.reason?.name === "TimeoutError") throw new StorageError("timeout", method);
@@ -214,24 +228,30 @@ export async function testConnection(config: ExternalConfig, signal?: AbortSigna
   if (!object.sameSession()) throw new DOMException("Account changed", "AbortError");
 }
 
+export async function prepareBucket(library: Connection, id: string, signal?: AbortSignal): Promise<void> {
+  if (library.config.protocol !== "webdav") return;
+  validateFile(library, id);
+  await objectRequest(target(library.config, library.id, bucketName(id), "raw"), "MKCOL", signal);
+}
+
 export async function putChunk(
-  library: Connection, id: string, index: number, ciphertext: Uint8Array, signal?: AbortSignal, carrier: Carrier = "raw",
+  library: Connection, id: string, index: number, ciphertext: Uint8Array, signal?: AbortSignal, carrier: Carrier = "raw", bucketed = false,
 ): Promise<void> {
   if (ciphertext.length < 16 || ciphertext.length > FILE_CHUNK_SIZE + 16) throw new Error("Invalid encrypted chunk length.");
-  await objectRequest(chunkTarget(library, id, index, carrier), "PUT", signal, ciphertext);
+  await objectRequest(chunkTarget(library, id, index, carrier, bucketed), "PUT", signal, ciphertext);
 }
 
 export async function getChunk(
-  library: Connection, id: string, index: number, expectedSize: number, signal?: AbortSignal, carrier: Carrier = "raw",
+  library: Connection, id: string, index: number, expectedSize: number, signal?: AbortSignal, carrier: Carrier = "raw", bucketed = false,
 ): Promise<Uint8Array> {
   if (!Number.isInteger(expectedSize) || expectedSize < 16 || expectedSize > FILE_CHUNK_SIZE + 16) {
     throw new Error("Invalid encrypted chunk length.");
   }
-  return readObject(chunkTarget(library, id, index, carrier), expectedSize, signal);
+  return readObject(chunkTarget(library, id, index, carrier, bucketed), expectedSize, signal);
 }
 
 export async function deleteChunk(
-  library: Connection, id: string, index: number, signal?: AbortSignal, carrier: Carrier = "raw",
+  library: Connection, id: string, index: number, signal?: AbortSignal, carrier: Carrier = "raw", bucketed = false,
 ): Promise<void> {
-  await removeObject(chunkTarget(library, id, index, carrier), signal);
+  await removeObject(chunkTarget(library, id, index, carrier, bucketed), signal);
 }

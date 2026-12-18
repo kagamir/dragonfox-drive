@@ -2,6 +2,10 @@ package dev.dragonfox.drive.protocol
 
 import dev.dragonfox.drive.ui.sameConnection
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -148,6 +152,31 @@ class ExternalLibrariesTest {
         }
     }
 
+    @Test fun directWebDavCreatesOnlyTheGeneratedBucketAndAcceptsAnExistingCollection() {
+        MockWebServer().use { server ->
+            val session = DriveSession(server.url("/").toString(), "account", "test", WireCrypto.b64(master), "token", "refresh")
+            val statuses = ArrayDeque(listOf(201, 405, 403))
+            val direct = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                assertEquals("MKCOL", request.method)
+                assertEquals("https://dav.example/root/dfx-9e", request.url.toString())
+                assertEquals("Basic dXNlcjpwYXNz", request.header("Authorization"))
+                assertNull(request.header("X-DF-Target"))
+                assertNull(request.body)
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(statuses.removeFirst()).message("WebDAV").body("".toResponseBody()).build()
+            }.build()
+            val transport = ExternalTransport(DriveClient(session) {}, direct)
+            val config = dav.copy(mode = "direct")
+            val id = "9e" + "a".repeat(30)
+            repeat(2) { transport.ensureBucket(config, id) }
+            val denied = assertThrows(ExternalStorageException::class.java) { transport.ensureBucket(config, id) }
+            assertEquals("forbidden", denied.code)
+            assertThrows(IllegalArgumentException::class.java) { transport.ensureBucket(config, "../") }
+            assertEquals(0, server.requestCount)
+        }
+    }
+
     @Test fun opensSharedWebCryptoFixtureAndRejectsCatalogSubstitution() {
         val fixture = javaClass.getResourceAsStream("/external-library-v1.json")!!.bufferedReader().use { JSONObject(it.readText()) }
         val row = fixture.getJSONObject("row")
@@ -175,6 +204,8 @@ class ExternalLibrariesTest {
             protocol = "s3", bucket = "bucket", prefix = "A B/100%/plus+", accessKey = "EXAMPLE", secretKey = "secret")
         val id = "a".repeat(32)
         assertEquals("/api/%E9%9B%AA/bucket/A%20B/100%25/plus%2B/dfx-$id-12", externalUrl(config, id, 12).encodedPath)
+        assertEquals("/api/%E9%9B%AA/bucket/A%20B/100%25/plus%2B/dfx-aa/dfx-$id-12.png",
+            externalUrl(config, id, 12, "png", bucketed = true).encodedPath)
         val url = "https://example.test/bucket/folder%20name/file".toHttpUrl()
         val headers = externalHeaders(config, url, "GET", null, Instant.parse("2024-05-15T12:34:56Z"))
         assertEquals("AWS4-HMAC-SHA256 Credential=EXAMPLE/20240515/us-east-1/s3/aws4_request, " +
@@ -197,8 +228,16 @@ class ExternalLibrariesTest {
                     val method = request.method
                     val target = request.getHeader("X-DF-Target")
                     if (target != null) {
-                        if (!target.matches(Regex("https://dav[.]example/root/dfx-[a-f0-9]{32}-[0-9]+")) ||
-                            request.getHeader("X-DF-Authorization") != "Basic dXNlcjpwYXNz") return MockResponse().setResponseCode(400)
+                        if (request.getHeader("X-DF-Authorization") != "Basic dXNlcjpwYXNz") return MockResponse().setResponseCode(400)
+                        if (method == "POST") {
+                            if (!target.matches(Regex("https://dav[.]example/root/dfx-[a-f0-9]{2}")) ||
+                                request.bodySize != 0L) return MockResponse().setResponseCode(400)
+                            requests.add(method to target)
+                            return MockResponse().setResponseCode(204)
+                        }
+                        if (!target.matches(Regex("https://dav[.]example/root/dfx-([a-f0-9]{2})/dfx-\\1[a-f0-9]{30}-[0-9]+"))) {
+                            return MockResponse().setResponseCode(400)
+                        }
                         requests.add(method to target)
                         return when (method) {
                             "PUT" -> { uploaded[target] = request.body.readByteArray(); MockResponse().setResponseCode(204) }
@@ -244,7 +283,8 @@ class ExternalLibrariesTest {
             external.delete(library, pending)
             assertTrue(external.snapshot().values.single().isEmpty())
             assertTrue(uploaded.isEmpty())
-            assertEquals(listOf("PUT", "GET", "DELETE", "DELETE"), requests.map { it.first })
+            assertEquals(listOf("POST", "PUT", "GET", "DELETE", "DELETE"), requests.map { it.first })
+            assertEquals(requests.first().second, requests[1].second!!.substringBeforeLast('/'))
         }
     }
 }

@@ -5,6 +5,8 @@ import { foldersApi } from "@/api/folders";
 import { cryptoApi, ensureCryptoReady } from "@/workers/crypto";
 import { useAuthStore } from "./auth";
 import { useFilesStore } from "./files";
+import { useMountsStore } from "./mounts";
+import { isMounted } from "@/util/mountId";
 import { fromBase64, toBase64 } from "@/crypto/file";
 import type {
   CreateFolderRequest,
@@ -32,6 +34,7 @@ export interface FolderNode {
 export const PAGE_SIZE = 50;
 
 export const useFoldersStore = defineStore("folders", () => {
+  const mounts = useMountsStore();
   const folders = ref<FolderNode[]>([]);
   const currentFolderId = ref<string | null>(null);
   const page = ref(0);
@@ -40,9 +43,18 @@ export const useFoldersStore = defineStore("folders", () => {
   const sortChoices = ref<Partial<Record<"normal" | "photos", SortOrder>>>({});
   const loading = ref(false);
   const error = ref<string | null>(null);
+  const auth = useAuthStore();
+  let loadId = 0;
+  watch(() => auth.masterKey, () => {
+    ++loadId;
+    folders.value = [];
+    navigateTo(null);
+    error.value = null;
+    loading.value = false;
+  }, { flush: "sync" });
 
   function masterKey(): Uint8Array {
-    const key = useAuthStore().masterKey;
+    const key = auth.masterKey;
     if (!key) throw new Error("not unlocked — master key missing");
     return key;
   }
@@ -53,12 +65,26 @@ export const useFoldersStore = defineStore("folders", () => {
     return m;
   });
 
+  // Keep local key wrapping and recursive local deletion strictly inside
+  // the local tree. Only navigation and listing use the combined tree.
+  const navigation = computed(() => {
+    const nodes = new Map<string, Pick<FolderNode, "id" | "name" | "parentId" | "mode"> & {
+      provider?: string; createdAt?: string;
+    }>(byId.value);
+    for (const node of mounts.folders) {
+      const parentId = node.parentId;
+      nodes.set(node.id, parentId && !isMounted(parentId) && !byId.value.has(parentId)
+        ? { ...node, parentId: null } : node);
+    }
+    return nodes;
+  });
+
   function folderKeyOf(id: string): Uint8Array | undefined {
     return byId.value.get(id)?.folderKey;
   }
 
   const currentMode = computed<FolderMode>(() => currentFolderId.value === null
-    ? "normal" : byId.value.get(currentFolderId.value)?.mode ?? "auto");
+    ? "normal" : navigation.value.get(currentFolderId.value)?.mode ?? "auto");
 
   const effectiveMode = computed<"normal" | "photos">(() => {
     if (currentMode.value !== "auto") return currentMode.value;
@@ -84,6 +110,10 @@ export const useFoldersStore = defineStore("folders", () => {
   });
 
   async function setFolderMode(id: string, mode: FolderMode): Promise<void> {
+    if (isMounted(id)) {
+      await mounts.setMode(id, mode);
+      return;
+    }
     const node = byId.value.get(id);
     if (!node) throw new Error("Folder not found");
     const enc = mode === "auto" ? null : await encrypt(node.folderKey, new TextEncoder().encode(mode));
@@ -95,19 +125,21 @@ export const useFoldersStore = defineStore("folders", () => {
     folders.value = folders.value.map((folder) => folder.id === id ? { ...folder, mode } : folder);
   }
 
-  const breadcrumbs = computed<FolderNode[]>(() => {
-    const path: FolderNode[] = [];
-    let cur = currentFolderId.value ? byId.value.get(currentFolderId.value) ?? null : null;
-    while (cur) {
-      path.unshift(cur);
-      cur = cur.parentId ? byId.value.get(cur.parentId) ?? null : null;
+  const breadcrumbs = computed(() => {
+    const path = [];
+    const visited = new Set<string>();
+    let cur = currentFolderId.value ? navigation.value.get(currentFolderId.value) : undefined;
+    while (cur && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      path.push(cur);
+      cur = cur.parentId ? navigation.value.get(cur.parentId) : undefined;
     }
-    return path;
+    return path.reverse();
   });
 
   const combinedChildren = computed<Entry[]>(() => {
     const files = useFilesStore();
-    const entries: Entry[] = folders.value
+    const entries: Entry[] = [...navigation.value.values()]
       .filter(folder => folder.parentId === currentFolderId.value)
       .map(folder => ({ kind: "folder", folder }));
     for (const file of files.filesWithParent(currentFolderId.value)) entries.push({ kind: "file", file });
@@ -127,10 +159,12 @@ export const useFoldersStore = defineStore("folders", () => {
   watch(totalPages, count => { if (page.value >= count) page.value = count - 1; });
 
   async function loadTree(): Promise<void> {
+    const requestId = ++loadId;
     loading.value = true;
     error.value = null;
     try {
       await ensureCryptoReady();
+      if (requestId !== loadId) return;
       const mk = masterKey();
       const { folders: rows } = await foldersApi.list();
 
@@ -200,6 +234,7 @@ export const useFoldersStore = defineStore("folders", () => {
         }
       }
 
+      if (requestId !== loadId) return;
       folders.value = shape.map((s) => ({
         id: s.row.id,
         parentId: s.parentId,
@@ -209,9 +244,9 @@ export const useFoldersStore = defineStore("folders", () => {
         createdAt: s.row.created_at,
       }));
     } catch (e) {
-      error.value = (e as Error).message;
+      if (requestId === loadId) error.value = (e as Error).message;
     } finally {
-      loading.value = false;
+      if (requestId === loadId) loading.value = false;
     }
   }
 
@@ -227,11 +262,15 @@ export const useFoldersStore = defineStore("folders", () => {
 
   async function createFolder(name: string): Promise<void> {
     error.value = null;
+    const parentId = currentFolderId.value;
+    if (parentId && isMounted(parentId)) {
+      await mounts.editFolder(parentId, { name }, true);
+      return;
+    }
     try {
       await ensureCryptoReady();
       const mk = masterKey();
       const folderKey = await cryptoApi.newFolderKey();
-      const parentId = currentFolderId.value;
       let wrapperKey: Uint8Array;
       if (parentId === null) {
         wrapperKey = mk;
@@ -263,6 +302,10 @@ export const useFoldersStore = defineStore("folders", () => {
   }
 
   async function renameFolder(id: string, newName: string): Promise<void> {
+    if (isMounted(id)) {
+      await mounts.editFolder(id, { name: newName });
+      return;
+    }
     const node = byId.value.get(id);
     if (!node) throw new Error("folder not found");
     const enc = await cryptoApi.encryptFolderName(node.folderKey, newName);
@@ -283,6 +326,10 @@ export const useFoldersStore = defineStore("folders", () => {
   }
 
   async function moveFolder(id: string, newParentId: string | null): Promise<void> {
+    if (isMounted(id)) {
+      await mounts.move(id, newParentId, "folder");
+      return;
+    }
     if (newParentId !== null && isDescendant(newParentId, id)) {
       throw new Error("cannot move a folder into itself or its own descendant");
     }
@@ -312,6 +359,10 @@ export const useFoldersStore = defineStore("folders", () => {
   }
 
   async function deleteFolder(id: string): Promise<void> {
+    if (isMounted(id)) {
+      await mounts.remove(id, "folder");
+      return;
+    }
     const filesStore = useFilesStore();
     await filesStore.refresh();
     const folderIds = new Set<string>([id]);
@@ -345,6 +396,7 @@ export const useFoldersStore = defineStore("folders", () => {
 
   return {
     folders,
+    navigation,
     currentFolderId,
     currentMode,
     effectiveMode,

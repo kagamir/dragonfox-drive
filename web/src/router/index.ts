@@ -24,14 +24,15 @@ const routes: RouteRecordRaw[] = [
     path: "/drive",
     name: "drive",
     component: () => import("@/views/DriveView.vue"),
+    props: route => ({
+      mount: typeof route.query.mount === "string" ? route.query.mount : undefined,
+      folder: typeof route.query.folder === "string" ? route.query.folder : undefined,
+    }),
     meta: { requiresAuth: true },
   },
   {
     path: "/external/:id?",
-    name: "external",
-    component: () => import("@/views/ExternalLibrariesView.vue"),
-    props: true,
-    meta: { requiresAuth: true },
+    redirect: route => ({ name: "drive", query: route.params.id ? { mount: route.params.id } : {} }),
   },
   {
     path: "/shares",

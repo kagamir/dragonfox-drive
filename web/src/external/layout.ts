@@ -34,7 +34,7 @@ export function* chunkPieces(layout: ExternalLayout, first: number, bytes: numbe
 
 /** Validate the exact number of objects before accepting an entry, including
  * tombstones. Never trust an arbitrary object count to drive DELETE requests. */
-export function validateLayout(size: number, layout?: ExternalLayout): void {
+export function validateLayout(size: number, layout?: ExternalLayout, firstPieces?: number[]): void {
   const count = chunksFor(size);
   if (layout === undefined) return;
   if (!layout || !Array.isArray(layout.targets) || layout.targets.length < count) {
@@ -43,6 +43,7 @@ export function validateLayout(size: number, layout?: ExternalLayout): void {
   validateDensity(layout.carrier, layout.dense);
   let next = 0;
   for (let index = 0; index < count; index++) {
+    firstPieces?.push(next);
     for (const piece of chunkPieces(layout, next, cipherSize(size, index))) next = piece.index + 1;
   }
   if (next !== layout.targets.length) throw new Error("Excess external objects.");

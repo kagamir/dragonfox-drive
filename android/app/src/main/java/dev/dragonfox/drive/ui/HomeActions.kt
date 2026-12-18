@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.dragonfox.drive.R
 import dev.dragonfox.drive.protocol.CloudFolder
+import dev.dragonfox.drive.mounts.mountPath
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
@@ -98,18 +99,25 @@ internal fun HomeMenuAction(action: HomeAction, enabled: Boolean = true, onClick
 
 @Composable
 internal fun HomeMore(item: HomeItem, expanded: Boolean, enabled: Boolean, onExpand: (Boolean) -> Unit,
-    editable: Boolean, share: Boolean, download: Boolean, transferBusy: Boolean, onAction: (HomeAction) -> Unit) {
+    editable: Boolean, share: Boolean, download: Boolean, transferBusy: Boolean,
+    mountRoot: Boolean = false, deleting: Boolean = false, onAction: (HomeAction) -> Unit) {
     Box {
         IconButton(onClick = { onExpand(true) }, enabled = enabled, modifier = Modifier.testTag("home-more-" + item.id)) {
             Icon(Icons.Outlined.MoreVert, label(R.string.df_home_actions_for, item.name))
         }
         DropdownMenu(expanded, onDismissRequest = { onExpand(false) }) {
             fun choose(action: HomeAction) { onExpand(false); onAction(action) }
+            if (deleting) {
+                DropdownMenuItem(text = { Text(label(R.string.ext_retry_delete)) },
+                    onClick = { choose(HomeAction.DELETE) })
+                return@DropdownMenu
+            }
             if (editable) HomeMenuAction(HomeAction.EDIT) { choose(HomeAction.EDIT) }
             if (download) HomeMenuAction(HomeAction.DOWNLOAD, !transferBusy) { choose(HomeAction.DOWNLOAD) }
             if (share) HomeMenuAction(HomeAction.SHARE) { choose(HomeAction.SHARE) }
             HomeMenuAction(HomeAction.RENAME) { choose(HomeAction.RENAME) }
             HomeMenuAction(HomeAction.MOVE) { choose(HomeAction.MOVE) }
+            if (mountRoot) return@DropdownMenu
             HomeMenuAction(HomeAction.SELECT) { choose(HomeAction.SELECT) }
             HorizontalDivider()
             HomeMenuAction(HomeAction.DELETE) { choose(HomeAction.DELETE) }
@@ -121,13 +129,18 @@ internal fun HomeMore(item: HomeItem, expanded: Boolean, enabled: Boolean, onExp
 internal fun HomeActionDialog(action: HomeAction, targets: List<HomeItem>, folders: List<CloudFolder>, source: String?,
     busy: Boolean, error: String?, management: HomeManagement, dismiss: () -> Unit, commit: (name: String, destination: String?) -> Unit) {
     var name by rememberSaveable { mutableStateOf(if (action == HomeAction.RENAME) targets.singleOrNull()?.name.orEmpty() else "") }
-    var destination by rememberSaveable { mutableStateOf<String?>(null) }
+    val root = source.mountPath()?.root
+    val destinations = remember(folders, root) {
+        if (root == null) folders.filter { it.id.mountPath() == null }
+        else folders.filter { it.id.mountPath()?.root == root }
+    }
+    var destination by rememberSaveable { mutableStateOf(root) }
     val excluded = remember(folders, targets) { blockedDestinations(folders, targets) }
     val hasValidName = name.trim().let { it.isNotEmpty() && it != "." && it != ".." && it.none { c -> c == '/' || c == '\u0000' } }
     val confirmEnabled = when (action) {
         HomeAction.DELETE -> targets.isNotEmpty()
         HomeAction.MOVE -> targets.isNotEmpty() && destination != source && destination !in excluded &&
-            (destination == null || folders.any { it.id == destination })
+            ((destination == null && root == null) || destinations.any { it.id == destination })
         HomeAction.RENAME -> targets.size == 1 && hasValidName && name.trim() != targets.single().name
         else -> hasValidName
     }
@@ -141,33 +154,18 @@ internal fun HomeActionDialog(action: HomeAction, targets: List<HomeItem>, folde
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 when (action) {
                     HomeAction.MOVE -> {
-                        val here = folders.find { it.id == destination }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (here != null) IconButton(onClick = { destination = here.parentId }, enabled = !busy,
-                                modifier = Modifier.testTag("home-destination-up")) {
-                                Icon(Icons.AutoMirrored.Outlined.ArrowBack, label(R.string.df_back))
-                            }
-                            Text(remoteLabel(destination, folders), style = MaterialTheme.typography.titleSmall,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        }
-                        val children = remember(folders, destination, excluded) {
-                            folders.filter { it.parentId == destination && it.id !in excluded }.sortedBy { it.name.lowercase() }
-                        }
-                        if (children.isEmpty()) Text(label(R.string.df_no_subfolders), style = MaterialTheme.typography.bodySmall)
-                        else LazyColumn(Modifier.heightIn(max = 250.dp)) {
-                            items(children, key = { it.id }) { folder ->
-                                ListItem(headlineContent = { Text(folder.name) },
-                                    leadingContent = { Icon(painterResource(R.drawable.df_folder), null) },
-                                    modifier = Modifier.testTag("home-destination-" + folder.id)
-                                        .clickable(enabled = !busy) { destination = folder.id })
-                            }
-                        }
+                        FolderDestination(destination, destinations, root, excluded, busy) { destination = it }
                     }
                     HomeAction.DELETE -> {
                         Text(if (targets.size == 1) label(R.string.df_home_delete_one, targets.first().name)
                              else label(R.string.df_home_delete_many, targets.size))
-                        if (targets.any { it.isFolder }) Text(label(R.string.df_home_delete_tree),
-                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (targets.any { it.isFolder }) {
+                            Text(label(R.string.df_home_delete_tree),
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (root == null && excluded.any { it.mountPath() != null }) {
+                                Text(label(R.string.ext_mount_parent_delete), style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
                     }
                     else -> Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth().testTag("home-name"),
@@ -190,6 +188,32 @@ internal fun HomeActionDialog(action: HomeAction, targets: List<HomeItem>, folde
         }, dismissButton = {
             TextButton(onClick = dismiss, enabled = !busy, modifier = Modifier.testTag("home-cancel")) { Text(label(R.string.df_cancel)) }
         })
+}
+
+@Composable
+internal fun FolderDestination(destination: String?, folders: List<CloudFolder>, root: String?,
+    excluded: Set<String>, busy: Boolean, select: (String?) -> Unit) {
+    val here = folders.find { it.id == destination }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (here != null && here.id != root) IconButton(onClick = { select(here.parentId) }, enabled = !busy,
+            modifier = Modifier.testTag("home-destination-up")) {
+            Icon(Icons.AutoMirrored.Outlined.ArrowBack, label(R.string.df_back))
+        }
+        Text(remoteLabel(destination, folders), style = MaterialTheme.typography.titleSmall,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+    val children = remember(folders, destination, excluded) {
+        folders.filter { it.parentId == destination && it.id !in excluded }.sortedBy { it.name.lowercase() }
+    }
+    if (children.isEmpty()) Text(label(R.string.df_no_subfolders), style = MaterialTheme.typography.bodySmall)
+    else LazyColumn(Modifier.heightIn(max = 250.dp)) {
+        items(children, key = { it.id }) { folder ->
+            ListItem(headlineContent = { Text(folder.name) },
+                leadingContent = { Icon(painterResource(R.drawable.df_folder), null) },
+                modifier = Modifier.testTag("home-destination-" + folder.id)
+                    .clickable(enabled = !busy) { select(folder.id) })
+        }
+    }
 }
 
 /** A moved folder and all of its descendants are ineligible destinations. */

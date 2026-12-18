@@ -2,16 +2,14 @@
 
 ## Choosing a policy
 
-All local objects share one directory, `blobs/`. Each external library has one
-WebDAV collection or S3 prefix. Logical folders are independent of physical
-paths. This layout applies to every account and has no configuration switch.
-
-Select **Local storage** in web Settings or Android Account to change size
-shaping and pixel embedding. Each external library has its own controls in
-the connection editor.
+Select **Local storage** in web Settings or Android Account to configure
+the physical layout of new uploads. Each external library has separate
+controls in its connection editor. Logical folder names and mount locations
+never appear in object paths.
 
 | Field | Allowed values | Effect on new files |
 | --- | --- | --- |
+| `flat` | optional boolean, defaults to false | Set to true to place all objects directly in the storage root. Otherwise use up to 256 buckets. |
 | `shape` | boolean | Choose a target for each physical piece and pad unused capacity with random bytes. |
 | `minKiB` | optional integer 64–4096 | Inclusive minimum object size when shaping. Defaults to 64. |
 | `maxKiB` | optional integer 64–4096 | Inclusive maximum object size when shaping. Defaults to 4096. |
@@ -65,19 +63,16 @@ Each physical name is derived from the file UUID, chunk index, generation
 UUID and part number. A versioned map in SQLite records the generation,
 policy and piece sizes, with the original ciphertext length in the chunk row.
 
-Run one server per data directory. Before accepting uploads, the server marks
-interrupted writes for cleanup. It then serves requests while a background task
-cleans up retired objects and migrates old shards into `blobs/`. Downloads
-can read either layout. The worker verifies each new object and commits the
-batch to SQLite before removing the old names. It skips chunks that were
-replaced or deleted in the meantime.
+For new local objects, the first two hex digits of the SHA-256 object
+name select the bucket under `blobs/`. Flat objects live directly under
+`blobs/`. The server records this choice in version 2 of each chunk's map.
+It always treats version 1 maps as flat. Chunks without a map use their
+legacy sharded paths. Switching policies does not move existing data.
 
-For long migrations, look for `legacy chunk migration progress` in the log.
-It reports the initial total, how many chunks the worker scanned and how many
-it migrated. After an interruption, the next startup resumes from the remaining
-shards. Check warnings for missing or inaccessible files and restore any missing
-data before retrying. Back up the database and blobs together before upgrading.
-Older servers expect the original paths.
+Run one server per data directory. Before accepting uploads, the server
+marks interrupted writes for cleanup. A background task reclaims retired
+objects, including work left by an interrupted migration from an earlier
+release. Shared bucket directories may remain empty after deletion.
 
 Pending writes are recorded before touching the disk. The database commits a
 new mapping and retires the old one atomically. Deletion also retires mappings,
@@ -85,28 +80,41 @@ including cascaded folder deletes. Interrupted cleanup is retried on startup.
 The download and public share endpoints return the original encrypted chunk.
 Back up the database and blobs from the same point in time.
 
-## External catalog versions
+## Mounted libraries and catalog versions
 
-The client performs decoration before either direct or relayed transfers.
-The existing authenticated catalog envelope, AAD and revision checks are
-unchanged. Upgrade all clients before changing a library's settings. Older
-clients cannot open catalogs with an unsupported version. The writer uses
-the highest version required by the catalog contents.
+Each library appears as a folder named after the connection. Its encrypted
+`config.mountParentId` is the lowercase UUID of a local folder. Omit it for
+the root. A missing parent also resolves to the root. A mount is outside the
+local key hierarchy and never participates in recursive local deletion.
+Reparenting the mount changes only the encrypted catalog. Within a mount,
+the library's own folder IDs determine parentage. The optional `viewMode`
+on the config or a folder selects `normal` or `photos`. Omit it for automatic
+classification.
 
-- Version 1 supports plain files with no folders or decoration settings.
+The clients read versions 1–5. All new writes use version 5. Upgrade all
+clients before editing settings or files. An older client cannot safely
+preserve the placement of new objects. The authenticated catalog envelope,
+AAD and revision checks are unchanged.
+
+- Version 1 supports plain files.
 - Version 2 adds folders, decoration settings and decorated files.
-- Version 3 adds dense packing. A dense policy or any dense file, including
-  one pending deletion, requires at least this version.
-- Version 4 adds custom size limits. Saving either limit at a nondefault
-  value requires this version, even with shaping temporarily disabled.
-  Restoring both defaults allows the writer to use an earlier version.
-  Existing files retain their recorded layouts.
+- Version 3 adds dense packing.
+- Version 4 adds custom size limits.
+- Version 5 adds mount locations, folder view modes and physical buckets.
+
+### Catalog entries
 
 - `config.decoration` stores the optional policy for future uploads.
 - `folders` contains objects with `id`, `name` and optional `parentId`. Each
   ID is 32 lowercase hex digits. File entries can also have a `parentId`.
-  Omitting the parent puts an item at the root. Only empty folders can be
-  removed. A folder name never becomes a component of an object URL.
+  Omitting the parent puts an item at the library root. Before deleting
+  a subtree, clients mark affected files for deletion in the encrypted
+  catalog. Interrupted deletions can be retried.
+- A file's `bucketed` flag determines its path. For true, prepend `dfx-xx/`
+  to the object name, where `xx` is the first byte of the uniformly random
+  file ID in lowercase hex. All pieces of that file share the bucket.
+  Missing or false means flat, including every pre-v5 entry. The current
+  upload policy never changes how an existing entry is read or removed.
 - A file's optional `layout` contains `carrier`, an optional `dense` flag
   (absent means false), and `targets`, an ordered list of byte budgets.
   Object numbering starts at zero and continues across

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqliteConnection;
 use std::{
+    collections::HashSet,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -31,8 +32,14 @@ struct Layout {
 
 impl Layout {
     fn parse(json: &str) -> Result<Self> {
-        let layout: Self = serde_json::from_str(json)?;
-        ensure!(layout.version == 1, "unsupported storage layout");
+        let mut layout: Self = serde_json::from_str(json)?;
+        // All v1 generations, including interrupted writes still in the
+        // cleanup queue, predate the placement option and are always flat.
+        match layout.version {
+            1 => layout.policy.flat = true,
+            2 => (),
+            _ => anyhow::bail!("unsupported storage layout"),
+        }
         Ok(layout)
     }
 
@@ -45,36 +52,65 @@ impl Layout {
             .chain_update(self.generation.as_bytes())
             .chain_update((part as u64).to_be_bytes())
             .finalize();
-        root.join("blobs").join(format!(
-            "{}{}",
-            hex::encode(digest),
-            self.policy.extension()
-        ))
+        let name = hex::encode(digest);
+        let mut dir = root.join("blobs");
+        if !self.policy.flat {
+            dir.push(&name[..2]);
+        }
+        dir.join(format!("{}{}", name, self.policy.extension()))
+    }
+
+    // The first-level bucket is also shared with pre-decoration shards.
+    // Reject symlinks below the blob root before opening or unlinking files.
+    async fn check_bucket(&self, path: &Path) -> Result<()> {
+        if !self.policy.flat {
+            let dir = path.parent().expect("object path has a parent");
+            match tokio::fs::symlink_metadata(dir).await {
+                Ok(meta) => ensure!(meta.is_dir(), "invalid object bucket"),
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 
     async fn write(&self, root: &Path, file: Uuid, idx: u32, parts: Vec<Vec<u8>>) -> Result<()> {
         let dir = root.join("blobs");
         tokio::fs::create_dir_all(&dir).await?;
+        let mut buckets = HashSet::new();
         for (i, bytes) in parts.into_iter().enumerate() {
+            let path = self.path(root, file, idx, i);
+            let parent = path.parent().expect("object path has a parent");
+            if !self.policy.flat && buckets.insert(parent.to_owned()) {
+                match tokio::fs::create_dir(parent).await {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                        self.check_bucket(&path).await?
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
             let mut object = tokio::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(self.path(root, file, idx, i))
+                .open(path)
                 .await?;
             object.write_all(&bytes).await?;
             object.sync_all().await?;
         }
         #[cfg(unix)]
-        tokio::fs::File::open(dir).await?.sync_all().await?;
+        for directory in buckets.into_iter().chain([dir]) {
+            tokio::fs::File::open(directory).await?.sync_all().await?;
+        }
         Ok(())
     }
 }
 
 pub struct PendingChunk {
-    pub(super) file: Uuid,
-    pub(super) idx: u32,
-    pub(super) size: usize,
-    pub(super) path: PathBuf,
+    file: Uuid,
+    idx: u32,
+    size: usize,
+    path: PathBuf,
     layout: String,
 }
 
@@ -96,7 +132,7 @@ impl PendingChunk {
         let (layout, parts) = tokio::task::spawn_blocking(move || -> Result<_> {
             let parts = policy.encode(&bytes)?;
             let layout = Layout {
-                version: 1,
+                version: 2,
                 generation: Uuid::new_v4(),
                 policy,
                 sizes: parts.iter().map(Vec::len).collect(),
@@ -111,21 +147,6 @@ impl PendingChunk {
             return Err(error);
         }
         Ok(pending)
-    }
-
-    pub(super) async fn reserve_legacy(
-        db: &mut SqliteConnection,
-        file: Uuid,
-        idx: u32,
-        size: usize,
-    ) -> Result<Self> {
-        let layout = Layout {
-            version: 1,
-            generation: Uuid::new_v4(),
-            policy: Policy::default(),
-            sizes: vec![size],
-        };
-        Self::reserve(db, file, idx, size, &layout).await
     }
 
     async fn reserve(
@@ -177,7 +198,7 @@ impl PendingChunk {
 
     // An ambiguous commit may have published this generation and removed
     // its staging row. Never directly unlink the proposed map.
-    pub(super) async fn abandon(&self, db: &mut SqliteConnection) -> Result<()> {
+    async fn abandon(&self, db: &mut SqliteConnection) -> Result<()> {
         sqlx::query(
             "UPDATE object_cleanup SET staging = 0 WHERE file_id = ? AND idx = ? AND layout = ?",
         )
@@ -217,6 +238,12 @@ pub(super) async fn read(
         ensure!(len <= remaining, "invalid storage map");
         remaining -= len;
         let path = layout.path(&state.settings.storage.data_dir, file, idx, i);
+        layout.check_bucket(&path).await?;
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(meta) => ensure!(meta.is_file(), "invalid storage object"),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
         let object = match tokio::fs::File::open(path).await {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             result => result?,
@@ -266,6 +293,7 @@ pub(super) async fn cleanup(state: &AppState, file: Option<Uuid>) -> Result<()> 
                 let layout = Layout::parse(&json)?;
                 for i in 0..layout.sizes.len() {
                     let path = layout.path(&state.settings.storage.data_dir, file, idx, i);
+                    layout.check_bucket(&path).await?;
                     match tokio::fs::remove_file(path).await {
                         Ok(()) => (),
                         Err(error) if error.kind() == ErrorKind::NotFound => (),

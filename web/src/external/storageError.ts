@@ -1,4 +1,4 @@
-export type StorageMethod = "GET" | "PUT" | "DELETE";
+export type StorageMethod = "GET" | "PUT" | "DELETE" | "MKCOL";
 
 const relayCodes = [
   "relay", "library_missing", "auth", "forbidden", "path", "missing", "redirect", "timeout", "network", "too_large",
@@ -27,7 +27,7 @@ export function providerCode(status: number, method: StorageMethod): StorageErro
   switch (status) {
     case 401: return "auth";
     case 403: return "forbidden";
-    case 404: return method === "PUT" ? "path" : "missing";
+    case 404: return method === "PUT" || method === "MKCOL" ? "path" : "missing";
     case 409: return "path";
     case 405: case 501: return "unsupported";
     case 408: case 504: return "timeout";

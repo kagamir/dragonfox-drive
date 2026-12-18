@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref, computed, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import { useRouter } from "vue-router";
 import { useAuthStore } from "@/stores/auth";
 import { useFilesStore } from "@/stores/files";
+import { useMountsStore } from "@/stores/mounts";
+import { isMounted, mountId, mountRoot } from "@/util/mountId";
 import { useFoldersStore, FolderModeUnsupportedError, PAGE_SIZE, type FolderMode } from "@/stores/folders";
 import { useConfirm } from "@/composables/useConfirm";
 import { usePrompt } from "@/composables/usePrompt";
@@ -29,7 +32,10 @@ import MovePickerModal from "@/components/MovePickerModal.vue";
 import ShareDialog from "@/components/ShareDialog.vue";
 import { Images, Folder, List, LayoutGrid, FolderPlus, FilePlus, Search, ArrowDownWideNarrow, ArrowUpNarrowWide } from "lucide-vue-next";
 
+const props = defineProps<{ mount?: string; folder?: string }>();
+const router = useRouter();
 const { t } = useI18n();
+const mounts = useMountsStore();
 const auth = useAuthStore();
 const files = useFilesStore();
 const folders = useFoldersStore();
@@ -49,23 +55,55 @@ const ctxMenu = ref<InstanceType<typeof DfContextMenu> | null>(null);
 const ctxTarget = ref<Entry | null>(null);
 
 const openingDrive = ref(true);
+function openMount() {
+  const target = props.mount ? mountId(props.mount, props.folder) : null;
+  if (target && !mounts.folders.some(folder => folder.id === target)) {
+    toast.error(t("external.missing"));
+    folders.navigateTo(null);
+    return;
+  }
+  if (target !== folders.currentFolderId && (target || isMounted(folders.currentFolderId))) {
+    folders.navigateTo(target);
+  }
+}
+watch(() => [props.mount, props.folder], () => { if (!openingDrive.value) openMount(); });
+function navigate(id: string | null) {
+  folders.navigateTo(id);
+  // Keep deep links and browser Back inside the same drive view. URLs
+  // contain opaque IDs only, even for nested provider directories.
+  if (isMounted(id) || props.mount) {
+    const [, mount, folder] = id?.split(":") ?? [];
+    void router.push({ name: "drive", query: mount ? { mount, folder } : {} });
+  }
+}
+let active = true;
 onMounted(async () => {
   try {
+    const loadingMounts = auth.masterKey ? mounts.refresh() : undefined;
     await folders.loadTree();
-    await files.refresh();
+    await Promise.all([loadingMounts, files.refresh()]);
+    if (!active) return;
+    openMount();
   } finally {
     openingDrive.value = false;
   }
 });
 
-onBeforeUnmount(() => files.closePreview());
+onBeforeUnmount(() => {
+  active = false;
+  files.closePreview();
+  mounts.clear();
+});
 
 function pickFile() { fileInput.value?.click(); }
 async function onFilesChosen(list: File[]) {
+  if (openingDrive.value) return;
+  const target = folders.currentFolderId;
   for (const f of list) {
-    try { await files.upload(f); } catch { /* store surfaces */ }
+    if (!active) break;
+    try { await files.upload(f, target); } catch { /* store surfaces */ }
   }
-  await folders.loadTree();
+  if (active && !isMounted(target)) await folders.loadTree();
 }
 async function onFileChosen(e: Event) {
   const target = e.target as HTMLInputElement;
@@ -140,7 +178,7 @@ async function saveNewText(text: string): Promise<void> {
     newTextFileName.value = null;
     toast.success(t("toast.saved"));
     // Reopen the created file in view mode so the flow continues seamlessly.
-    const meta = files.files.find((f) => f.id === id);
+    const meta = isMounted(id) ? mounts.listing.files.get(id) : files.files.find((f) => f.id === id);
     if (meta) void files.openPreview(meta).catch(() => {});
   } catch (e) {
     toast.error(t("toast.saveFailed"));
@@ -149,16 +187,26 @@ async function saveNewText(text: string): Promise<void> {
 }
 async function removeFile(f: FileMeta) {
   if (await confirm.confirm({ message: t("drive.deleteFile", { name: files.displayNames[f.id] ?? f.id }), danger: true, confirmText: t("common.delete") })) {
-    await files.remove(f.id); await folders.loadTree(); toast.success(t("toast.deleted"));
+    try {
+      await files.remove(f.id);
+      if (!isMounted(f.id)) await folders.loadTree();
+      toast.success(t("toast.deleted"));
+    } catch (e) { toast.error((e as Error).message); }
   }
 }
 async function newFolder() {
   const name = await prompt.prompt({ message: t("drive.folderName"), title: t("drive.createFolderTitle"), placeholder: t("drive.newFolder"), confirmText: t("drive.create") });
-  if (name) { await folders.createFolder(name); toast.success(t("toast.created")); }
+  if (name) {
+    try { await folders.createFolder(name); toast.success(t("toast.created")); }
+    catch (e) { toast.error((e as Error).message); }
+  }
 }
 async function renameFolder(id: string, current: string) {
   const name = await prompt.prompt({ message: t("drive.folderName"), title: t("drive.renameTitle"), initial: current, confirmText: t("common.save") });
-  if (name && name !== current) { await folders.renameFolder(id, name); toast.success(t("toast.renamed")); }
+  if (name && name !== current) {
+    try { await folders.renameFolder(id, name); toast.success(t("toast.renamed")); }
+    catch (e) { toast.error((e as Error).message); }
+  }
 }
 async function renameFile(f: FileMeta) {
   const current = files.displayNames[f.id] ?? f.id;
@@ -169,8 +217,8 @@ async function renameFile(f: FileMeta) {
     confirmText: t("common.save"),
   });
   if (name && name !== current) {
-    await files.renameFile(f.id, name);
-    toast.success(t("toast.renamed"));
+    try { await files.renameFile(f.id, name); toast.success(t("toast.renamed")); }
+    catch (e) { toast.error((e as Error).message); }
   }
 }
 function moveFolder(id: string) { moveTarget.value = { kind: "folder", id }; }
@@ -187,9 +235,28 @@ const moveExcludeIds = computed<string[]>(() => {
   if (moveTarget.value && moveTarget.value.kind === "folder") return [moveTarget.value.id];
   return [];
 });
+const includesMountRoot = computed(() => selection.value.some(key => {
+  const { id } = parseKey(key);
+  return mountRoot(id) === id;
+}));
+function mountNotice(ids: string[]) {
+  const selected = new Set(ids);
+  for (const node of mounts.folders) {
+    if (!("provider" in node)) continue;
+    let parent = node.parentId;
+    const seen = new Set<string>();
+    while (parent && !seen.has(parent)) {
+      if (selected.has(parent)) return " " + t("external.parentDeleted");
+      seen.add(parent);
+      parent = folders.navigation.get(parent)?.parentId ?? null;
+    }
+  }
+  return "";
+}
 async function bulkDelete() {
-  if (!selection.value.length) return;
-  if (await confirm.confirm({ message: t("drive.deleteBulk", { n: selection.value.length }), danger: true, confirmText: t("common.delete") })) {
+  if (!selection.value.length || includesMountRoot.value) return;
+  const message = t("drive.deleteBulk", { n: selection.value.length }) + mountNotice(selection.value.map(key => parseKey(key).id));
+  if (await confirm.confirm({ message, danger: true, confirmText: t("common.delete") })) {
     let ok = 0, fail = 0;
     for (const key of [...selection.value]) {
       try {
@@ -210,7 +277,6 @@ async function onMovePicked(dest: string | null) {
   if (bulkMoving.value) {
     bulkMoving.value = false;
     bulkMoveSelection.value = [];
-    if (dest === null) return;
     let ok = 0, fail = 0;
     for (const key of [...selection.value]) {
       try {
@@ -244,12 +310,13 @@ function onCtx(e: MouseEvent, entry: Entry) {
   ctxMenu.value?.show(e);
 }
 async function deleteFolder(id: string, name: string) {
-  if (await confirm.confirm({ message: t("drive.deleteFolder", { name }), danger: true, confirmText: t("common.delete") })) {
-    await folders.deleteFolder(id); toast.success(t("toast.deleted"));
+  if (await confirm.confirm({ message: t("drive.deleteFolder", { name }) + mountNotice([id]), danger: true, confirmText: t("common.delete") })) {
+    try { await folders.deleteFolder(id); toast.success(t("toast.deleted")); }
+    catch (e) { toast.error((e as Error).message); }
   }
 }
 const menuHandlers: MenuHandlers = {
-  openFolder: (id) => folders.navigateTo(id),
+  openFolder: navigate,
   openFile,
   download,
   share,
@@ -301,7 +368,7 @@ const queueUploads = computed(() =>
 
 <template>
   <div class="min-h-screen bg-bg">
-    <AppHeader :username="auth.username ?? t('common.me')" active="drive" :show-upload="true" @upload="pickFile" />
+    <AppHeader :username="auth.username ?? t('common.me')" active="drive" :show-upload="!openingDrive" @upload="pickFile" />
     <UploadDropzone class="mx-auto w-full max-w-7xl px-4 py-6 md:px-6" @files="onFilesChosen">
       <div class="drive-heading flex-wrap">
         <span class="folder-emblem shrink-0" aria-hidden="true">
@@ -324,15 +391,15 @@ const queueUploads = computed(() =>
         </label>
       </div>
       <div class="drive-tools">
-        <DfBreadcrumbs :items="crumbs" @navigate="(id) => folders.navigateTo(id)" />
+        <DfBreadcrumbs :items="crumbs" @navigate="navigate" />
         <DfInput v-model="folders.search" class="drive-search" :aria-label="t('drive.searchHere')" :placeholder="t('drive.searchHere')">
           <template #prefix><Search class="h-4 w-4 text-fg-muted" /></template>
         </DfInput>
         <div class="drive-actions">
-          <DfButton variant="ghost" size="sm" data-testid="new-folder-btn" @click="newFolder">
+          <DfButton variant="ghost" size="sm" data-testid="new-folder-btn" :disabled="openingDrive" @click="newFolder">
             <template #icon><FolderPlus class="h-4 w-4" /></template>{{ t("drive.newFolder") }}
           </DfButton>
-          <DfButton variant="ghost" size="sm" data-testid="new-text-file-btn" @click="newTextFile">
+          <DfButton variant="ghost" size="sm" data-testid="new-text-file-btn" :disabled="openingDrive" @click="newTextFile">
             <template #icon><FilePlus class="h-4 w-4" /></template>{{ t("drive.newTextFile") }}
           </DfButton>
           <div class="inline-flex items-stretch rounded-lg border border-border bg-surface text-xs font-semibold text-fg">
@@ -357,6 +424,10 @@ const queueUploads = computed(() =>
         </div>
       </div>
 
+      <p v-if="mounts.loadError || mounts.unreadable" role="status" class="mt-4 flex flex-wrap items-center gap-2 text-sm text-fg-muted">
+        {{ mounts.loadError ? t("external.loadFailed") : t("external.unreadable", { n: mounts.unreadable }) }}
+        <DfButton size="sm" variant="subtle" @click="mounts.refresh()">{{ t("external.retry") }}</DfButton>
+      </p>
       <p v-if="files.error || folders.error" class="mt-4 rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
         {{ files.error || folders.error }}
       </p>
@@ -380,7 +451,7 @@ const queueUploads = computed(() =>
           :selection="selection"
           :sort-key="folders.sortKey"
           :sort-dir="folders.sortDir"
-          @open-folder="(id) => folders.navigateTo(id)"
+          @open-folder="navigate"
           @open-file="openFile"
           @download="download"
           @share="share"
@@ -400,7 +471,7 @@ const queueUploads = computed(() =>
       <div v-if="selection.length" data-testid="bulk-action-bar" class="sticky bottom-4 z-10 mx-auto mt-4 flex w-fit items-center gap-2 rounded-full border border-border bg-surface px-4 py-2 shadow-lg">
         <span class="text-sm text-fg-muted">{{ t("drive.selected", { n: selection.length }) }}</span>
         <DfButton variant="ghost" size="sm" data-testid="bulk-move-btn" @click="bulkMove">{{ t("drive.move") }}</DfButton>
-        <DfButton variant="danger" size="sm" data-testid="bulk-delete-btn" @click="bulkDelete">{{ t("common.delete") }}</DfButton>
+        <DfButton v-if="!includesMountRoot" variant="danger" size="sm" data-testid="bulk-delete-btn" @click="bulkDelete">{{ t("common.delete") }}</DfButton>
       </div>
 
       <nav v-if="!openingDrive && folders.totalPages > 1" class="mt-6 flex items-center gap-3">

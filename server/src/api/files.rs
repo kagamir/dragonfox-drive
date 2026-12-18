@@ -967,24 +967,42 @@ mod tests {
     }
 
     fn blob_entries(state: &AppState) -> HashSet<std::path::PathBuf> {
-        std::fs::read_dir(state.settings.storage.data_dir.join("blobs")).unwrap()
-            .map(|entry| entry.unwrap().path()).collect()
+        let root = state.settings.storage.data_dir.join("blobs");
+        let mut files = HashSet::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                let bucket = path.file_name().unwrap().to_str().unwrap();
+                assert_eq!(bucket.len(), 2);
+                for part in std::fs::read_dir(&path).unwrap() {
+                    let part = part.unwrap().path();
+                    assert!(part.is_file());
+                    assert!(part.file_name().unwrap().to_str().unwrap().starts_with(bucket));
+                    files.insert(part);
+                }
+            } else {
+                files.insert(path);
+            }
+        }
+        files
     }
 
     #[tokio::test]
     async fn decoration_snapshot_survives_retry_share_edit_and_cascade_delete() {
-        check_decoration_snapshot(false).await;
-        check_decoration_snapshot(true).await;
+        for flat in [false, true] {
+            check_decoration_snapshot(false, flat).await;
+            check_decoration_snapshot(true, flat).await;
+        }
     }
 
-    async fn check_decoration_snapshot(dense: bool) {
+    async fn check_decoration_snapshot(dense: bool, flat: bool) {
         use crate::api::{folders, shares, storage_decoration};
         use storage::decoration::{Carrier, Policy};
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
         seed_user(&state, "u2").await;
         let policy = Policy {
-            shape: true, min_kib: 68, max_kib: 70, mean_kib: 68, std_kib: 0, carrier: Carrier::Png, dense,
+            shape: true, min_kib: 68, max_kib: 70, mean_kib: 68, std_kib: 0, carrier: Carrier::Png, dense, flat,
         };
         let id = create_with_policy(&state, policy.clone()).await;
         let other = storage_decoration::get(State(state.clone()), auth("u2")).await.unwrap();
@@ -1000,7 +1018,8 @@ mod tests {
         let saved = storage_decoration::get(State(state.clone()), auth("u1")).await.unwrap();
         assert_eq!(saved.0, policy);
         // Neither a resumed upload nor an edit consults the new user policy.
-        let _ = storage_decoration::put(State(state.clone()), auth("u1"), Json(Policy::default())).await.unwrap();
+        let next = Policy { flat: !flat, ..Default::default() };
+        let _ = storage_decoration::put(State(state.clone()), auth("u1"), Json(next)).await.unwrap();
         let payload = Bytes::from(vec![41; 80_016]);
         let upload = |chunk, body| put_chunk(State(state.clone()), auth("u1"), Path((id.clone(), chunk)), body);
         assert!(matches!(upload(1, payload.clone()).await, Err(ApiError::BadRequest(_))));
@@ -1008,6 +1027,7 @@ mod tests {
         let first = blob_entries(&state);
         assert_eq!(first.len(), if dense { 2 } else { 3 });
         for path in &first {
+            assert_eq!(path.parent().unwrap() == state.settings.storage.data_dir.join("blobs"), flat);
             assert!(path.is_file() && path.extension().unwrap() == "png");
             assert!((68 * 1024..=70 * 1024).contains(&path.metadata().unwrap().len()));
             assert!(std::fs::read(path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
@@ -1029,6 +1049,7 @@ mod tests {
         let _ = replace_content(State(state.clone()), auth("u1"), Path(id.clone()), Json(replace_req(&stamp))).await.unwrap();
         let last = blob_entries(&state);
         assert_eq!(last.len(), 1);
+        assert_eq!(last.iter().next().unwrap().parent().unwrap() == state.settings.storage.data_dir.join("blobs"), flat);
         assert!((68 * 1024..=70 * 1024).contains(&last.iter().next().unwrap().metadata().unwrap().len()));
         assert!(last.is_disjoint(&second));
         let read = get_chunk(State(state.clone()), auth("u1"), Path((id.clone(), 0))).await.unwrap().into_response();
@@ -1084,15 +1105,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn default_flat_storage_preserves_chunk_bytes_and_random_access() {
+    async fn default_hash_buckets_preserve_chunk_bytes_and_random_access() {
         use crate::api::storage_decoration;
         use storage::decoration::Policy;
         let (state, _guard) = files_state().await;
         seed_user(&state, "u1").await;
         let policy = storage_decoration::get(State(state.clone()), auth("u1")).await.unwrap();
+        assert!(!policy.0.flat);
         let mut value = serde_json::to_value(policy.0).unwrap();
         assert!(value.get("flat").is_none());
         value["flat"] = json!(false);
+        assert_eq!(serde_json::from_value::<Policy>(value.clone()).unwrap(), Policy::default());
+        value["flat"] = json!(true);
+        assert!(serde_json::from_value::<Policy>(value.clone()).unwrap().flat);
+        value["flat"] = json!("false");
         assert!(serde_json::from_value::<Policy>(value).is_err());
         let request = CreateFileRequest {
             expected_folder_snapshot: None, total_size: 15, chunk_count: 2,
@@ -1111,6 +1137,8 @@ mod tests {
         let entries = blob_entries(&state);
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|path| path.is_file() && path.extension().is_none()));
+        let root = state.settings.storage.data_dir.join("blobs");
+        assert!(entries.iter().all(|path| path.parent().unwrap().parent().unwrap() == root));
         for (idx, bytes) in chunks.iter().enumerate() {
             assert!(entries.iter().any(|path| std::fs::read(path).unwrap() == *bytes));
             assert_eq!(storage::read_chunk(&state, blob, idx as u32).await.unwrap().unwrap(), bytes.as_ref());

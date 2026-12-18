@@ -7,7 +7,7 @@ import FileTypeIcon from "@/components/FileTypeIcon.vue";
 import DfBadge from "@/components/ui/DfBadge.vue";
 import DfEmpty from "@/components/ui/DfEmpty.vue";
 import DfDropdown from "@/components/ui/DfDropdown.vue";
-import { MoreHorizontal } from "lucide-vue-next";
+import { FolderSync, MoreHorizontal } from "lucide-vue-next";
 import { keyOf, menuFor, type Entry, type MenuHandlers } from "@/components/fileMenu";
 import { entryTime, type SortKey } from "@/util/fileOrder";
 
@@ -79,6 +79,7 @@ function statusVariant(s: string) {
 }
 const STATUS_KEY: Record<string, string> = { ready: "ready", uploading: "uploading", pending: "pending" };
 function statusLabel(s: string) {
+  if (s === "deleted") return t("external.pendingDelete");
   return t("status." + (STATUS_KEY[s] ?? "pending"));
 }
 
@@ -159,16 +160,18 @@ function onContextmenu(ev: MouseEvent, e: Entry) {
             <FileThumbnail v-if="e.kind === 'file'" :file="e.file" :name="fname(e.file)"
               class="gallery-cover aspect-[4/3] w-full rounded-t-xl bg-bg" />
             <span v-else class="gallery-cover flex aspect-[4/3] w-full items-center justify-center rounded-t-xl bg-brand-soft">
-              <FileTypeIcon :name="e.folder.name" is-folder />
+              <FolderSync v-if="e.folder.provider" class="size-8 text-brand" />
+              <FileTypeIcon v-else :name="e.folder.name" is-folder />
             </span>
           </template>
+          <FolderSync v-else-if="e.kind === 'folder' && e.folder.provider" class="size-7 text-brand" />
           <FileTypeIcon v-else :name="entryName(e)" :is-folder="e.kind === 'folder'" />
           <span class="block w-full min-w-0" :class="view === 'gallery' ? 'px-3 py-2' : 'text-center'">
             <span class="block truncate text-sm font-medium">{{ entryName(e) }}</span>
             <span class="block truncate text-xs text-fg-muted">
               <span v-if="view === 'gallery' && e.kind === 'file' && e.file.status === 'ready' && (sortKey === 'capturedAt' || sortKey === 'createdAt')"
                 :title="dates[keyOf(e)]!.title">{{ dates[keyOf(e)]!.text }} · </span>
-              {{ e.kind === 'folder' ? t('drive.folder') : e.file.status === 'ready' ? fmtSize(e.file.total_size) : statusLabel(e.file.status) }}
+              {{ e.kind === 'folder' ? e.folder.provider || t('drive.folder') : e.file.status === 'ready' ? fmtSize(e.file.total_size) : statusLabel(e.file.status) }}
             </span>
           </span>
         </button>
@@ -224,8 +227,10 @@ function onContextmenu(ev: MouseEvent, e: Entry) {
             :checked="selection.includes(keyOf(e))"
             @click.stop="toggle(e, $event.shiftKey)" />
           <div class="flex min-w-0 items-center gap-3">
-            <FileTypeIcon :name="e.kind === 'folder' ? e.folder.name : fname(e.file)" :is-folder="e.kind === 'folder'" />
+            <FolderSync v-if="e.kind === 'folder' && e.folder.provider" class="size-5 shrink-0 text-brand" />
+            <FileTypeIcon v-else :name="e.kind === 'folder' ? e.folder.name : fname(e.file)" :is-folder="e.kind === 'folder'" />
             <button
+              :disabled="e.kind === 'file' && e.file.status !== 'ready'"
               :id="e.kind === 'file' ? 'drive-file-' + e.file.id : undefined"
               class="min-w-0 truncate text-left text-sm font-medium text-fg hover:text-brand"
               @click="e.kind === 'folder' ? emit('openFolder', e.folder.id) : emit('openFile', e.file)"
@@ -236,7 +241,7 @@ function onContextmenu(ev: MouseEvent, e: Entry) {
           <span v-else class="hidden text-xs text-fg-muted sm:block"></span>
           <div class="flex items-center justify-end">
             <DfBadge v-if="e.kind === 'file'" :variant="statusVariant(e.file.status)">{{ statusLabel(e.file.status) }}</DfBadge>
-            <span v-else class="text-xs text-fg-muted">{{ t("drive.folder") }}</span>
+            <span v-else class="text-xs text-fg-muted">{{ e.folder.provider || t("drive.folder") }}</span>
           </div>
           <DfDropdown :items="itemsFor(e)" align="right">
             <template #trigger>

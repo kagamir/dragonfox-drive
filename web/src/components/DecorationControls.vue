@@ -1,15 +1,15 @@
 <script setup lang="ts">
 import { computed, useId } from "vue";
 import { useI18n } from "vue-i18n";
-import { FileLock2, FileText, Film, FolderTree, Image, Images } from "lucide-vue-next";
+import { FileLock2, FileText, Film, Image, Images } from "lucide-vue-next";
 import {
-  defaultPolicy, geometry, hasCustomBounds, hasValidSizes, isRangeTooNarrow, minimumTarget,
+  defaultPolicy, geometry, hasValidSizes, isRangeTooNarrow, minimumTarget,
   MIN_KIB, MAX_KIB, MAX_STD_KIB, type Carrier, type DecorationPolicy,
 } from "@/storage/decoration";
 
 const { t } = useI18n();
 const uid = useId();
-defineProps<{ external?: boolean }>();
+defineProps<{ external?: "webdav" | "s3" }>();
 // Both callers own an editable copy, never the live account or library settings.
 const policy = defineModel<DecorationPolicy>({ required: true });
 const formats = [
@@ -92,10 +92,18 @@ const chart = computed(() => {
 
 <template>
   <div class="grid min-w-0 gap-4 text-sm text-fg">
-    <p class="flex items-start gap-2 rounded-lg bg-bg p-3 text-xs text-fg-muted">
-      <FolderTree class="size-4 shrink-0" aria-hidden="true" />
-      {{ t(external ? "decoration.externalLayout" : "decoration.localLayout") }}
-    </p>
+    <label class="flex cursor-pointer items-center justify-between gap-3 rounded-lg bg-bg p-3">
+      <span>
+        <span class="font-medium">{{ t("decoration.flat") }}</span>
+        <span class="mt-0.5 block text-xs text-fg-muted">{{ t(external ? "decoration.externalLayout" : "decoration.localLayout") }}</span>
+        <span v-if="external === 'webdav' && !policy.flat" class="mt-1 block text-xs text-fg-muted">{{ t("external.webdavBuckets") }}</span>
+      </span>
+      <input v-model="policy.flat" type="checkbox" role="switch" name="flat" class="peer sr-only"
+        :aria-label="t('decoration.flat')" />
+      <span aria-hidden="true" class="flex h-5 w-9 shrink-0 items-center rounded-full bg-fg-muted p-0.5 transition-colors peer-checked:bg-brand peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-brand">
+        <span class="size-4 rounded-full bg-white shadow-sm transition-transform" :class="{ 'translate-x-4': policy.flat }" />
+      </span>
+    </label>
 
     <div class="grid min-w-0 gap-2">
       <label class="flex items-start gap-3">
@@ -174,7 +182,6 @@ const chart = computed(() => {
         </p>
       </div>
     </fieldset>
-    <p v-if="external && (policy.dense || ((policy.shape || policy.carrier !== 'raw') && hasCustomBounds(policy)))"
-      class="text-xs font-medium">{{ t("decoration.upgrade") }}</p>
+    <p v-if="external" class="text-xs font-medium">{{ t("decoration.upgrade") }}</p>
   </div>
 </template>

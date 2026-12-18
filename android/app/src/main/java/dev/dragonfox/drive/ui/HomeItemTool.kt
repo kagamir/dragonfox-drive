@@ -77,7 +77,7 @@ private fun HomeEditor(file: CloudFile, model: DriveModel, onDismiss: () -> Unit
         busy = true
         error = null
         try {
-            val original = model.homeRead { it.openHomeText(file) }
+            val original = model.readText(file)
             draft.document = original
             draft.text = original.text
         } catch (e: Exception) {
@@ -109,12 +109,7 @@ private fun HomeEditor(file: CloudFile, model: DriveModel, onDismiss: () -> Unit
                     error = null
                     scope.launch {
                         try {
-                            val latest = model.homeRead { api ->
-                                api.listFolders()
-                                val fresh = api.listFiles().first { it.id == file.id }
-                                check(canEditHomeFile(fresh))
-                                api.openHomeText(fresh)
-                            }
+                            val latest = model.readText(file, latest = true)
                             draft.document = latest
                             draft.reviewing = true
                             draft.conflict = false
@@ -135,7 +130,7 @@ private fun HomeEditor(file: CloudFile, model: DriveModel, onDismiss: () -> Unit
                 error = null
                 scope.launch {
                     try {
-                        model.homeWrite { it.saveHomeText(base, value) }
+                        model.saveText(base, value)
                         close()
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e

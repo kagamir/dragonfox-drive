@@ -25,6 +25,8 @@ data class ExternalLibrary(
     val fileCount: Int = 0,
     val decoration: DecorationPolicy? = null,
     val folders: List<ExternalFolder> = emptyList(),
+    val mountParentId: String? = null,
+    val viewMode: FolderType = FolderType.AUTO,
 ) {
     override fun toString(): String = "ExternalLibrary($id)"
 }
@@ -32,13 +34,14 @@ data class ExternalLibrary(
 data class ExternalFile(
     val id: String, val name: String, val mime: String, val size: Long, val createdAt: String, val deleting: Boolean,
     val parentId: String? = null,
+    val bucketed: Boolean = false,
 )
 
 private const val collection = "/api/external-libraries"
-private val libraryId = Regex("[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
+private val uuidV4 = Regex("[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
 
 private fun aad(id: String): ByteArray {
-    require(libraryId.matches(id)) { "无效的外部库 ID" }
+    require(uuidV4.matches(id)) { "无效的外部库 ID" }
     return "dragonfox.external.v1:$id".toByteArray(Charsets.UTF_8)
 }
 
@@ -56,7 +59,8 @@ private fun chunks(size: Long): Int {
 
 private fun JSONObject.fileInfo(): ExternalFile {
     val result = ExternalFile(getString("id"), getString("name"), getString("mime"), getLong("size"),
-        getString("createdAt"), if (has("deleting")) getBoolean("deleting") else false, externalParent())
+        getString("createdAt"), if (has("deleting")) getBoolean("deleting") else false, externalParent(),
+        bucketed = if (has("bucketed")) requireNotNull(get("bucketed") as? Boolean) else false)
     require(externalFileId.matches(result.id))
     chunks(result.size)
     require(WireCrypto.unb64(getString("key")).size == 32 && WireCrypto.unb64(getString("iv")).size == 12)
@@ -65,9 +69,12 @@ private fun JSONObject.fileInfo(): ExternalFile {
 
 private fun ExternalLibrary.config(): JSONObject {
     require(name.isNotBlank() && mode in setOf("direct", "relay")) { "请填写外部库名称和传输方式" }
+    require(mountParentId == null || uuidV4.matches(mountParentId)) { "无效的挂载目录" }
     externalUrl(this, "0".repeat(32), 0)
     return JSONObject().put("name", name).put("endpoint", endpoint).put("protocol", protocol).put("mode", mode).apply {
         decoration?.let { put("decoration", it.toJson()) }
+        mountParentId?.let { put("mountParentId", it) }
+        viewMode.wire?.let { put("viewMode", it) }
         if (protocol == "s3") {
             put("bucket", bucket).put("prefix", prefix).put("region", region)
             put("accessKeyId", accessKey).put("secretAccessKey", secretKey)
@@ -87,13 +94,22 @@ private fun openCatalog(master: ByteArray, row: JSONObject): Catalog {
         WireCrypto.unb64(row.getString("nonce")), aad(id))
     val catalog = JSONObject(plain.toString(Charsets.UTF_8))
     val version = catalog.get("version")
-    require(version is Number && version.toDouble() == version.toInt().toDouble() && version.toInt() in 1..4) {
+    require(version is Number && version.toDouble() == version.toInt().toDouble() && version.toInt() in 1..5) {
         "不支持的外部库版本"
     }
     val config = catalog.getJSONObject("config")
+    val mountParentId = if (config.has("mountParentId")) {
+        requireNotNull(config.get("mountParentId") as? String).also { require(uuidV4.matches(it)) { "无效的挂载目录" } }
+    } else null
     val array = catalog.getJSONArray("files")
     val files = List(array.length()) { array.getJSONObject(it) }
     val folders = readExternalFolders(catalog)
+    if (version.toInt() < 5) {
+        require(mountParentId == null && !config.has("viewMode") && config.optJSONObject("decoration")?.has("flat") != true &&
+            folders.none { it.viewMode != FolderType.AUTO } && files.none { it.has("bucketed") }) {
+            "挂载目录和物理布局设置需要外部库版本 5"
+        }
+    }
     val folderIds = folders.mapTo(mutableSetOf()) { it.id }
     val ids = mutableSetOf<String>()
     for (file in files) {
@@ -109,7 +125,8 @@ private fun openCatalog(master: ByteArray, row: JSONObject): Catalog {
         bucket = config.optString("bucket"), region = config.optString("region").ifEmpty { "us-east-1" },
         prefix = config.optString("prefix"), accessKey = config.optString("accessKeyId"),
         secretKey = config.optString("secretAccessKey"), username = config.optString("username"),
-        password = config.optString("password"), folders = folders,
+        password = config.optString("password"), folders = folders, mountParentId = mountParentId,
+        viewMode = config.externalViewMode(),
         decoration = if (config.has("decoration")) {
             DecorationPolicy.fromJson(config.getJSONObject("decoration"))
         } else null,
@@ -136,30 +153,35 @@ class ExternalLibraries(private val client: DriveClient) {
     private val transport = ExternalTransport(client)
     private val master get() = WireCrypto.unb64(client.session.masterKey)
 
-    private fun rows(): List<JSONObject> {
-        val array = JSONArray(client.request("GET", collection).decodeToString())
-        return List(array.length()) { array.getJSONObject(it) }
-    }
+    private fun rows() = JSONArray(client.request("GET", collection).decodeToString())
 
     private fun catalog(id: String): Catalog {
-        val row = rows().firstOrNull { it.getString("id") == id } ?: throw IOException("外部库已移除，请刷新")
+        val all = rows()
+        val row = (0 until all.length()).firstNotNullOfOrNull { i -> all.optJSONObject(i)?.takeIf { it.optString("id") == id } }
+            ?: throw IOException("外部库已移除，请刷新")
         return openCatalog(master, row)
     }
 
-    fun snapshot(): Map<ExternalLibrary, List<ExternalFile>> = rows().associate {
-        val current = openCatalog(master, it)
-        current.library to current.files.map { file -> file.fileInfo() }
+    /** Browsing can report unavailable mounts individually. Never swallow a failed request. */
+    fun snapshot(skipUnreadable: (() -> Unit)? = null): Map<ExternalLibrary, List<ExternalFile>> = buildMap {
+        val all = rows()
+        val key = master
+        for (i in 0 until all.length()) {
+            val current = try {
+                openCatalog(key, all.getJSONObject(i))
+            } catch (error: Exception) {
+                if (skipUnreadable == null || error is java.util.concurrent.CancellationException) throw error
+                skipUnreadable()
+                continue
+            }
+            put(current.library, current.files.map { file -> file.fileInfo() })
+        }
     }
 
     private fun commit(library: ExternalLibrary, files: List<JSONObject>): Long {
-        val version = when {
-            // Older clients would ignore the limits and could drop them on the next edit.
-            library.decoration?.customBounds == true -> 4
-            library.needsDenseCatalog(files) -> 3
-            library.decoration != null || library.folders.isNotEmpty() || files.any { it.has("layout") } -> 2
-            else -> 1
-        }
-        val data = JSONObject().put("version", version).put("config", library.config()).put("files", JSONArray(files))
+        // Even the default policy now writes bucketed objects. Older clients
+        // must never rewrite a mounted catalog or address those objects as flat.
+        val data = JSONObject().put("version", 5).put("config", library.config()).put("files", JSONArray(files))
         if (library.folders.isNotEmpty()) data.put("folders", JSONArray(library.folders.map { it.json() }))
         val sealed = WireCrypto.seal(master, data.toString().toByteArray(Charsets.UTF_8), aad(library.id))
         val payload = JSONObject().put("expected_revision", library.revision)
@@ -192,7 +214,7 @@ class ExternalLibraries(private val client: DriveClient) {
         client.request("DELETE", "$collection/${library.id}?revision=${library.revision}")
     }
 
-    fun createFolder(library: ExternalLibrary, name: String, parentId: String? = null) {
+    fun createFolder(library: ExternalLibrary, name: String, parentId: String? = null): String {
         val current = catalog(library.id)
         requireRevision(library, current.library)
         val folders = current.library.folders
@@ -202,6 +224,7 @@ class ExternalLibraries(private val client: DriveClient) {
         require(folders.none { it.parentId == parentId && it.name == clean }) { "已存在同名文件夹" }
         val folder = ExternalFolder(WireCrypto.hex(WireCrypto.random(16)), clean, parentId)
         commit(current.library.copy(folders = folders + folder), current.files)
+        return folder.id
     }
 
     fun deleteFolder(library: ExternalLibrary, id: String) {
@@ -215,12 +238,80 @@ class ExternalLibraries(private val client: DriveClient) {
         commit(current.library.copy(folders = folders.filterNot { it.id == id }), current.files)
     }
 
+    // Changes within a mount affect only the encrypted catalog. In particular,
+    // moving a folder leaves all object URLs and file keys untouched.
+    fun setFolderType(library: ExternalLibrary, id: String?, type: FolderType) {
+        val current = catalog(library.id)
+        requireRevision(library, current.library)
+        val updated = if (id == null) current.library.copy(viewMode = type) else {
+            require(current.library.folders.any { it.id == id }) { "文件夹不存在" }
+            current.library.copy(folders = current.library.folders.map { if (it.id == id) it.copy(viewMode = type) else it })
+        }
+        commit(updated, current.files)
+    }
+
+    fun rename(library: ExternalLibrary, id: String, name: String) {
+        val clean = name.trim()
+        require(validExternalFolderName(clean)) { "无效的名称" }
+        val current = catalog(library.id)
+        requireRevision(library, current.library)
+        val folders = current.library.folders
+        if (folders.any { it.id == id }) {
+            val renamed = folders.map { if (it.id == id) it.copy(name = clean) else it }
+            validateExternalFolders(renamed)
+            commit(current.library.copy(folders = renamed), current.files)
+        } else {
+            val row = current.file(id)
+            require(!row.fileInfo().deleting) { "文件正在删除" }
+            row.put("name", clean)
+            commit(current.library, current.files)
+        }
+    }
+
+    fun move(library: ExternalLibrary, ids: Collection<String>, parentId: String?) {
+        if (ids.isEmpty()) return
+        val current = catalog(library.id)
+        requireRevision(library, current.library)
+        val folders = current.library.folders
+        require(parentId == null || folders.any { it.id == parentId }) { "目标文件夹不存在" }
+        val pending = ids.toMutableSet()
+        val moved = folders.map { if (pending.remove(it.id)) it.copy(parentId = parentId) else it }
+        validateExternalFolders(moved)
+        for (row in current.files) {
+            if (!pending.remove(row.getString("id"))) continue
+            require(!row.fileInfo().deleting) { "文件正在删除" }
+            row.put("parentId", parentId)
+        }
+        require(pending.isEmpty()) { "文件或文件夹不存在" }
+        commit(current.library.copy(folders = moved), current.files)
+    }
+
     fun upload(library: ExternalLibrary, name: String, mime: String, input: InputStream,
-        parentId: String? = null, checkActive: () -> Unit = {}) {
+        parentId: String? = null, createdAt: Instant? = null, checkActive: () -> Unit = {}): ExternalFile {
         require(name.isNotBlank()) { "缺少文件名" }
         val current = catalog(library.id)
         require(parentId == null || current.library.folders.any { it.id == parentId }) { "上级文件夹不存在" }
-        val policy = current.library.decoration?.takeIf { it.active }
+        return publish(current, name, mime, input, parentId, (createdAt ?: Instant.now()).toString(), checkActive)
+    }
+
+    fun replaceText(library: ExternalLibrary, file: ExternalFile, text: String): ExternalFile {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        require(bytes.size <= HOME_TEXT_LIMIT) { "文本文件过大" }
+        val current = catalog(library.id)
+        requireRevision(library, current.library)
+        val row = current.file(file.id)
+        val old = row.fileInfo()
+        require(!old.deleting && old.size <= HOME_TEXT_LIMIT) { "文件已变更，请刷新" }
+        // Publish the replacement and mark the old generation for deletion
+        // in one revision. Neither operation is visible if the CAS fails.
+        row.put("deleting", true)
+        return publish(current, old.name, old.mime, bytes.inputStream(), old.parentId, old.createdAt, {}, retired = row)
+    }
+
+    private fun publish(current: Catalog, name: String, mime: String, input: InputStream, parentId: String?,
+        createdAt: String, checkActive: () -> Unit, retired: JSONObject? = null): ExternalFile {
+        val bucketed = current.library.decoration?.flat != true
+        val policy = current.library.decoration?.takeIf { it.decoratesBytes }
         val carrier = policy?.carrier ?: "raw"
         val targets = JSONArray()
         var attempted = 0
@@ -231,6 +322,8 @@ class ExternalLibraries(private val client: DriveClient) {
         var count = 0
         var size = 0L
         var writingCatalog = false
+        val revision: Long
+        val entry: JSONObject
         try {
             while (true) {
                 checkActive()
@@ -240,8 +333,12 @@ class ExternalLibraries(private val client: DriveClient) {
                 val i = count++
                 val plain = if (length == buffer.size) buffer else buffer.copyOf(length)
                 val cipher = WireCrypto.chunk(key, iv, i, id, plain)
+                if (bucketed && i == 0) {
+                    transport.ensureBucket(current.library, id)
+                    checkActive()
+                }
                 if (policy == null) {
-                    transport.transfer(current.library, "PUT", id, attempted++, cipher)
+                    transport.transfer(current.library, "PUT", id, attempted++, cipher, bucketed = bucketed)
                 } else {
                     var offset = 0
                     while (offset < cipher.size) {
@@ -251,7 +348,7 @@ class ExternalLibraries(private val client: DriveClient) {
                         val part = Decoration.encodePart(carrier, target, cipher.copyOfRange(offset, end), policy.dense)
                         checkActive()
                         require(attempted < Int.MAX_VALUE) { "文件过大" }
-                        transport.transfer(current.library, "PUT", id, attempted++, part, carrier = carrier)
+                        transport.transfer(current.library, "PUT", id, attempted++, part, carrier = carrier, bucketed = bucketed)
                         targets.put(target)
                         offset = end
                     }
@@ -260,33 +357,51 @@ class ExternalLibraries(private val client: DriveClient) {
                 if (length < buffer.size) break
             }
             checkActive()
-            val entry = JSONObject().put("id", id).put("name", name).put("mime", mime)
+            entry = JSONObject().put("id", id).put("name", name).put("mime", mime)
                 // Reserve the field so marking deletion also fits in a full catalog.
-                .put("size", size).put("createdAt", Instant.now().toString()).put("deleting", false)
+                .put("size", size).put("createdAt", createdAt).put("deleting", false)
                 .put("key", WireCrypto.b64(key)).put("iv", WireCrypto.b64(iv))
                 .put("parentId", parentId)
+            if (bucketed) entry.put("bucketed", true)
             if (policy != null) entry.put("layout", JSONObject().put("carrier", carrier).put("targets", targets).apply {
                 if (policy.dense) put("dense", true)
             })
             writingCatalog = true
-            commit(current.library, current.files + entry)
+            revision = commit(current.library, current.files + entry)
         } catch (e: Exception) {
             // A lost acknowledgement can mean that the catalog already references these objects.
             if (!writingCatalog || (e is StatusException && e.status in 400..499)) {
                 for (i in 0 until attempted) {
-                    try { transport.transfer(current.library, "DELETE", id, i, carrier = carrier) }
+                    try { transport.transfer(current.library, "DELETE", id, i, carrier = carrier, bucketed = bucketed) }
                     catch (cleanup: Exception) { e.addSuppressed(cleanup); break }
                 }
             }
             throw e
         }
+        if (retired != null) {
+            // The new file is already durable. A failed cleanup leaves a
+            // retryable tombstone and must never trigger upload rollback.
+            try {
+                removeMarked(current.library.copy(revision = revision), current.files + entry, retired)
+            } catch (_: IOException) {
+                // The next refresh exposes the pending deletion for retry.
+            }
+        }
+        return entry.fileInfo()
     }
 
     fun download(library: ExternalLibrary, file: ExternalFile, output: OutputStream, checkActive: () -> Unit = {}) {
+        readFile(library, file, checkActive) { bytes -> output.write(bytes); true }
+    }
+
+    /** Deliver a complete authenticated chunk at a time. Thumbnails can stop after the first chunk. */
+    fun readFile(library: ExternalLibrary, file: ExternalFile, checkActive: () -> Unit, consume: (ByteArray) -> Boolean) {
+        checkActive()
         val current = catalog(library.id)
         val row = current.file(file.id)
         val entry = row.fileInfo()
         require(!entry.deleting) { "文件正在删除" }
+        require(entry.size == file.size) { "文件已变更，请刷新" }
         val key = WireCrypto.unb64(row.getString("key"))
         val iv = WireCrypto.unb64(row.getString("iv"))
         val layout = ExternalLayout.read(row, entry.size)
@@ -295,7 +410,7 @@ class ExternalLibraries(private val client: DriveClient) {
             checkActive()
             val length = minOf(externalChunkSize.toLong(), entry.size - i.toLong() * externalChunkSize).toInt()
             val cipher = if (layout == null) {
-                transport.transfer(current.library, "GET", entry.id, i, expectedBytes = length + 16)
+                transport.transfer(current.library, "GET", entry.id, i, expectedBytes = length + 16, bucketed = entry.bucketed)
             } else {
                 val buffer = ByteArray(length + 16)
                 var offset = 0
@@ -305,14 +420,15 @@ class ExternalLibraries(private val client: DriveClient) {
                     val geo = Decoration.geometry(layout.carrier, target, layout.dense)
                     val n = minOf(buffer.size - offset, geo.capacity)
                     val bytes = transport.transfer(current.library, "GET", entry.id, part++,
-                        expectedBytes = geo.size, carrier = layout.carrier)
+                        expectedBytes = geo.size, carrier = layout.carrier, bucketed = entry.bucketed)
                     Decoration.decodePart(layout.carrier, target, bytes, n, layout.dense).copyInto(buffer, offset)
                     offset += n
                 }
                 buffer
             }
             val plain = WireCrypto.openChunk(key, iv, i, entry.id, cipher)
-            output.write(plain)
+            checkActive()
+            if (!consume(plain)) return
         }
     }
 
@@ -324,9 +440,50 @@ class ExternalLibraries(private val client: DriveClient) {
             row.put("deleting", true)
             current.library.copy(revision = commit(current.library, current.files))
         }
+        removeMarked(marked, current.files, row)
+    }
+
+    /** Check the exact selection revision before expanding folders. Keep the
+     * tree and all deletion markers on partial failure so retries are safe. */
+    fun deleteSelected(library: ExternalLibrary, ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        val current = catalog(library.id)
+        requireRevision(library, current.library)
+        val folders = current.library.folders
+        val selected = ids.toSet()
+        val folderIds = folders.mapTo(mutableSetOf()) { it.id }
+        val filesById = current.files.associateBy { it.getString("id") }
+        require(selected.all { it in folderIds || it in filesById }) { "文件或文件夹不存在" }
+
+        val children = folders.groupBy { it.parentId }
+        val removing = mutableSetOf<String>()
+        val pending = ArrayDeque(selected.filter { it in folderIds })
+        while (pending.isNotEmpty()) {
+            val parent = pending.removeFirst()
+            if (removing.add(parent)) children[parent]?.forEach { pending.addLast(it.id) }
+        }
+        val victims = filesById.filter { (id, row) -> id in selected || row.externalParent() in removing }
+        var marked = current.library
+        if (victims.isNotEmpty()) {
+            victims.values.forEach { it.put("deleting", true) }
+            marked = marked.copy(revision = commit(marked, current.files))
+            victims.values.forEach { deleteObjects(marked, it) }
+        }
+        val kept = current.files.filterNot { it.getString("id") in victims }
+        commit(marked.copy(folders = folders.filterNot { it.id in removing }), kept)
+    }
+
+    private fun removeMarked(marked: ExternalLibrary, files: List<JSONObject>, row: JSONObject) {
+        deleteObjects(marked, row)
+        commit(marked, files.filterNot { it.getString("id") == row.getString("id") })
+    }
+
+    private fun deleteObjects(marked: ExternalLibrary, row: JSONObject) {
+        val entry = row.fileInfo()
+        require(entry.deleting)
         val layout = ExternalLayout.read(row, entry.size)
         val count = layout?.targets?.size ?: chunks(entry.size)
-        for (i in 0 until count) transport.transfer(marked, "DELETE", entry.id, i, carrier = layout?.carrier ?: "raw")
-        commit(marked, current.files.filter { it.getString("id") != entry.id })
+        for (i in 0 until count) transport.transfer(marked, "DELETE", entry.id, i,
+            carrier = layout?.carrier ?: "raw", bucketed = entry.bucketed)
     }
 }

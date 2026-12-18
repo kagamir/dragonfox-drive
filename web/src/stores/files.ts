@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { computed, nextTick, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, reactive, ref, shallowRef, watch } from "vue";
 
 import { filesApi } from "@/api/files";
 import { refreshAuthToken, ApiError } from "@/api/client";
@@ -7,6 +7,8 @@ import type { FileMeta } from "@/api/types";
 import { cryptoApi, ensureCryptoReady } from "@/workers/crypto";
 import { useAuthStore } from "./auth";
 import { useFoldersStore } from "./folders";
+import { useMountsStore } from "./mounts";
+import { isMounted } from "@/util/mountId";
 import { FILE_CHUNK_SIZE, chunkCount, newContentId, manifestCreatedAt, serializeManifest, toBase64, fromBase64, toHex, type Manifest } from "@/crypto/file";
 import { kindOf, canPreview, PREVIEW_CAPS, type FileKind } from "@/crypto/preview";
 import { displayMime, mediaKind } from "@/util/media";
@@ -15,10 +17,6 @@ import type { WrappedKey } from "@/crypto/keys";
 export interface UploadSession {
   fileId: string;
   file: File;
-  fileKey: Uint8Array;
-  ivBase: Uint8Array;
-  chunkCount: number;
-  done: Set<number>;
   phase: "uploading" | "finalizing" | "done" | "error";
   progress: number; // 0..1
   abort: AbortController;
@@ -75,6 +73,11 @@ export const useFilesStore = defineStore("files", () => {
   const fileParents = ref<Record<string, string | null>>({});
   const unplacedFileCount = ref(0);
   const auth = useAuthStore();
+  const mounts = useMountsStore();
+  const allNames = computed(() => mounts.listing.files.size
+    ? { ...displayNames.value, ...mounts.listing.names } : displayNames.value);
+  const allMimes = computed(() => mounts.listing.files.size
+    ? { ...displayMimes.value, ...mounts.listing.mimes } : displayMimes.value);
   watch(() => auth.masterKey, () => {
     ++refreshId;
     files.value = [];
@@ -242,16 +245,31 @@ export const useFilesStore = defineStore("files", () => {
   }
 
   function filesWithParent(parentId: string | null): FileMeta[] {
+    if (parentId && isMounted(parentId)) return mounts.listing.children.get(parentId) ?? [];
     return files.value.filter((file) => fileParents.value[file.id] === parentId);
   }
 
-  async function upload(file: File): Promise<string> {
+  async function upload(file: File, parentId = useFoldersStore().currentFolderId): Promise<string> {
     uploading.value = true;
     uploadProgress.value = 0;
     error.value = null;
     let session: UploadSession | null = null;
     let id = "";
     try {
+      if (parentId && isMounted(parentId)) {
+        const transfer = reactive<UploadSession>({
+          fileId: "mount:upload:" + crypto.randomUUID(), file, phase: "uploading",
+          progress: 0, abort: new AbortController(),
+        });
+        session = transfer;
+        activeUploads.value.push(transfer);
+        id = await mounts.upload(parentId, file, transfer.abort.signal, ratio => {
+          transfer.progress = uploadProgress.value = ratio;
+          if (ratio === 1) transfer.phase = "finalizing";
+        });
+        transfer.phase = "done";
+        return id;
+      }
       await ensureCryptoReady();
       const mk = masterKey();
       const { fileKey, ivBase } = await cryptoApi.newFileKeyMaterial();
@@ -259,7 +277,6 @@ export const useFilesStore = defineStore("files", () => {
       const n = chunkCount(total);
 
       const foldersStore = useFoldersStore();
-      const parentId = foldersStore.currentFolderId;
       let wrapKey: Uint8Array;
       if (parentId === null) {
         wrapKey = mk;
@@ -304,19 +321,19 @@ export const useFilesStore = defineStore("files", () => {
         encrypted_manifest_nonce: toBase64(em.iv),
       });
 
-      session = {
-        fileId: id, file, fileKey, ivBase, chunkCount: n,
-        done: new Set<number>(), phase: "uploading", progress: 0,
+      const done = new Set<number>();
+      session = reactive<UploadSession>({
+        fileId: id, file, phase: "uploading", progress: 0,
         abort: new AbortController(),
-      };
+      });
       activeUploads.value.push(session);
 
       const info = await filesApi.getChunks(id);
-      for (const idx of info.indices) session.done.add(idx);
-      session.progress = session.done.size / n;
+      for (const idx of info.indices) done.add(idx);
+      session.progress = done.size / n;
 
       const missing: number[] = [];
-      for (let i = 0; i < n; i++) if (!session.done.has(i)) missing.push(i);
+      for (let i = 0; i < n; i++) if (!done.has(i)) missing.push(i);
 
       await asyncPool(3, missing, async (i) => {
         if (session!.abort.signal.aborted) return;
@@ -344,8 +361,8 @@ export const useFilesStore = defineStore("files", () => {
             await delay(500 * 2 ** attempt);
           }
         }
-        session!.done.add(i);
-        session!.progress = session!.done.size / n;
+        done.add(i);
+        session!.progress = done.size / n;
         uploadProgress.value = session!.progress;
       });
 
@@ -357,7 +374,7 @@ export const useFilesStore = defineStore("files", () => {
       return id;
     } catch (e) {
       if (session) session.phase = "error";
-      error.value = (e as Error).message;
+      if (!session?.abort.signal.aborted) error.value = (e as Error).message;
       throw e;
     } finally {
       uploading.value = false;
@@ -372,7 +389,9 @@ export const useFilesStore = defineStore("files", () => {
     const s = activeUploads.value.find((x) => x.fileId === fileId);
     if (!s) return;
     s.abort.abort();
-    try { await filesApi.remove(fileId); } catch { /* best effort cleanup */ }
+    if (!isMounted(fileId)) {
+      try { await filesApi.remove(fileId); } catch { /* best effort cleanup */ }
+    }
     const idx = activeUploads.value.indexOf(s);
     if (idx >= 0) activeUploads.value.splice(idx, 1);
   }
@@ -388,20 +407,31 @@ export const useFilesStore = defineStore("files", () => {
     URL.revokeObjectURL(url);
   }
 
+  // Local and mounted entries feed the same authenticated decryption,
+  // thumbnail and streaming paths. Only the ciphertext source differs.
+  async function openContent(meta: FileMeta) {
+    if (isMounted(meta.id)) return mounts.open(meta.id);
+    const unlocked = await unlockFile(meta);
+    return { ...unlocked, fetchChunk: async (i: number, signal?: AbortSignal) => {
+      const response = await (signal ? filesApi.getChunk(meta.id, i, signal) : filesApi.getChunk(meta.id, i));
+      return new Uint8Array(await response.arrayBuffer());
+    } };
+  }
+
   async function download(meta: FileMeta): Promise<void> {
     downloading.value = true;
     error.value = null;
-    const session: DownloadSession = {
+    const session = reactive<DownloadSession>({
       fileId: meta.id,
-      name: displayNames.value[meta.id] ?? meta.id,
+      name: allNames.value[meta.id] ?? meta.id,
       progress: 0,
       phase: "downloading",
       abort: new AbortController(),
-    };
+    });
     activeDownloads.value.push(session);
     try {
       await ensureCryptoReady();
-      const { fileKey, manifest } = await unlockFile(meta);
+      const { fileKey, manifest, fetchChunk } = await openContent(meta);
       const ivBase = fromBase64(manifest.iv_base);
       const n = meta.chunk_count;
       const parts = new Array<Uint8Array>(n);
@@ -411,8 +441,7 @@ export const useFilesStore = defineStore("files", () => {
         Array.from({ length: n }, (_, i) => i),
         async (i) => {
           if (session.abort.signal.aborted) return;
-          const resp = await filesApi.getChunk(meta.id, i, session.abort.signal);
-          const cipher = new Uint8Array(await resp.arrayBuffer());
+          const cipher = await fetchChunk(i, session.abort.signal);
           parts[i] = await cryptoApi.decryptChunk(fileKey, ivBase, i, cipher, manifest.content_id);
           done.add(i);
           session.progress = done.size / n;
@@ -443,6 +472,10 @@ export const useFilesStore = defineStore("files", () => {
   }
 
   async function moveFile(id: string, newParentId: string | null): Promise<void> {
+    if (isMounted(id)) {
+      await mounts.move(id, newParentId, "file");
+      return;
+    }
     error.value = null;
     try {
       await ensureCryptoReady();
@@ -507,6 +540,10 @@ export const useFilesStore = defineStore("files", () => {
   }
 
   async function renameFile(id: string, newName: string): Promise<void> {
+    if (isMounted(id)) {
+      await mounts.editFile(id, { name: newName });
+      return;
+    }
     error.value = null;
     try {
       await ensureCryptoReady();
@@ -550,12 +587,18 @@ export const useFilesStore = defineStore("files", () => {
   async function saveTextFile(id: string, text: string): Promise<void> {
     error.value = null;
     try {
-      await ensureCryptoReady();
-      const meta = files.value.find((f) => f.id === id);
-      if (!meta) throw new Error("file not found");
       const plaintext = new TextEncoder().encode(text);
       if (plaintext.length === 0) throw new Error("content must not be empty");
       if (plaintext.length > PREVIEW_CAPS.text) throw new Error("file too large to save");
+      if (isMounted(id)) {
+        const next = await mounts.replaceText(id, text);
+        const meta = mounts.listing.files.get(next);
+        if (meta && preview.value?.meta.id === id) preview.value = { ...preview.value, meta };
+        return;
+      }
+      await ensureCryptoReady();
+      const meta = files.value.find((f) => f.id === id);
+      if (!meta) throw new Error("file not found");
       const { fileKey, manifest } = await unlockFile(meta);
       // Discard the fileKey from newFileKeyMaterial — we only want its fresh
       // 96-bit ivBase. A new random iv_base per save makes IV reuse under the
@@ -641,15 +684,15 @@ export const useFilesStore = defineStore("files", () => {
       // A finished photo stays on screen while navigating. A fresh click can
       // open the viewer using the name and MIME already decrypted for the list.
       if (preview.value?.kind === "image" && !preview.value.url) preview.value = null;
-      const name = displayNames.value[meta.id];
-      if (!preview.value && kindOf(displayMime(displayMimes.value[meta.id], name)) === "image") {
+      const name = allNames.value[meta.id];
+      if (!preview.value && kindOf(displayMime(allMimes.value[meta.id], name)) === "image") {
         preview.value = { kind: "image", meta, name: name ?? meta.id, url: "" };
         await nextTick();
         if (signal.aborted) return;
       }
       await ensureCryptoReady();
       if (signal.aborted) return;
-      const { fileKey, manifest } = await unlockFile(meta);
+      const { fileKey, manifest, fetchChunk } = await openContent(meta);
       if (signal.aborted) return;
       const mime = displayMime(manifest.mime, manifest.name);
       const kind = kindOf(mime);
@@ -670,10 +713,7 @@ export const useFilesStore = defineStore("files", () => {
           meta, url: "", kind, name: manifest.name,
           player: {
             fileKey, ivBase, contentId: manifest.content_id, chunkSize: FILE_CHUNK_SIZE, totalSize: manifest.size,
-            fetchChunk: async (i: number) => {
-              const r = await filesApi.getChunk(meta.id, i);
-              return new Uint8Array(await r.arrayBuffer());
-            },
+            fetchChunk,
           },
         });
         return;
@@ -685,8 +725,7 @@ export const useFilesStore = defineStore("files", () => {
       const parts = new Array<Uint8Array>(n);
       await asyncPool(3, Array.from({ length: n }, (_, i) => i), async (i) => {
         if (signal.aborted) return;
-        const resp = await filesApi.getChunk(meta.id, i, signal);
-        const cipher = new Uint8Array(await resp.arrayBuffer());
+        const cipher = await fetchChunk(i, signal);
         if (!signal.aborted) parts[i] = await cryptoApi.decryptChunk(fileKey, ivBase, i, cipher, manifest.content_id);
       });
       if (signal.aborted) return;
@@ -715,6 +754,7 @@ export const useFilesStore = defineStore("files", () => {
   }
 
   async function remove(id: string): Promise<void> {
+    if (isMounted(id)) return mounts.remove(id, "file");
     await filesApi.remove(id);
     await refresh();
   }
@@ -726,8 +766,8 @@ export const useFilesStore = defineStore("files", () => {
     uploading,
     uploadProgress,
     downloading,
-    displayNames,
-    displayMimes,
+    displayNames: allNames,
+    displayMimes: allMimes,
     displayCreatedAt,
     displayCapturedAt,
     activeUploads,
