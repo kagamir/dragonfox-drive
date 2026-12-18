@@ -9,6 +9,7 @@ import { moveAcrossLibraries, MoveError, type MoveProgress } from "@/stores/cros
 import { isMounted, mountId, mountRoot } from "@/util/mountId";
 import { useFoldersStore, FolderModeUnsupportedError, PAGE_SIZE, type FolderMode } from "@/stores/folders";
 import { useConfirm } from "@/composables/useConfirm";
+import { useLibraryUpdates } from "@/composables/useExternalLibraries";
 import { usePrompt } from "@/composables/usePrompt";
 import { useToast } from "@/composables/useToast";
 import type { FileMeta } from "@/api/types";
@@ -50,6 +51,7 @@ const moveTarget = ref<{ kind: "folder" | "file"; id: string } | null>(null);
 const bulkMoveSelection = ref<string[]>([]);
 const shareTarget = ref<FileMeta | null>(null);
 const newTextFileName = ref<string | null>(null);
+let newTextParent: string | null = null;
 const view = ref<"list" | "grid">("list");
 const selection = ref<string[]>([]);
 const bulkMoving = ref(false);
@@ -81,6 +83,18 @@ function navigate(id: string | null) {
   }
 }
 let active = true;
+useLibraryUpdates(async () => {
+  if (!auth.masterKey) return;
+  await mounts.refresh();
+  if (!active || mounts.loadError || openingDrive.value) return;
+  const current = folders.currentFolderId;
+  if (current && isMounted(current) && !folders.navigation.has(current)) {
+    if (files.preview?.kind !== "text") files.closePreview();
+    cancelMove();
+    navigate(null);
+    toast.info(t("external.missing"));
+  }
+});
 onMounted(async () => {
   try {
     const loadingMounts = auth.masterKey ? mounts.refresh() : undefined;
@@ -153,6 +167,7 @@ async function navigatePhoto(direction: -1 | 1) {
 function download(f: FileMeta) { void files.download(f).catch(() => {}); }
 function share(f: FileMeta) { shareTarget.value = f; }
 async function newTextFile() {
+  newTextParent = folders.currentFolderId;
   const name = await prompt.prompt({
     message: t("drive.fileName"),
     title: t("drive.newTextFile"),
@@ -179,6 +194,8 @@ async function saveNewText(text: string): Promise<void> {
   const name = newTextFileName.value;
   if (!name) return;
   try {
+    // A different tab may have disconnected this mount while editing.
+    if (newTextParent !== folders.currentFolderId) throw new Error(t("external.missing"));
     const id = await files.createTextFile(name, text);
     newTextFileName.value = null;
     toast.success(t("toast.saved"));
@@ -200,8 +217,10 @@ async function removeFile(f: FileMeta) {
   }
 }
 async function newFolder() {
+  const parent = folders.currentFolderId;
   const name = await prompt.prompt({ message: t("drive.folderName"), title: t("drive.createFolderTitle"), placeholder: t("drive.newFolder"), confirmText: t("drive.create") });
   if (name) {
+    if (parent !== folders.currentFolderId) return toast.error(t("external.missing"));
     try { await folders.createFolder(name); toast.success(t("toast.created")); }
     catch (e) { toast.error((e as Error).message); }
   }

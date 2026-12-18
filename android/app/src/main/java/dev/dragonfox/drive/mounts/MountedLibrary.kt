@@ -50,7 +50,7 @@ internal class MountedLibrary(val config: ExternalLibrary, records: List<Externa
 }
 
 internal fun ExternalLibraries.mounts(skipUnreadable: () -> Unit = {}) =
-    snapshot(skipUnreadable).map { (library, files) -> MountedLibrary(library, files) }
+    snapshot(skipUnreadable = skipUnreadable).map { (library, files) -> MountedLibrary(library, files) }
 
 internal fun List<MountedLibrary>.resolve(path: MountPath): MountedLibrary =
     find { it.config.id == path.libraryId } ?: throw ExternalStorageException("GET", "library_missing")

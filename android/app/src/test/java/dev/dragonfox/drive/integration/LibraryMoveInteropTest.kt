@@ -9,8 +9,11 @@ import dev.dragonfox.drive.protocol.DriveHttp
 import dev.dragonfox.drive.protocol.ExternalDecorationTest
 import dev.dragonfox.drive.protocol.ExternalLibraries
 import dev.dragonfox.drive.protocol.ExternalLibrary
+import dev.dragonfox.drive.protocol.ExternalStorageException
 import dev.dragonfox.drive.protocol.FolderType
 import dev.dragonfox.drive.protocol.StatusException
+import dev.dragonfox.drive.sync.SyncTarget
+import dev.dragonfox.drive.sync.digest
 import dev.dragonfox.drive.transfer.MoveConflict
 import dev.dragonfox.drive.transfer.moveAcrossLibraries
 import okhttp3.mockwebserver.Dispatcher
@@ -33,20 +36,24 @@ class LibraryMoveInteropTest {
 
     private class Storage(server: String) : Dispatcher() {
         val relay = ExternalDecorationTest.Relay()
+        val objectRequests = java.util.concurrent.atomic.AtomicInteger()
         val api = DriveHttp(server)
         @Volatile var onVerify: (() -> Unit)? = null
 
         override fun dispatch(request: RecordedRequest): MockResponse {
             if (request.getHeader("X-DF-Target") != null) {
+                objectRequests.incrementAndGet()
                 if (request.method == "GET") onVerify?.invoke()
                 return relay.dispatch(request)
             }
             val token = request.getHeader("Authorization")?.removePrefix("Bearer ")
             return try {
+                val deletion = request.method == "DELETE" && request.path!!.startsWith("/api/external-libraries/")
                 val bytes = api.request(request.method!!, request.path!!, token,
                     request.body.readByteArray().takeIf { it.isNotEmpty() },
-                    binary = request.getHeader("Content-Type") == "application/octet-stream")
-                MockResponse().setBody(Buffer().write(bytes))
+                    binary = request.getHeader("Content-Type") == "application/octet-stream",
+                    expectedStatus = if (deletion) 204 else null, expectedBytes = if (deletion) 0 else null)
+                if (deletion) MockResponse().setResponseCode(204) else MockResponse().setBody(Buffer().write(bytes))
             } catch (e: StatusException) {
                 MockResponse().setResponseCode(e.status)
             }
@@ -77,6 +84,77 @@ class LibraryMoveInteropTest {
     private fun DriveClient.move(ids: List<String>, destination: String?, check: () -> Unit = {}) {
         moveAcrossLibraries(this, ids, destination, listFolders(), listFiles(), ExternalLibraries(this).mounts(), check)
     }
+
+    @Test fun deletingAnActiveOrDisconnectedCatalogCannotTouchProviderObjects() = withStorage { client, api, storage ->
+        val file = temp.newFile("backup.txt").apply { writeText("contents") }
+        for (mount in listOf(first, second)) {
+            val original = api.mounts().resolve(mount).config
+            val folder = api.createFolder(original, "Private")
+            api.upload(original, "memo", "text/plain", "keep".byteInputStream(), folder)
+            val active = api.mounts().resolve(mount).config
+            fun target() = SyncTarget(client, mount.child(folder)) { _, _, read -> read() }
+            val oldTarget = target()
+            val count = storage.objectRequests.get()
+            val before = storage.relay.objects.toMap()
+            assertFalse(before.isEmpty())
+            val current = if (mount == first) active else api.setDisconnected(active, true)
+            val stale = if (mount == first) original else active
+            assertEquals(409, assertThrows(StatusException::class.java) { api.remove(stale) }.status)
+            assertTrue(api.snapshot(includeDisconnected = true).containsKey(current))
+            api.remove(current)
+            assertFalse(api.snapshot(includeDisconnected = true).keys.any { it.id == current.id })
+            assertThrows(ExternalStorageException::class.java) { target() }
+            assertThrows(ExternalStorageException::class.java) {
+                oldTarget.upload(file, emptyList(), "text/plain", {}, {})
+            }
+            assertTrue(client.listFiles().isEmpty())
+            assertEquals(409, assertThrows(StatusException::class.java) { api.setDisconnected(current, !current.disconnected) }.status)
+            assertEquals(count, storage.objectRequests.get())
+            assertEquals(before, storage.relay.objects)
+        }
+    }
+
+    @Test fun disconnectHidesNonemptyLibrariesAndPreservesFilesAndSyncIdsWithoutProviderRequests() =
+        withStorage { client, api, storage ->
+            val peer = ExternalLibraries(DriveClient(client.session) {})
+            val parent = client.createFolder(null, "Storage")
+            val file = temp.newFile("photo.txt").apply { writeText("contents") }
+            for (mount in listOf(first, second)) {
+                api.save(api.mounts().resolve(mount).config.copy(mountParentId = parent.id))
+                val folderId = api.createFolder(api.mounts().resolve(mount).config, "Camera")
+                val selected = mount.child(folderId)
+                fun target() = SyncTarget(client, selected) { _, _, read -> read() }
+                val backup = target()
+                backup.upload(file, emptyList(), "text/plain", {}, {})
+                val before = api.mounts().resolve(mount)
+                val count = storage.objectRequests.get()
+                val offline = api.setDisconnected(before.config, true)
+                assertTrue(offline.disconnected)
+                assertEquals(before.config.revision + 1, offline.revision)
+                assertEquals(1, peer.mounts().size)
+                val all = peer.snapshot(includeDisconnected = true)
+                assertEquals(2, all.size)
+                assertEquals(offline, all.keys.single { it.id == mount.libraryId })
+                assertEquals(file.name, all.getValue(offline).single().name)
+                assertEquals(409, assertThrows(StatusException::class.java) {
+                    peer.setDisconnected(before.config, true)
+                }.status)
+                assertThrows(ExternalStorageException::class.java) { target() }
+                assertThrows(ExternalStorageException::class.java) {
+                    backup.upload(file, emptyList(), "text/plain", {}, {})
+                }
+                assertThrows(ExternalStorageException::class.java) { api.save(before.config.copy(name = "stale")) }
+                assertTrue(client.listFiles().isEmpty())
+                val online = peer.setDisconnected(offline, false)
+                assertEquals(count, storage.objectRequests.get())
+                assertEquals(before.config.copy(revision = before.config.revision + 2), online)
+                val after = api.mounts().resolve(mount)
+                assertEquals(before.files, after.files)
+                assertEquals(before.folders, after.folders)
+                assertTrue(target().matches(file, emptyList(), {}) { digest(file) {} })
+                assertTrue(storage.objectRequests.get() > count)
+            }
+        }
 
     @Test fun nestedSelectionMovesFromLocalThroughDavAndS3AndBack() = withStorage { client, api, storage ->
         val album = client.createFolder(null, "Photos", FolderType.PHOTOS)

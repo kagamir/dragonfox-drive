@@ -205,12 +205,13 @@ class DriveClient internal constructor(session: DriveSession, private val clock:
 
     internal fun request(
         method: String, path: String, body: ByteArray? = null, binary: Boolean = false, expectedBytes: Int? = null,
-        checkRead: (() -> Unit)? = null, relayHeaders: Map<String, String> = emptyMap(), onSent: ((Int) -> Unit)? = null
+        checkRead: (() -> Unit)? = null, relayHeaders: Map<String, String> = emptyMap(),
+        expectedStatus: Int? = null, onSent: ((Int) -> Unit)? = null
     ): ByteArray {
         requireActive()
         val stale = session
         try {
-            return http.request(method, path, stale.accessToken, body, binary, expectedBytes, checkRead, relayHeaders, onSent)
+            return http.request(method, path, stale.accessToken, body, binary, expectedBytes, checkRead, relayHeaders, expectedStatus, onSent)
         } catch (e: StatusException) {
             if (e.status != 401) throw e
         }
@@ -221,7 +222,7 @@ class DriveClient internal constructor(session: DriveSession, private val clock:
         }
         requireActive()
         return try {
-            http.request(method, path, session.accessToken, body, binary, expectedBytes, checkRead, relayHeaders, onSent)
+            http.request(method, path, session.accessToken, body, binary, expectedBytes, checkRead, relayHeaders, expectedStatus, onSent)
         } catch (e: StatusException) {
             if (e.status == 401) reject(e)
             throw e

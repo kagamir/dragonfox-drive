@@ -59,6 +59,33 @@ beforeEach(async () => {
 });
 
 describe("mounted drive navigation", () => {
+  it("drops disconnected mounts, cancels old readers and ignores late writes even across reconnects", async () => {
+    const mounts = useMountsStore();
+    const other = { ...library, id: crypto.randomUUID() };
+    vi.mocked(listLibraries).mockResolvedValue({ libraries: [library, other], unreadable: 0 });
+    await mounts.refresh();
+    const reader = mounts.open(entry);
+    const unaffected = mounts.open(mountId(other.id, file.id));
+    let acknowledge!: () => void;
+    save.mockImplementationOnce(async (_, draft) => {
+      await new Promise<void>(resolve => { acknowledge = resolve; });
+      return { ...draft, revision: 2 };
+    });
+    const pending = mounts.editFile(entry, { name: "delayed" });
+    vi.mocked(listLibraries).mockResolvedValue({ libraries: [other], unreadable: 0 });
+    await mounts.refresh();
+    acknowledge();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(mounts.listing.files.has(entry)).toBe(false);
+    expect(mounts.folders.some(f => f.id === root || f.id === child)).toBe(false);
+    expect(() => mounts.open(entry)).toThrow();
+    await expect(unaffected.fetchChunk(0)).resolves.toHaveLength(20);
+    vi.mocked(listLibraries).mockResolvedValue({ libraries: [{ ...library, revision: 4 }], unreadable: 0 });
+    await mounts.refresh();
+    await expect(reader.fetchChunk(0)).rejects.toMatchObject({ name: "AbortError", message: i18n.global.t("external.missing") });
+    await expect(mounts.open(entry).fetchChunk(0)).resolves.toHaveLength(20);
+  });
+
   it("uses the normal list, search, breadcrumbs and gallery, isolating the local key tree", async () => {
     const drive = useFoldersStore(), files = useFilesStore();
     expect(drive.combinedChildren).toHaveLength(1);

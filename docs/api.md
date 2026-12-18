@@ -634,18 +634,41 @@ ciphertexts use standard padded Base64.
 
 | Method | Path | Request | Response |
 | --- | --- | --- | --- |
-| GET | `/api/external-libraries` | — | Array of `{id,revision,nonce,ciphertext}` |
+| GET | `/api/external-libraries` | Optional `?include_disconnected=true` | Array of `{id,revision,nonce,ciphertext,disconnected}` |
 | PUT | `/api/external-libraries/:id` | `{expected_revision,nonce,ciphertext}` and optional `destination` | `{revision}` |
+| PATCH | `/api/external-libraries/:id` | `{expected_revision,disconnected}` | `{revision,disconnected}` |
 | DELETE | `/api/external-libraries/:id?revision=N` | — | 204 |
 | GET / PUT / DELETE | `/api/external-libraries/:id/object` | Relay headers, with binary ciphertext on PUT | Binary ciphertext on GET, 204 on successful PUT or DELETE |
 | POST | `/api/external-libraries/:id/object` | Relay headers for a generated WebDAV bucket, no body | 204 after ensuring the collection exists |
 | GET / PUT / DELETE | `/api/external-libraries/probe/object` | Same relay headers, with temporary test data on PUT | Test data on GET, 204 on successful PUT or DELETE |
 
 Use expected revision 0 to create a library. Each successful write advances
-its revision. A stale write or removal returns 409. Removed library IDs
-remain retired. The server accepts up to 4 MiB of decoded ciphertext per
-catalog and 256 active catalogs totaling up to 32 MiB of Base64 ciphertext per
-account. Clients allow disconnecting an empty library.
+its revision. A stale write or removal returns 409. The server accepts up
+to 4 MiB of decoded ciphertext per catalog and 256 saved catalogs totaling
+up to 32 MiB of Base64 ciphertext per account. Disconnected libraries still
+count toward these limits.
+
+The default listing includes only connected libraries. Settings request
+`?include_disconnected=true` to show both states. To disconnect a library
+at revision 5, send `{"expected_revision":5,"disconnected":true}` with
+PATCH. To reconnect it, send `{"expected_revision":6,"disconnected":false}`.
+Each transition advances the revision by one and preserves the entire
+encrypted catalog, including file keys and pending deletions. Neither
+transition contacts the provider. A stale revision, missing library or
+request for the existing state returns 409.
+
+While disconnected, catalog PUT requests and moves targeting that library
+return 409. Relay requests return 404 with `library_missing`. Disconnecting
+does not revoke provider credentials or cancel provider requests already
+in flight.
+
+DELETE at the current revision permanently clears the encrypted index,
+file keys and saved configuration for either a connected or a disconnected
+library. It retires the library ID without contacting the provider. Remote
+objects remain in storage and are unreadable without the corresponding
+keys. Only send DELETE after explicit confirmation. Never fall back to
+DELETE if an older server rejects PATCH. A revision from before a disconnect
+or reconnect returns 409.
 
 For a move from an external library, include `destination` on the source
 catalog PUT that first marks files for deletion or removes empty folders.

@@ -10,7 +10,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -29,11 +28,13 @@ import dev.dragonfox.drive.R
 import dev.dragonfox.drive.protocol.ExternalLibrary
 import dev.dragonfox.drive.protocol.DecorationPolicy
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ExternalLibraryScreen(state: ExternalLibraryState, onExit: () -> Unit) {
     val draft = state.draft
     val back = { state.back(onExit) }
-    var removeLibrary by remember { mutableStateOf<ExternalLibrary?>(null) }
+    var disconnect by remember { mutableStateOf<ExternalLibrary?>(null) }
+    var delete by remember { mutableStateOf<ExternalLibrary?>(null) }
     LaunchedEffect(state) { state.enter() }
     BackHandler(onBack = back)
     Column(Modifier.fillMaxSize()) {
@@ -67,24 +68,39 @@ internal fun ExternalLibraryScreen(state: ExternalLibraryState, onExit: () -> Un
             }
             else -> LazyColumn {
                 items(state.libraries, key = { it.id }) { entry ->
-                    var menu by remember { mutableStateOf(false) }
-                    ListItem(modifier = Modifier.clickable(enabled = !state.busy) { state.edit(entry) },
+                    ListItem(modifier = if (entry.disconnected) Modifier else
+                        Modifier.clickable(enabled = !state.busy) { state.edit(entry) },
                         headlineContent = { Text(entry.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                        supportingContent = { Text((if (entry.protocol == "s3") "S3" else "WebDAV") + " · " +
-                            label(if (entry.mode == "direct") R.string.ext_direct else R.string.ext_relay) + " · " +
-                            remoteLabel(entry.mountParentId?.takeIf { parent -> state.localFolders.any { it.id == parent } },
-                                state.localFolders), maxLines = 2, overflow = TextOverflow.Ellipsis) },
                         leadingContent = { Icon(painterResource(R.drawable.df_cloud), null) },
-                        trailingContent = {
-                            Box {
-                                IconButton(enabled = !state.busy, onClick = { menu = true }) {
-                                    Icon(Icons.Outlined.MoreVert, label(R.string.df_home_actions_for, entry.name))
-                                }
-                                DropdownMenu(menu, onDismissRequest = { menu = false }) {
-                                    DropdownMenuItem(text = { Text(label(R.string.df_edit)) },
-                                        onClick = { menu = false; state.edit(entry) })
-                                    DropdownMenuItem(text = { Text(label(R.string.ext_disconnect)) },
-                                        enabled = entry.fileCount == 0 && entry.folders.isEmpty(), onClick = { menu = false; removeLibrary = entry })
+                        supportingContent = {
+                            val protocol = if (entry.protocol == "s3") "S3" else "WebDAV"
+                            val mode = label(if (entry.mode == "direct") R.string.ext_direct else R.string.ext_relay)
+                            val location = if (entry.disconnected) label(R.string.ext_disconnected) else {
+                                val parent = entry.mountParentId?.takeIf { id -> state.localFolders.any { it.id == id } }
+                                remoteLabel(parent, state.localFolders)
+                            }
+                            Column {
+                                Text("$protocol · $mode · $location", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (entry.disconnected) {
+                                        TextButton(enabled = !state.busy, onClick = { state.setDisconnected(entry, false) },
+                                            modifier = Modifier.testTag("external-reconnect-" + entry.id)) {
+                                            Text(label(R.string.ext_reconnect))
+                                        }
+                                    } else {
+                                        TextButton(enabled = !state.busy, onClick = { state.edit(entry) }) {
+                                            Text(label(R.string.df_edit))
+                                        }
+                                        TextButton(enabled = !state.busy, onClick = { disconnect = entry },
+                                            modifier = Modifier.testTag("external-disconnect-" + entry.id)) {
+                                            Text(label(R.string.ext_disconnect))
+                                        }
+                                    }
+                                    TextButton(enabled = !state.busy, onClick = { delete = entry },
+                                        modifier = Modifier.testTag("external-delete-" + entry.id),
+                                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                                        Text(label(R.string.df_home_delete))
+                                    }
                                 }
                             }
                         })
@@ -92,19 +108,33 @@ internal fun ExternalLibraryScreen(state: ExternalLibraryState, onExit: () -> Un
             }
         }
     }
-    removeLibrary?.let { entry ->
-        ConfirmExternal(label(R.string.ext_disconnect_name, entry.name), R.string.ext_disconnect, { removeLibrary = null }) {
-            removeLibrary = null
-            state.remove(entry)
-        }
+    disconnect?.let { entry ->
+        AlertDialog(onDismissRequest = { disconnect = null },
+            title = { Text(label(R.string.ext_disconnect_name, entry.name)) },
+            text = { Text(label(R.string.ext_disconnect_message)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    disconnect = null
+                    state.setDisconnected(entry, true)
+                }, modifier = Modifier.testTag("external-confirm-disconnect")) { Text(label(R.string.ext_disconnect)) }
+            },
+            dismissButton = { TextButton(onClick = { disconnect = null }) { Text(label(R.string.df_cancel)) } })
     }
-}
-
-@Composable
-private fun ConfirmExternal(title: String, verb: Int, dismiss: () -> Unit, confirm: () -> Unit) {
-    AlertDialog(onDismissRequest = dismiss, title = { Text(title) },
-        confirmButton = { TextButton(onClick = confirm) { Text(label(verb)) } },
-        dismissButton = { TextButton(onClick = dismiss) { Text(label(R.string.df_cancel)) } })
+    delete?.let { entry ->
+        AlertDialog(onDismissRequest = { delete = null },
+            title = { Text(label(R.string.ext_delete_name, entry.name)) },
+            text = { Text(label(R.string.ext_delete_message)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    delete = null
+                    state.remove(entry)
+                }, modifier = Modifier.testTag("external-confirm-delete"),
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                    Text(label(R.string.ext_delete_index))
+                }
+            },
+            dismissButton = { TextButton(onClick = { delete = null }) { Text(label(R.string.df_cancel)) } })
+    }
 }
 
 @Composable

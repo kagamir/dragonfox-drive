@@ -10,6 +10,8 @@ import dev.dragonfox.drive.protocol.DecorationPolicy
 import dev.dragonfox.drive.protocol.DriveClient
 import dev.dragonfox.drive.protocol.ExternalLibrary
 import dev.dragonfox.drive.protocol.ExternalLibraries
+import dev.dragonfox.drive.sync.SyncConfig
+import dev.dragonfox.drive.sync.SyncStorage
 import dev.dragonfox.drive.ui.SessionVault
 import java.util.UUID
 import org.junit.Assert.assertEquals
@@ -21,6 +23,128 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class ExternalLibrariesScreenTest {
     @get:Rule val screen = createEmptyComposeRule()
+
+    private fun awaitEnabled(matcher: SemanticsMatcher): SemanticsNodeInteraction {
+        val enabled = matcher and isEnabled()
+        screen.waitUntil(30_000) { screen.onAllNodes(enabled).fetchSemanticsNodes().isNotEmpty() }
+        return screen.onNode(enabled)
+    }
+
+    private fun openSettings() {
+        awaitEnabled(hasTestTag("tab-account")).performClick()
+        screen.onNode(hasScrollAction()).performScrollToNode(hasTestTag("account-external-libraries"))
+        screen.onNodeWithTag("account-external-libraries").performClick()
+    }
+
+    @Test fun disconnectAndReconnectKeepTheFolderAndSavedBackupDestination() {
+        val server = InstrumentationRegistry.getArguments().getString("syncServer")
+        assumeNotNull(server)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val client = DriveClient.register(requireNotNull(server), "detach_" + UUID.randomUUID().toString().take(12),
+            UUID.randomUUID().toString()) {}
+        val vault = SessionVault(context)
+        val original = vault.read()
+        try {
+            val api = ExternalLibraries(client)
+            // This address cannot pass a provider probe. Both operations only need the account API.
+            val library = ExternalLibrary("Archive", "https://127.0.0.1/dav/", mode = "relay")
+            api.save(library)
+            val folder = api.createFolder(api.snapshot().keys.single(), "Camera")
+            val mount = "mount:" + library.id
+            val target = "$mount:$folder"
+            val storage = SyncStorage(context, client.session.server + "\n" + client.session.userId)
+            try { storage.save(SyncConfig(remoteFolderId = target)) } finally { storage.close() }
+            vault.save(client.session)
+            ActivityScenario.launch(MainActivity::class.java).use {
+                fun checkSync(label: String) {
+                    awaitEnabled(hasTestTag("tab-sync")).performClick()
+                    screen.onNode(hasScrollAction()).performScrollToNode(hasText(label))
+                    screen.onNodeWithText(label).assertIsDisplayed()
+                }
+                val disconnect = hasTestTag("external-disconnect-" + library.id)
+                val back = context.getString(R.string.df_back)
+                val reconnect = hasTestTag("external-reconnect-" + library.id)
+                awaitEnabled(hasTestTag("home-row-$mount")).assertIsDisplayed()
+                openSettings()
+                awaitEnabled(disconnect).assertTextEquals(context.getString(R.string.ext_disconnect)).performClick()
+                screen.onNodeWithText(context.getString(R.string.ext_disconnect_message)).assertIsDisplayed()
+                screen.onNodeWithTag("external-confirm-disconnect").performClick()
+                awaitEnabled(reconnect).assertTextEquals(context.getString(R.string.ext_reconnect)).assertIsDisplayed()
+                screen.onNodeWithText(context.getString(R.string.ext_disconnected), substring = true).assertExists()
+                assertEquals(0, api.snapshot().size)
+                assertEquals(folder, api.snapshot(includeDisconnected = true).keys.single().folders.single().id)
+
+                screen.onNodeWithContentDescription(back).performClick()
+                awaitEnabled(hasTestTag("tab-home")).performClick()
+                awaitEnabled(hasText(context.getString(R.string.df_empty_drive_folder))).assertIsDisplayed()
+                screen.onNodeWithTag("home-row-$mount").assertDoesNotExist()
+                checkSync(context.getString(R.string.df_destination_unavailable))
+
+                openSettings()
+                awaitEnabled(reconnect).performClick()
+                awaitEnabled(disconnect).assertIsDisplayed()
+                assertEquals(folder, api.snapshot().keys.single().folders.single().id)
+                screen.onNodeWithContentDescription(back).performClick()
+                checkSync(context.getString(R.string.df_external_destination, "/Archive/Camera"))
+                awaitEnabled(hasTestTag("tab-home")).performClick()
+                awaitEnabled(hasTestTag("home-row-$mount")).performClick()
+                awaitEnabled(hasTestTag("home-row-$target")).assertTextContains("Camera")
+            }
+        } finally {
+            if (original == null) vault.clear() else vault.save(original)
+            client.logout()
+        }
+    }
+
+    @Test fun deleteRequiresConfirmationForConnectedAndDisconnectedNonemptyLibraries() {
+        val server = InstrumentationRegistry.getArguments().getString("syncServer")
+        assumeNotNull(server)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val client = DriveClient.register(requireNotNull(server), "retire_" + UUID.randomUUID().toString().take(12),
+            UUID.randomUUID().toString()) {}
+        val vault = SessionVault(context)
+        val original = vault.read()
+        try {
+            val api = ExternalLibraries(client)
+            val connected = ExternalLibrary("Archive", "https://127.0.0.1/dav/", mode = "relay")
+            val disconnected = ExternalLibrary("Backup", "https://127.0.0.1/backup/", mode = "relay")
+            val libraries = listOf(connected, disconnected)
+            for (library in libraries) {
+                api.save(library)
+                api.createFolder(api.snapshot().keys.single { it.id == library.id }, "Camera")
+            }
+            api.setDisconnected(api.snapshot().keys.single { it.id == disconnected.id }, true)
+            vault.save(client.session)
+            ActivityScenario.launch(MainActivity::class.java).use {
+                awaitEnabled(hasTestTag("home-row-mount:" + connected.id)).assertIsDisplayed()
+                openSettings()
+                for ((index, library) in libraries.withIndex()) {
+                    val delete = hasTestTag("external-delete-" + library.id)
+                    awaitEnabled(delete).assertTextEquals(context.getString(R.string.df_home_delete)).performClick()
+                    screen.onNodeWithText(context.getString(R.string.ext_delete_name, library.name)).assertIsDisplayed()
+                    screen.onNodeWithText(context.getString(R.string.ext_delete_message)).assertIsDisplayed()
+                    screen.onNodeWithText(context.getString(R.string.df_cancel)).performClick()
+                    val retained = api.snapshot(includeDisconnected = true).keys.single { it.id == library.id }
+                    assertEquals("Camera", retained.folders.single().name)
+                    assertEquals(library == disconnected, retained.disconnected)
+                    awaitEnabled(delete).performClick()
+                    screen.onNodeWithTag("external-confirm-delete")
+                        .assertTextEquals(context.getString(R.string.ext_delete_index)).performClick()
+                    screen.waitUntil(30_000) { screen.onAllNodes(delete).fetchSemanticsNodes().isEmpty() }
+                    assertEquals(libraries.drop(index + 1).map { it.id },
+                        api.snapshot(includeDisconnected = true).keys.map { it.id })
+                }
+                awaitEnabled(hasText(context.getString(R.string.ext_no_libraries))).assertIsDisplayed()
+                screen.onNodeWithContentDescription(context.getString(R.string.df_back)).performClick()
+                awaitEnabled(hasTestTag("tab-home")).performClick()
+                awaitEnabled(hasText(context.getString(R.string.df_empty_drive_folder))).assertIsDisplayed()
+                screen.onNodeWithTag("home-row-mount:" + connected.id).assertDoesNotExist()
+            }
+        } finally {
+            if (original == null) vault.clear() else vault.save(original)
+            client.logout()
+        }
+    }
 
     @Test fun moveAnEmptyFolderIntoAMountAndUseItAsASyncDestination() {
         val server = InstrumentationRegistry.getArguments().getString("syncServer")
@@ -160,7 +284,6 @@ class ExternalLibrariesScreenTest {
                         minKiB = 512, maxKiB = 1536)))
                 screen.onNodeWithContentDescription(context.getString(R.string.df_back)).performClick()
                 screen.waitUntil(30_000) { screen.onAllNodesWithText("Old archive").fetchSemanticsNodes().isNotEmpty() }
-                screen.onNodeWithContentDescription(context.getString(R.string.df_home_actions_for, "Old archive")).performClick()
                 screen.onNodeWithText(context.getString(R.string.df_edit)).performClick()
                 screen.onNodeWithTag("storage-field-${R.string.storage_min}").assertTextContains("512")
                 screen.onNodeWithTag("storage-field-${R.string.storage_max}").assertTextContains("1536")

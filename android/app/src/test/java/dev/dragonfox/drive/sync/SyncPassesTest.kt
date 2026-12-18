@@ -15,6 +15,26 @@ import org.junit.Test
 class SyncPassesTest {
     private val config = SyncConfig(enabled = true, localFolders = setOf("/photos"))
 
+    @Test fun disconnectOnlyStopsPassesForThatLibraryAndKeepsTheTargetForReconnect() = runTest {
+        for (destination in listOf("mount:archive", "mount:archive:album")) {
+            val selected = config.copy(remoteFolderId = destination)
+            var scans = 0
+            val passes = SyncPasses(backgroundScope, { AutoCloseable {} }) {
+                if (++scans == 1) awaitCancellation()
+                true
+            }
+            val running = async { passes.run(selected, false) { true } }
+            testScheduler.runCurrent()
+            passes.cancelMount("other")
+            testScheduler.runCurrent()
+            assertFalse(running.isCompleted)
+            passes.cancelMount("archive")
+            assertFalse(running.await())
+            assertTrue(passes.run(selected, false) { true })
+            assertEquals(2, scans)
+        }
+    }
+
     @Test fun leavingTheUiAndJoiningFromASystemJobPreserveTheActivePass() = runTest {
         val transfer = CompletableDeferred<Unit>()
         var scans = 0

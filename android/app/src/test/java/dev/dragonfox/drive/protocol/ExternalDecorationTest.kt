@@ -203,7 +203,7 @@ class ExternalDecorationTest {
             val sub = latest().folders.last()
             assertEquals(root.id, sub.parentId)
             assertTrue(relay.objects.isEmpty())
-            assertThrows(IllegalArgumentException::class.java) { api.remove(latest()) }
+            assertThrows(IllegalArgumentException::class.java) { api.save(latest().copy(endpoint = "https://other.example")) }
             assertThrows(IllegalArgumentException::class.java) { api.createFolder(latest(), "Sea", root.id) }
             assertThrows(IllegalArgumentException::class.java) { api.deleteFolder(latest(), root.id) }
 

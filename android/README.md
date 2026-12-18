@@ -44,6 +44,15 @@ The default location is the root. Deleting the parent returns the library
 to the root and keeps its files. Use the usual file and gallery views for
 browsing, previews and transfers.
 
+**Disconnect** keeps the library in **Account → External libraries** and
+hides it from **Home**, **Move** and the sync destination picker. Backups
+to that library pause until you tap **Connect**. Both actions preserve
+the saved destination, encrypted index and keys.
+
+**Delete** clears the connection, index and decryption keys on the account
+after confirmation. This works in either connection state. The provider
+keeps the encrypted objects, but the app can no longer decrypt them.
+
 Use **Move** for a single item or a selection. Choose local storage or a
 folder in any mounted library. A mount and any folder that contains one
 can only move to another local folder. Moving across libraries transfers
@@ -56,7 +65,7 @@ storage and stop working when the original is removed.
 In **Sync**, choose a mounted library or subfolder as the cloud destination
 to back up the selected device folders. The app remembers the destination
 per account and follows its ID across renames. If the mount or folder is
-removed, select another destination to resume. Backups are one-way. A
+deleted, select another destination to resume. Backups are one-way. A
 scan skips identical files at the same relative path and keeps versions
 with different contents. Uploads to a mount run one at a time to avoid
 competing catalog updates.

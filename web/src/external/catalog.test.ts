@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { http } from "@/api/client";
 import { decrypt, encrypt } from "@/crypto/symmetric";
 import { fromBase64, toBase64 } from "@/crypto/file";
-import { listLibraries, openLibrary, removeLibrary, saveLibrary, type ExternalLibrary } from "./catalog";
+import { listLibraries, openLibrary, removeLibrary, saveLibrary, setDisconnected, type ExternalLibrary } from "./catalog";
 
 const library: ExternalLibrary = {
   id: "80cbfde0-a7c0-40c8-9c70-4706edf029d4", revision: 6,
@@ -32,10 +32,42 @@ describe("account library catalog", () => {
     await expect(listLibraries(key)).resolves.toEqual({ libraries: [updated], unreadable: 1 });
   });
 
-  it("prevents removal while objects or deletion markers are present", async () => {
-    const fetch = vi.spyOn(globalThis, "fetch");
-    await expect(removeLibrary({ ...library, files: [{ deleting: true } as never] })).rejects.toThrow("contains files");
-    expect(fetch).not.toHaveBeenCalled();
+  it("only includes disconnected catalogs in settings and prevents writing them", async () => {
+    const key = crypto.getRandomValues(new Uint8Array(32));
+    const put = vi.spyOn(http, "put").mockResolvedValue(Response.json({ revision: 7 }));
+    const updated = await saveLibrary(key, library);
+    const payload = put.mock.calls[0]![1] as { nonce: string; ciphertext: string };
+    const row = { ...payload, id: library.id, revision: 8, disconnected: true };
+    const get = vi.spyOn(http, "get").mockResolvedValue([row]);
+    await expect(listLibraries(key)).resolves.toEqual({ libraries: [], unreadable: 0 });
+    expect(get).toHaveBeenLastCalledWith("/api/external-libraries");
+    const disconnected = { ...updated, disconnected: true, revision: 8 };
+    await expect(listLibraries(key, true)).resolves.toEqual({ libraries: [disconnected], unreadable: 0 });
+    expect(get).toHaveBeenLastCalledWith("/api/external-libraries?include_disconnected=true");
+    await expect(saveLibrary(key, disconnected)).rejects.toThrow("disconnected");
+    expect(put).toHaveBeenCalledTimes(1);
+    await expect(openLibrary(key, { ...row, disconnected: "false" as never })).rejects.toThrow();
+  });
+
+  it("changes only the connection state and never falls back to deletion on failure", async () => {
+    const remove = vi.spyOn(http, "delete");
+    const patch = vi.spyOn(http, "patch")
+      .mockResolvedValueOnce({ revision: 7, disconnected: true })
+      .mockResolvedValueOnce({ revision: 8, disconnected: false })
+      .mockResolvedValueOnce({ revision: 9, disconnected: false })
+      .mockRejectedValueOnce(new Error("Unsupported"));
+    const detached = await setDisconnected(library, true);
+    expect(detached).toEqual({ ...library, revision: 7, disconnected: true });
+    const connected = await setDisconnected(detached, false);
+    expect(connected).toEqual({ ...library, revision: 8, disconnected: false });
+    const path = `/api/external-libraries/${library.id}`;
+    expect(patch.mock.calls).toEqual([
+      [path, { expected_revision: 6, disconnected: true }],
+      [path, { expected_revision: 7, disconnected: false }],
+    ]);
+    await expect(setDisconnected(connected, true)).rejects.toThrow("Unexpected");
+    await expect(setDisconnected(connected, true)).rejects.toThrow("Unsupported");
+    expect(remove).not.toHaveBeenCalled();
   });
 });
 
@@ -152,13 +184,21 @@ describe("encrypted external tree", () => {
     }
   });
 
-  it("rejects orphaned files, cycles, invalid layouts and removal of folders", async () => {
+  it.each([false, true])("retires a nonempty index by revision, disconnected=%s", async disconnected => {
+    const remove = vi.spyOn(http, "delete").mockResolvedValue(undefined);
+    const source = { ...library, folders: [folder, nested], files: [file, { ...file, id: "bc".repeat(16), deleting: true }], disconnected };
+    await removeLibrary(source);
+    expect(remove).toHaveBeenCalledWith(`/api/external-libraries/${library.id}?revision=6`);
+    await expect(removeLibrary({ ...source, revision: 0 })).rejects.toThrow("revision");
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects orphaned files, cycles and invalid layouts", async () => {
     const put = vi.spyOn(http, "put");
     await expect(saveLibrary(key, { ...library, files: [file] })).rejects.toThrow("tree");
     await expect(saveLibrary(key, { ...library, folders: [nested, { ...folder, parentId: nested.id }] })).rejects.toThrow("tree");
     await expect(saveLibrary(key, { ...library, folders: [folder, nested],
       files: [{ ...file, layout: { ...file.layout, targets: [65536] } }] })).rejects.toThrow("Incomplete");
     expect(put).not.toHaveBeenCalled();
-    await expect(removeLibrary({ ...library, folders: [folder] })).rejects.toThrow("folders");
   });
 });

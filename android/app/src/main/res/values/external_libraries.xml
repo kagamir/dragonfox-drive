@@ -28,7 +28,7 @@
     <string name="ext_auth_error">Check the storage username and password or access keys.</string>
     <string name="ext_forbidden_error">Check storage permissions for this operation and the S3 signing settings if applicable.</string>
     <string name="ext_path_error">Check the bucket or create the WebDAV directory first. In OpenList, use a writable mount under /dav/ relative to the account root.</string>
-    <string name="ext_library_missing_error">This library is no longer available. Refresh the library list.</string>
+    <string name="ext_library_missing_error">This library is disconnected or unavailable. Check its connection in External libraries.</string>
     <string name="ext_missing_error">The object is missing. Check the storage path and account root.</string>
     <string name="ext_redirect_error">Storage returned a redirect. Use the final HTTPS address. In OpenList, set the WebDAV policy to Native proxy.</string>
     <string name="ext_timeout_error">The request timed out. Check the network and try again.</string>
@@ -47,8 +47,15 @@
     <string name="ext_catalog_conflict">The library has changed on another device. Reload the latest version and try again.</string>
     <string name="ext_catalog_full">The encrypted library index exceeds the server limit.</string>
     <string name="ext_save">Save library</string>
-    <string name="ext_disconnect">Remove connection</string>
-    <string name="ext_disconnect_name">Remove “%1$s” from this account?</string>
+    <string name="ext_disconnect">Disconnect</string>
+    <string name="ext_disconnect_name">Disconnect “%1$s”?</string>
+    <string name="ext_disconnect_message">This unmounts the library and pauses backups to it on all devices. Remote files, the encrypted index and connection settings stay intact. You can reconnect at any time.</string>
+    <string name="ext_disconnected">Disconnected</string>
+    <string name="ext_reconnect">Connect</string>
+    <string name="ext_delete_name">Permanently delete the index for “%1$s”?</string>
+    <string name="ext_delete_message">This permanently deletes the connection settings, file index and file keys from all devices. Encrypted files remain in remote storage, but this account will no longer be able to recover them. This cannot be undone.</string>
+    <string name="ext_delete_index">Delete index</string>
+    <string name="ext_connection_upgrade">Update the server to disconnect and reconnect libraries.</string>
     <string name="ext_no_libraries">No external libraries connected.</string>
     <string name="ext_deleting">Deletion pending</string>
     <string name="ext_retry_delete">Retry deletion</string>

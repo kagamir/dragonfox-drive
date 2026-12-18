@@ -298,7 +298,7 @@ async fn relay(
     if !probe {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM external_libraries \
-             WHERE user_id = ? AND id = ? AND ciphertext IS NOT NULL)",
+             WHERE user_id = ? AND id = ? AND ciphertext IS NOT NULL AND disconnected = 0)",
         )
         .bind(&user.user_id)
         .bind(&id)
@@ -570,6 +570,47 @@ mod tests {
         .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         assert_storage_error(missing, "library_missing").await;
+    }
+
+    #[tokio::test]
+    async fn disconnected_libraries_do_not_relay_any_object_operation() {
+        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        crate::db::migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, username, kdf_salt, server_salt, verifier_hash, \
+             encrypted_master_key, encrypted_master_key_nonce) VALUES ('a', 'a', '', '', '', '', '')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO external_libraries (user_id, id, revision, nonce, ciphertext, disconnected) \
+             VALUES ('a', ?, 2, 'nonce', 'catalog', 1)",
+        )
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let state = AppState::new(Arc::new(crate::config::Settings::default()), pool);
+        for method in [Method::GET, Method::PUT, Method::POST, Method::DELETE] {
+            let response = relay(
+                State(state.clone()),
+                AuthUser {
+                    user_id: "a".into(),
+                    device_id: "test".into(),
+                },
+                Path(id.clone()),
+                Request::builder()
+                    .method(method)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_storage_error(response, "library_missing").await;
+        }
     }
 
     #[tokio::test]

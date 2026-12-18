@@ -30,6 +30,8 @@ data class ExternalLibrary(
     val folders: List<ExternalFolder> = emptyList(),
     val mountParentId: String? = null,
     val viewMode: FolderType = FolderType.AUTO,
+    // Server-side mount state. The sealed catalog remains byte-for-byte intact.
+    val disconnected: Boolean = false,
 ) {
     override fun toString(): String = "ExternalLibrary($id)"
 }
@@ -104,6 +106,14 @@ private fun ExternalLibrary.config(): JSONObject {
 private fun ExternalLibrary.needsDenseCatalog(files: List<JSONObject>) =
     decoration?.dense == true || files.any { it.optJSONObject("layout")?.readDense() == true }
 
+// JSONObject.getLong also accepts strings and truncates fractional numbers.
+// A catalog revision is an exact compare-and-swap token.
+private fun JSONObject.revision(): Long = when (val value = opt("revision")) {
+    is Int -> value.toLong()
+    is Long -> value
+    else -> null
+}?.takeIf { it > 0 } ?: throw IOException("无效的外部库修订号")
+
 private fun openCatalog(master: ByteArray, row: JSONObject): Catalog {
     val id = row.getString("id")
     val plain = WireCrypto.open(master, WireCrypto.unb64(row.getString("ciphertext")),
@@ -135,7 +145,8 @@ private fun openCatalog(master: ByteArray, row: JSONObject): Catalog {
         require(info.id !in folderIds && ids.add(info.id)) { "重复的外部文件 ID" }
     }
     val settings = ExternalLibrary(
-        id = id, revision = row.getLong("revision"), fileCount = files.size,
+        id = id, revision = row.revision(), fileCount = files.size,
+        disconnected = if (row.has("disconnected")) requireNotNull(row.get("disconnected") as? Boolean) else false,
         name = config.getString("name"), endpoint = config.getString("endpoint"),
         protocol = config.getString("protocol"), mode = config.getString("mode"),
         bucket = config.optString("bucket"), region = config.optString("region").ifEmpty { "us-east-1" },
@@ -147,7 +158,7 @@ private fun openCatalog(master: ByteArray, row: JSONObject): Catalog {
             DecorationPolicy.fromJson(config.getJSONObject("decoration"))
         } else null,
     )
-    require(settings.revision > 0 && settings.protocol in setOf("webdav", "s3") && settings.mode in setOf("direct", "relay"))
+    require(settings.protocol in setOf("webdav", "s3") && settings.mode in setOf("direct", "relay"))
     require(version.toInt() >= 3 || !settings.needsDenseCatalog(files)) { "稠密数据需要外部库版本 3 或更高" }
     require(version.toInt() >= 4 || settings.decoration?.customBounds != true) { "自定义整形范围需要外部库版本 4" }
     return Catalog(settings, files)
@@ -169,18 +180,23 @@ class ExternalLibraries(private val client: DriveClient) {
     private val transport = ExternalTransport(client)
     private val master get() = WireCrypto.unb64(client.session.masterKey)
 
-    private fun rows() = JSONArray(client.request("GET", collection).decodeToString())
+    private fun rows(includeDisconnected: Boolean = false): JSONArray {
+        val path = if (includeDisconnected) "$collection?include_disconnected=true" else collection
+        return JSONArray(client.request("GET", path).decodeToString())
+    }
 
     private fun catalog(id: String): Catalog {
         val all = rows()
         val row = (0 until all.length()).firstNotNullOfOrNull { i -> all.optJSONObject(i)?.takeIf { it.optString("id") == id } }
-            ?: throw IOException("外部库已移除，请刷新")
-        return openCatalog(master, row)
+            ?: throw ExternalStorageException("GET", "library_missing")
+        return openCatalog(master, row).also {
+            if (it.library.disconnected) throw ExternalStorageException("GET", "library_missing")
+        }
     }
 
     /** Browsing can report unavailable mounts individually. Never swallow a failed request. */
-    fun snapshot(skipUnreadable: (() -> Unit)? = null): Map<ExternalLibrary, List<ExternalFile>> = buildMap {
-        val all = rows()
+    fun snapshot(includeDisconnected: Boolean = false, skipUnreadable: (() -> Unit)? = null): Map<ExternalLibrary, List<ExternalFile>> = buildMap {
+        val all = rows(includeDisconnected)
         val key = master
         for (i in 0 until all.length()) {
             val current = try {
@@ -190,7 +206,9 @@ class ExternalLibraries(private val client: DriveClient) {
                 skipUnreadable()
                 continue
             }
-            put(current.library, current.files.map { file -> file.fileInfo() })
+            if (includeDisconnected || !current.library.disconnected) {
+                put(current.library, current.files.map { file -> file.fileInfo() })
+            }
         }
     }
 
@@ -210,9 +228,13 @@ class ExternalLibraries(private val client: DriveClient) {
         if (expected.revision != actual.revision) throw StatusException(409, "外部库已变更，请刷新后重试")
     }
 
-    fun testConnection(library: ExternalLibrary) = transport.testConnection(library)
+    fun testConnection(library: ExternalLibrary) {
+        require(!library.disconnected)
+        transport.testConnection(library)
+    }
 
     fun save(library: ExternalLibrary) {
+        require(!library.disconnected)
         val previous = if (library.revision == 0L) null else catalog(library.id)
         if (previous != null) {
             val old = previous.library
@@ -223,11 +245,23 @@ class ExternalLibraries(private val client: DriveClient) {
         commit(library.copy(folders = previous?.library?.folders.orEmpty()), previous?.files.orEmpty())
     }
 
+    /** Do not probe the provider or delete its objects, even for an empty library.
+     * A legacy server that rejects PATCH must never trigger a DELETE fallback. */
+    fun setDisconnected(library: ExternalLibrary, disconnected: Boolean): ExternalLibrary {
+        require(uuidV4.matches(library.id) && library.revision > 0 && library.disconnected != disconnected)
+        val payload = JSONObject().put("expected_revision", library.revision).put("disconnected", disconnected)
+        val response = client.json("PATCH", "$collection/${library.id}", payload)
+        val revision = response.revision()
+        if (revision != library.revision + 1 || response.opt("disconnected") != disconnected) {
+            throw IOException("外部库状态已变化，请刷新后重试")
+        }
+        return library.copy(revision = revision, disconnected = disconnected)
+    }
+
+    /** Permanently retire only the account's catalog. Never contact the storage provider. */
     fun remove(library: ExternalLibrary) {
-        val current = catalog(library.id)
-        requireRevision(library, current.library)
-        require(current.files.isEmpty() && current.library.folders.isEmpty()) { "请先删除外部库中的文件和文件夹" }
-        client.request("DELETE", "$collection/${library.id}?revision=${library.revision}")
+        require(uuidV4.matches(library.id) && library.revision > 0)
+        client.request("DELETE", "$collection/${library.id}?revision=${library.revision}", expectedStatus = 204, expectedBytes = 0)
     }
 
     fun createFolder(library: ExternalLibrary, name: String, parentId: String? = null): String {

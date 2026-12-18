@@ -19,12 +19,27 @@ class MountError extends Error {}
 export const useMountsStore = defineStore("mounts", () => {
   const auth = useAuthStore();
   const session = createLibrarySession();
-  let lifetime = new AbortController();
+  const clear = session.clear;
+  // A refresh can unmount just one library. Invalidate its open readers and
+  // writers, even when the same ID is later reconnected.
+  const lifetimes = new Map<string, AbortController>();
+  watch(session.libraries, libraries => {
+    const active = new Set(libraries.map(library => library.id));
+    for (const [id, controller] of lifetimes) {
+      if (!active.has(id)) {
+        lifetimes.delete(id);
+        controller.abort(new DOMException(t("external.missing"), "AbortError"));
+      }
+    }
+  }, { flush: "sync" });
 
-  function clear() {
-    lifetime.abort();
-    lifetime = new AbortController();
-    session.clear();
+  function lifetime(library: ExternalLibrary) {
+    let controller = lifetimes.get(library.id);
+    if (!controller) {
+      controller = new AbortController();
+      lifetimes.set(library.id, controller);
+    }
+    return controller.signal;
   }
   watch(() => auth.masterKey, clear, { flush: "sync" });
 
@@ -89,7 +104,15 @@ export const useMountsStore = defineStore("mounts", () => {
 
   function open(id: string) {
     const { library, file } = fileAt(id);
-    return externalContent(library, file);
+    const source = externalContent(library, file);
+    const scope = lifetime(library);
+    return {
+      ...source,
+      async fetchChunk(index: number, abort?: AbortSignal) {
+        scope.throwIfAborted();
+        return source.fetchChunk(index, abort ? AbortSignal.any([scope, abort]) : scope);
+      },
+    };
   }
 
   function snapshot(id: string): LibrarySnapshot {
@@ -98,7 +121,7 @@ export const useMountsStore = defineStore("mounts", () => {
   }
 
   function importTree(id: string, tree: MoveTree, abort: AbortSignal): Promise<LibrarySnapshot> {
-    return run(async (check, signal) => {
+    return run(id, async (check, signal) => {
       const { library, folder } = folderAt(id);
       const result = await receiveMove(library, folder?.id, tree, signal, check, session.save);
       return { library_id: result.id, revision: result.revision };
@@ -107,9 +130,10 @@ export const useMountsStore = defineStore("mounts", () => {
 
   // Every commit uses the revision seen by the user. Never retry a destructive
   // operation on a newer tree. The caller can review it and try again.
-  async function run<T>(action: (check: () => void, signal: AbortSignal) => Promise<T>, abort?: AbortSignal) {
+  async function run<T>(id: string, action: (check: () => void, signal: AbortSignal) => Promise<T>, abort?: AbortSignal) {
     const sameSession = trackSession();
-    const signal = abort ? AbortSignal.any([lifetime.signal, abort]) : lifetime.signal;
+    const scope = lifetime(locate(id).library);
+    const signal = abort ? AbortSignal.any([scope, abort]) : scope;
     function check() {
       signal.throwIfAborted();
       if (!sameSession()) throw new DOMException("Account changed", "AbortError");
@@ -128,7 +152,7 @@ export const useMountsStore = defineStore("mounts", () => {
   }
 
   function editFolder(id: string, update: { name?: string; viewMode?: "normal" | "photos"; parentId?: string }, create = false) {
-    return run(async () => {
+    return run(id, async () => {
       const { library, folder } = folderAt(id);
       if (update.name !== undefined && !validFolderName(update.name)) throw new MountError(t("external.invalidFolder"));
       if (!create && !folder) {
@@ -155,7 +179,7 @@ export const useMountsStore = defineStore("mounts", () => {
   }
 
   function editFile(id: string, patch: { name?: string; parentId?: string }) {
-    return run(async () => {
+    return run(id, async () => {
       const { library, file } = fileAt(id);
       return session.save({ ...library, files: library.files.map(f => f === file ? { ...f, ...patch } : f) });
     });
@@ -190,7 +214,7 @@ export const useMountsStore = defineStore("mounts", () => {
   // Guard the first irreversible step against changes on either side. For
   // empty directories the only commit is the removal of the directories.
   function retireTree(source: LibrarySnapshot, tree: MoveTree, destination: MoveDestination) {
-    return run(async (check, signal) => {
+    return run(mountId(source.library_id), async (check, signal) => {
       const { library } = locate(mountId(source.library_id));
       if (library.revision !== source.revision) throw new MountError(t("external.conflict"));
       const ids = new Set(tree.files.map(({ meta }) => meta.id));
@@ -205,7 +229,7 @@ export const useMountsStore = defineStore("mounts", () => {
   }
 
   function remove(id: string, kind: "file" | "folder") {
-    return run(async (check, signal) => {
+    return run(id, async (check, signal) => {
       const { library, itemId } = locate(id);
       if (!itemId) throw new MountError(t("external.manage"));
       const folders = new Set<string>();
@@ -233,7 +257,7 @@ export const useMountsStore = defineStore("mounts", () => {
   }
 
   function upload(parent: string, source: File, abort: AbortSignal, progress: (ratio: number) => void) {
-    return run(async (check, signal) => {
+    return run(parent, async (check, signal) => {
       const { library, folder } = folderAt(parent);
       const sameSession = trackSession();
       const file = await uploadFile(library, source, signal, progress, folder?.id);
@@ -243,7 +267,7 @@ export const useMountsStore = defineStore("mounts", () => {
   }
 
   function replaceText(id: string, text: string) {
-    return run(async (check, signal) => {
+    return run(id, async (check, signal) => {
       const { library, file } = fileAt(id);
       const source = new File([text], file.name, { type: file.mime, lastModified: Date.parse(file.createdAt) });
       const sameSession = trackSession();

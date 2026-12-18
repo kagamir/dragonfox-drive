@@ -29,7 +29,7 @@
     <string name="ext_auth_error">请检查存储账号、密码或访问密钥。</string>
     <string name="ext_forbidden_error">请检查存储账号是否有此操作权限。使用 S3 时请同时核对签名配置。</string>
     <string name="ext_path_error">请检查存储桶或先创建 WebDAV 目录。OpenList 的 /dav/ 相对于账号根目录，请指向实际可写的挂载目录。</string>
-    <string name="ext_library_missing_error">此外部库已不可用，请刷新外部库列表。</string>
+    <string name="ext_library_missing_error">外部库已断开或不可用，请在外部连接库中检查连接。</string>
     <string name="ext_missing_error">找不到存储对象，请检查路径和账号根目录。</string>
     <string name="ext_redirect_error">存储端返回了重定向。请使用最终 HTTPS 地址，并将 OpenList 的 WebDAV 策略设为「本机代理」。</string>
     <string name="ext_timeout_error">请求超时，请检查网络后重试。</string>
@@ -48,8 +48,15 @@
     <string name="ext_catalog_conflict">其他设备已更改此库，请重新加载后重试。</string>
     <string name="ext_catalog_full">外部库加密索引超过了服务端限制。</string>
     <string name="ext_save">保存外部库</string>
-    <string name="ext_disconnect">移除连接</string>
-    <string name="ext_disconnect_name">从账号移除“%1$s”的连接？</string>
+    <string name="ext_disconnect">断开</string>
+    <string name="ext_disconnect_name">断开“%1$s”？</string>
+    <string name="ext_disconnect_message">所有设备将取消挂载并暂停向此库同步。远端文件、加密索引和连接设置都会保留，随时可以重新连接。</string>
+    <string name="ext_disconnected">已断开</string>
+    <string name="ext_reconnect">连接</string>
+    <string name="ext_delete_name">永久删除“%1$s”的索引？</string>
+    <string name="ext_delete_message">所有设备上的连接配置、文件索引和文件密钥都将永久删除。远端加密文件会保留，但此账号将无法再恢复库中的文件。此操作无法撤销。</string>
+    <string name="ext_delete_index">删除索引</string>
+    <string name="ext_connection_upgrade">当前服务端不支持断开和重新连接，请先升级服务端。</string>
     <string name="ext_no_libraries">还没有连接外部库。</string>
     <string name="ext_deleting">待完成删除</string>
     <string name="ext_retry_delete">重试删除</string>

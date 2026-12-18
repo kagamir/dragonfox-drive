@@ -8,7 +8,7 @@ import { providerCode, relayCode, StorageError, type StorageMethod } from "./sto
 
 export { StorageError, type StorageErrorCode } from "./storageError";
 
-type Connection = Pick<ExternalLibrary, "id" | "config">;
+type Connection = Pick<ExternalLibrary, "id" | "config" | "disconnected">;
 
 function validSegment(value: string): boolean {
   return !!value && value !== "." && value !== ".." && !/[/\\\u0000-\u001f\u007f]/.test(value);
@@ -76,6 +76,7 @@ function target(config: ExternalConfig, relayId: string, name: string, carrier: 
 type Target = ReturnType<typeof target>;
 
 function validateFile(library: Connection, fileId: string): void {
+  if (library.disconnected) throw new Error("Library is disconnected.");
   validateConfig(library.config);
   if (!/^[a-f0-9]{32}$/.test(fileId)) throw new Error("Invalid external object identity.");
   if (library.config.mode === "relay" && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(library.id)) {

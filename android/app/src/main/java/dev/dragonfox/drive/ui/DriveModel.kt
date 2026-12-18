@@ -128,7 +128,18 @@ internal class DriveModel(private val app: Application) : AndroidViewModel(app),
             if (active != null) {
                 val scope = CoroutineScope(viewModelScope.coroutineContext + SupervisorJob(viewModelScope.coroutineContext.job))
                 homeScope = scope
-                externalLibraries = ExternalLibraryState(app, scope, active.client) {
+                externalLibraries = ExternalLibraryState(app, scope, active.client, connectionChanged = { library ->
+                    if (runtime.current.value !== active) throw CancellationException()
+                    active.engine.mountChanged(library.id, library.disconnected)
+                    if (library.disconnected) active.manual.cancelMount(library.id)
+                    // Do not let an older in-flight Home refresh restore a disconnected mount.
+                    cloudChanges.withLock {
+                        if (library.disconnected) {
+                            mounts = mounts.filterNot { it.config.id == library.id }
+                            photoLoader?.clear()
+                        } else reloadMounts(active.client)
+                    }
+                }) {
                     if (client === active.client) signOut(expired = true)
                 }
                 val provider = ExternalLibraries(active.client)

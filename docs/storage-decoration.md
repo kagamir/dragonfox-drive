@@ -82,7 +82,7 @@ Back up the database and blobs from the same point in time.
 
 ## Mounted libraries and catalog versions
 
-Each library appears as a folder named after the connection. Its encrypted
+Each connected library appears as a folder named after the connection. Its encrypted
 `config.mountParentId` is the lowercase UUID of a local folder. Omit it for
 the root. A missing parent also resolves to the root. A mount is outside the
 local key hierarchy and never participates in recursive local deletion.
@@ -90,6 +90,18 @@ Reparenting the mount changes only the encrypted catalog. Within a mount,
 the library's own folder IDs determine parentage. The optional `viewMode`
 on the config or a folder selects `normal` or `photos`. Omit it for automatic
 classification.
+
+Disconnecting hides the mount and suspends backups to it. The account
+retains the encrypted catalog, including the original mount location,
+per-file layouts, keys and pending deletion markers. Reconnecting reuses
+the same library ID. The server stores the connection state separately
+and increments the revision on each change to reject stale writes.
+Disconnected catalogs still count toward account limits.
+
+Deleting a library permanently retires its ID and clears its catalog.
+Neither changing the connection state nor deleting the library sends a
+request to the provider. Without the original index and keys, the
+remaining objects cannot be recovered by adding the same endpoint again.
 
 ### Moving between storage locations
 

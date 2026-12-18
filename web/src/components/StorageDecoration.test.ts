@@ -1,30 +1,36 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { flushPromises, mount } from "@vue/test-utils";
+import { flushPromises, mount, RouterLinkStub } from "@vue/test-utils";
 import { ref, shallowRef } from "vue";
 import { i18n } from "@/locales";
 import { http } from "@/api/client";
+import { useConfirm } from "@/composables/useConfirm";
 import { defaultPolicy } from "@/storage/decoration";
 import type { ExternalLibrary } from "@/external/catalog";
+import { testConnection } from "@/external/transport";
 import ExternalLibrarySettings from "./ExternalLibrarySettings.vue";
 import LocalStorageSettings from "./LocalStorageSettings.vue";
 
-vi.mock("@/api/client", () => ({ http: { get: vi.fn(), put: vi.fn() }, trackSession: () => () => true }));
+vi.mock("@/api/client", () => ({
+  http: { get: vi.fn(), put: vi.fn(), patch: vi.fn(), delete: vi.fn() }, trackSession: () => () => true,
+}));
 vi.mock("@/stores/folders", () => ({ useFoldersStore: () => ({ folders: [], loadTree: vi.fn() }) }));
 vi.mock("@/external/transport", async (original) => ({
   ...await original<typeof import("@/external/transport")>(), testConnection: vi.fn().mockResolvedValue(undefined),
 }));
 const save = vi.fn();
+const refresh = vi.fn();
+const notify = vi.fn();
 const libraries = shallowRef<ExternalLibrary[]>([]);
 vi.mock("@/composables/useExternalLibraries", () => ({
   useExternalLibraries: () => ({
-    libraries, loading: ref(false), loadError: ref(false), unreadable: ref(0), refresh: vi.fn(),
+    libraries, loading: ref(false), loadError: ref(false), unreadable: ref(0), refresh, notify,
     save, explain: () => "unable to save",
   }),
 }));
 
 const global = {
   plugins: [i18n],
-  stubs: { RouterLink: true, DfModal: { template: "<div><slot /></div>" } },
+  stubs: { RouterLink: RouterLinkStub, DfModal: { template: "<div><slot /></div>" } },
 };
 const t = i18n.global.t;
 const endpoint = "/api/storage-decoration";
@@ -187,6 +193,108 @@ describe("local storage decoration", () => {
   });
 });
 
+describe("external library actions", () => {
+  function settings(disconnected = false) {
+    const folder = { id: "ab".repeat(16), name: "Summer" };
+    const library: ExternalLibrary = {
+      id: crypto.randomUUID(), revision: 3, disconnected, folders: [folder],
+      files: [{ id: "cd".repeat(16), name: "Beach.png", mime: "image/png", size: 1024,
+        parentId: folder.id, createdAt: "2026-08-01T00:00:00Z", key: "secret", iv: "iv" }],
+      config: { name: "Backup", mode: "direct", protocol: "webdav", endpoint: "https://storage.test/" },
+    };
+    libraries.value = [library];
+    const page = mount(ExternalLibrarySettings, { global });
+    const buttons = () => page.get("li").findAll("button");
+    const click = (key: string) => buttons().find(b => b.text() === t(key))!.trigger("click");
+    return { page, library, click, labels: () => buttons().map(b => b.text()), confirm: useConfirm() };
+  }
+
+  it("disconnects a nonempty library only after confirmation and restores its mount without probing storage", async () => {
+    const { page, library, click, labels, confirm } = settings();
+    const mounted = [t("drive.edit"), t("external.disconnect"), t("common.delete")];
+    const path = `/api/external-libraries/${library.id}`;
+    expect(labels()).toEqual(mounted);
+    await click("external.disconnect");
+    expect(confirm.state.value).toMatchObject({
+      open: true, danger: false, confirmText: t("external.disconnect"),
+      message: t("external.disconnectConfirm", { name: library.config.name }),
+    });
+    confirm._resolve(false);
+    await flushPromises();
+    expect(http.patch).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+
+    const detached = { revision: 4, disconnected: true };
+    vi.mocked(http.patch).mockResolvedValueOnce(detached);
+    refresh.mockImplementationOnce(() => { libraries.value = [{ ...library, ...detached }]; });
+    await click("external.disconnect");
+    confirm._resolve(true);
+    await flushPromises();
+    expect(http.patch).toHaveBeenCalledWith(path, { expected_revision: 3, disconnected: true });
+    expect(labels()).toEqual([t("external.connect"), t("common.delete")]);
+    expect(page.get("li").text()).toContain(library.config.name);
+    expect(page.get("li").text()).toContain(t("external.disconnected"));
+    expect(page.get("li").text()).not.toContain(t("drive.myFiles"));
+    expect(page.findComponent(RouterLinkStub).exists()).toBe(false);
+
+    const restored = { revision: 5, disconnected: false };
+    vi.mocked(http.patch).mockResolvedValueOnce(restored);
+    refresh.mockImplementationOnce(() => { libraries.value = [{ ...library, ...restored }]; });
+    await click("external.connect");
+    await flushPromises();
+    expect(http.patch).toHaveBeenLastCalledWith(path, { expected_revision: 4, disconnected: false });
+    expect(labels()).toEqual(mounted);
+    expect(page.getComponent(RouterLinkStub).props("to")).toEqual({ name: "drive", query: { mount: library.id } });
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(http.delete).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(testConnection).not.toHaveBeenCalled();
+    page.unmount();
+  });
+
+  it("refreshes after a failed disconnect without falling back to deleting the index", async () => {
+    const { page, click, confirm } = settings();
+    vi.mocked(http.patch).mockRejectedValueOnce(new Error("unsupported method"));
+    await click("external.disconnect");
+    confirm._resolve(true);
+    await flushPromises();
+    expect(http.patch).toHaveBeenCalledOnce();
+    expect(http.delete).not.toHaveBeenCalled();
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(page.findComponent(RouterLinkStub).exists()).toBe(true);
+    expect(page.get("li").findAll("button").every(b => !b.element.disabled)).toBe(true);
+    page.unmount();
+  });
+
+  it.each([false, true])("requires separate destructive confirmation to delete a nonempty index (disconnected=%s)", async disconnected => {
+    const { page, library, click, confirm } = settings(disconnected);
+    await click("common.delete");
+    expect(confirm.state.value).toMatchObject({
+      open: true, danger: true, title: t("external.deleteTitle", { name: library.config.name }),
+      message: t("external.deleteConfirm"), confirmText: t("external.deleteIndex"),
+    });
+    confirm._resolve(false);
+    await flushPromises();
+    expect(http.delete).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+
+    refresh.mockImplementationOnce(() => { libraries.value = []; });
+    await click("common.delete");
+    confirm._resolve(true);
+    await flushPromises();
+    expect(http.delete).toHaveBeenCalledOnce();
+    expect(http.delete).toHaveBeenCalledWith(`/api/external-libraries/${library.id}?revision=3`);
+    expect(http.patch).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(testConnection).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledOnce();
+    expect(page.find("li").exists()).toBe(false);
+    expect(page.text()).toContain(t("external.noLibraries"));
+    page.unmount();
+  });
+});
+
 describe("external storage decoration", () => {
   it("does not add a layout policy to a new library when decoration is off", async () => {
     libraries.value = [];
@@ -223,8 +331,9 @@ describe("external storage decoration", () => {
     };
     libraries.value = [library];
     const page = mount(ExternalLibrarySettings, { global });
-    expect(page.findAll("button").find(b => b.text() === t("external.remove"))!.attributes("disabled")).toBeDefined();
+    expect(page.findAll("button").find(b => b.text() === t("external.disconnect"))!.attributes("disabled")).toBeUndefined();
     await page.findAll("button").find(b => b.text() === t("drive.edit"))!.trigger("click");
+    expect(page.get("input[type=url]").attributes("disabled")).toBeDefined();
     expect(page.get<HTMLInputElement>("[name=flat]").element.checked).toBe(false);
     expect(page.text()).toContain(t("decoration.externalLayout"));
     expect(page.get<HTMLInputElement>('input[value="bmp"]').element.checked).toBe(true);

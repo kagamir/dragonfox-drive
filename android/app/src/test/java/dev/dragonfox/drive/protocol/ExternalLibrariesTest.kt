@@ -31,6 +31,53 @@ class ExternalLibrariesTest {
     private val dav = ExternalLibrary("Archive", "https://dav.example/root/", mode = "relay",
         username = "user", password = "pass")
 
+    @Test fun deleteOnlyRetiresTheExpectedCatalogAndRequiresNoContent() {
+        MockWebServer().use { server ->
+            val api = libraries(server)
+            val saved = dav.copy(revision = 9, fileCount = 12)
+            server.enqueue(MockResponse().setResponseCode(409))
+            assertEquals(409, assertThrows(StatusException::class.java) { api.remove(saved) }.status)
+            server.enqueue(MockResponse().setResponseCode(200))
+            assertThrows(java.io.IOException::class.java) { api.remove(saved) }
+            server.enqueue(MockResponse().setResponseCode(204))
+            api.remove(saved.copy(disconnected = true))
+            assertEquals(3, server.requestCount)
+            repeat(3) {
+                val request = server.takeRequest()
+                assertEquals("DELETE", request.method)
+                assertEquals("/api/external-libraries/${saved.id}?revision=9", request.path)
+                assertNull(request.getHeader("X-DF-Target"))
+                assertEquals(0L, request.bodySize)
+            }
+        }
+    }
+
+    @Test fun disconnectIsRevisionGuardedAndCannotFallBackToDeletingTheCatalog() {
+        MockWebServer().use { server ->
+            val api = libraries(server)
+            val old = dav.copy(revision = 9, fileCount = 12)
+            server.enqueue(MockResponse().setResponseCode(405))
+            assertEquals(405, assertThrows(StatusException::class.java) { api.setDisconnected(old, true) }.status)
+            val request = server.takeRequest()
+            assertEquals("PATCH", request.method)
+            assertEquals("/api/external-libraries/${old.id}", request.path)
+            assertNull(request.getHeader("X-DF-Target"))
+            val body = JSONObject(request.body.readUtf8())
+            assertEquals(setOf("expected_revision", "disconnected"), body.keys().asSequence().toSet())
+            assertEquals(9L, body.getLong("expected_revision"))
+            assertTrue(body.getBoolean("disconnected"))
+            assertEquals(1, server.requestCount)
+            for (bad in listOf(
+                """{"revision":9,"disconnected":true}""", """{"revision":10,"disconnected":false}""",
+                """{"revision":10.5,"disconnected":true}""", """{"revision":"10","disconnected":true}""",
+                """{"revision":10,"disconnected":"true"}""", """{"revision":10}""",
+            )) {
+                server.enqueue(MockResponse().setBody(bad))
+                assertThrows(java.io.IOException::class.java) { api.setDisconnected(old, true) }
+            }
+        }
+    }
+
     private class ProbeRelay : Dispatcher() {
         @Volatile var bytes = ByteArray(0)
         var alterRead = false
@@ -269,7 +316,6 @@ class ExternalLibrariesTest {
             assertEquals(16, uploaded.values.single().size)
             assertThrows(StatusException::class.java) { external.save(empty.copy(name = "Stale")) }
             val (library, files) = external.snapshot().entries.single()
-            assertThrows(IllegalArgumentException::class.java) { external.remove(library) }
             assertThrows(IllegalArgumentException::class.java) { external.save(library.copy(endpoint = "https://dav.example/new")) }
             val file = files.single()
             val catalogBytes = WireCrypto.unb64(row!!.getString("ciphertext")).size

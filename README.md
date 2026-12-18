@@ -50,6 +50,16 @@ on the web and **Home** on Android. The mount follows the local folder when
 you move or rename it. If you delete its parent, the library returns to the
 root with its contents intact.
 
+Use **Disconnect** to hide a library from the file browser and destination
+pickers on all devices. Its settings, encrypted index and keys stay in the
+account. Choose **Connect** in the same list to restore the mount and
+resume backups. Both actions work even when the provider is offline.
+
+**Delete** permanently removes the saved connection, file index and keys
+after confirmation, even if the library contains files or folders. The
+encrypted objects remain on WebDAV or S3. Adding the same endpoint again
+cannot restore the lost keys.
+
 Use **Move** in the web app or Android to move files and folders between
 local storage and a mount, or between two mounts. The client streams the
 selection through the device, encrypts it using the destination settings,
@@ -64,7 +74,7 @@ you can also edit the connection settings.
 
 On Android, choose a mount or any of its folders as the destination in
 **Sync** for one-way automatic backups from the device. If the destination
-disappears, select a new one. No uploads are redirected to local storage.
+is deleted, select a new one. No uploads are redirected to local storage.
 Update the server and clients together. Older clients cannot open the v5 index.
 
 | Transfer mode | File data path | Setup |

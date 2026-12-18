@@ -22,6 +22,19 @@ afterEach(() => {
 });
 
 describe("external object transports", () => {
+  it("never contacts a disconnected provider through direct or relay transport", async () => {
+    const local = vi.fn();
+    vi.stubGlobal("fetch", local);
+    for (const library of [dav, signed]) {
+      const offline = { ...library, disconnected: true };
+      await expect(putChunk(offline, fileId, 0, new Uint8Array(16))).rejects.toThrow("disconnected");
+      await expect(getChunk(offline, fileId, 0, 16)).rejects.toThrow("disconnected");
+      await expect(deleteChunk(offline, fileId, 0)).rejects.toThrow("disconnected");
+    }
+    expect(directFetch).not.toHaveBeenCalled();
+    expect(local).not.toHaveBeenCalled();
+  });
+
   it("creates a generated DAV bucket through the authenticated relay", async () => {
     setAuthToken("dragonfox-session");
     const local = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));

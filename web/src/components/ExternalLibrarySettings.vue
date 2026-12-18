@@ -7,10 +7,11 @@ import { useConfirm } from "@/composables/useConfirm";
 import { useToast } from "@/composables/useToast";
 import { useExternalLibraries } from "@/composables/useExternalLibraries";
 import { useFoldersStore } from "@/stores/folders";
-import { removeLibrary, type ExternalConfig, type ExternalLibrary } from "@/external/catalog";
+import { removeLibrary, setDisconnected, type ExternalConfig, type ExternalLibrary } from "@/external/catalog";
 import { testConnection, validateConfig, validateConnection } from "@/external/transport";
 import { defaultPolicy, hasValidSizes, isRangeTooNarrow } from "@/storage/decoration";
 import DecorationControls from "./DecorationControls.vue";
+import DfBadge from "@/components/ui/DfBadge.vue";
 import DfButton from "@/components/ui/DfButton.vue";
 import DfCard from "@/components/ui/DfCard.vue";
 import DfModal from "@/components/ui/DfModal.vue";
@@ -20,17 +21,20 @@ const confirm = useConfirm();
 const toast = useToast();
 const local = useFoldersStore();
 onMounted(() => local.loadTree());
-const { libraries, loading, loadError, unreadable, refresh, save, explain } = useExternalLibraries();
+const { libraries, loading, loadError, unreadable, refresh, save, explain, notify } = useExternalLibraries();
 const initial = shallowRef<ExternalLibrary>();
 const form = ref<ExternalConfig>();
 const decoration = ref(defaultPolicy());
 const valid = computed(() => hasValidSizes(decoration.value) && !isRangeTooNarrow(decoration.value));
 const error = ref("");
-const action = ref<"testing" | "saving" | "removing">();
-const busy = computed(() => !!action.value);
+const action = ref<"testing" | "saving">();
+type LibraryAction = "disconnect" | "connect" | "delete";
+const pending = ref<{ id: string; operation: LibraryAction }>();
+const busy = computed(() => !!action.value || !!pending.value);
 const tested = ref(false);
 let controller: AbortController | undefined;
-onScopeDispose(() => controller?.abort());
+let active = true;
+onScopeDispose(() => { active = false; controller?.abort(); });
 
 function hasEntries(library?: ExternalLibrary) {
   return Boolean(library?.files.length || library?.folders?.length);
@@ -154,19 +158,37 @@ async function submit(saveAfterTest: boolean) {
   }
 }
 
-async function disconnect(library: ExternalLibrary) {
-  if (busy.value || hasEntries(library)) return;
-  if (!await confirm.confirm({ message: t("external.removeConfirm", { name: library.config.name }),
-      danger: true, confirmText: t("external.remove") })) return;
-  action.value = "removing";
+async function manage(library: ExternalLibrary, operation: LibraryAction) {
+  if (busy.value) return;
+  const sameSession = trackSession();
+  const name = library.config.name;
+  if (operation === "delete") {
+    if (!await confirm.confirm({
+      title: t("external.deleteTitle", { name }), message: t("external.deleteConfirm"),
+      danger: true, confirmText: t("external.deleteIndex"),
+    })) return;
+  } else if (operation === "disconnect") {
+    if (!await confirm.confirm({
+      message: t("external.disconnectConfirm", { name }), confirmText: t("external.disconnect"),
+    })) return;
+  }
+  if (!active || !sameSession()) return;
+  pending.value = { id: library.id, operation };
   try {
-    await removeLibrary(library);
-    toast.success(t("toast.deleted"));
+    if (operation === "delete") await removeLibrary(library);
+    else await setDisconnected(library, operation === "disconnect");
+    if (!active || !sameSession()) return;
+    toast.success(t(operation === "delete" ? "external.deleted" :
+      operation === "disconnect" ? "external.disconnected" : "external.reconnected"));
   } catch (e) {
-    toast.error(explain(e));
+    if (active && sameSession()) toast.error(explain(e));
   } finally {
-    await refresh();
-    action.value = undefined;
+    // A lost acknowledgement can still mean the server committed.
+    if (active && sameSession()) {
+      notify();
+      await refresh();
+    }
+    pending.value = undefined;
   }
 }
 </script>
@@ -191,14 +213,28 @@ async function disconnect(library: ExternalLibrary) {
       <ul class="divide-y divide-border">
         <li v-for="library in libraries" :key="library.id" class="flex flex-wrap items-center gap-2 py-3">
           <div class="min-w-40 flex-1">
-            <RouterLink :to="{ name: 'drive', query: { mount: library.id } }" class="break-words font-medium text-brand hover:underline">{{ library.config.name }}</RouterLink>
-            <p v-if="!local.loading && !local.error" class="break-words text-xs text-fg-muted">
+            <div v-if="library.disconnected" class="flex flex-wrap items-center gap-2">
+              <span class="min-w-0 break-words font-medium text-fg">{{ library.config.name }}</span>
+              <DfBadge>{{ t("external.disconnected") }}</DfBadge>
+            </div>
+            <RouterLink v-else :to="{ name: 'drive', query: { mount: library.id } }" class="break-words font-medium text-brand hover:underline">{{ library.config.name }}</RouterLink>
+            <p v-if="!library.disconnected && !local.loading && !local.error" class="break-words text-xs text-fg-muted">
               {{ mountPaths.get(library.config.mountParentId ?? '') ?? t("drive.myFiles") }} / {{ library.config.name }}
             </p>
             <p class="text-xs text-fg-muted">{{ library.config.protocol === "s3" ? "S3" : "WebDAV" }} · {{ t("external." + library.config.mode) }}</p>
           </div>
-          <DfButton size="sm" variant="ghost" :disabled="busy" @click="edit(library)">{{ t("drive.edit") }}</DfButton>
-          <DfButton size="sm" variant="subtle" :disabled="busy || hasEntries(library)" :title="hasEntries(library) ? t('external.targetLocked') : undefined" @click="disconnect(library)">{{ t("external.remove") }}</DfButton>
+          <div class="ms-auto flex items-center gap-2">
+            <DfButton v-if="!library.disconnected" size="sm" variant="ghost" :disabled="busy" @click="edit(library)">{{ t("drive.edit") }}</DfButton>
+            <DfButton size="sm" variant="ghost" :disabled="busy"
+              :loading="pending?.id === library.id && pending.operation !== 'delete'"
+              @click="manage(library, library.disconnected ? 'connect' : 'disconnect')">
+              {{ t(library.disconnected ? "external.connect" : "external.disconnect") }}
+            </DfButton>
+            <DfButton size="sm" variant="subtle" :disabled="busy"
+              :loading="pending?.id === library.id && pending.operation === 'delete'" @click="manage(library, 'delete')">
+              <span class="text-danger">{{ t("common.delete") }}</span>
+            </DfButton>
+          </div>
         </li>
       </ul>
     </template>

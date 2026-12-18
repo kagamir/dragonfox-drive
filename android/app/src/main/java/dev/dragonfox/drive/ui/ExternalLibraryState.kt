@@ -30,7 +30,9 @@ internal fun ExternalLibrary.sameConnection(other: ExternalLibrary?): Boolean {
 
 /** Kept in the signed-in account's ViewModel so rotations cannot repeat a save. */
 internal class ExternalLibraryState(
-    private val app: Context, private val scope: CoroutineScope, private val client: DriveClient, private val expired: () -> Unit,
+    private val app: Context, private val scope: CoroutineScope, private val client: DriveClient,
+    private val connectionChanged: suspend (ExternalLibrary) -> Unit,
+    private val expired: () -> Unit,
 ) {
     private val api = ExternalLibraries(client)
     var libraries by mutableStateOf(emptyList<ExternalLibrary>())
@@ -52,6 +54,7 @@ internal class ExternalLibraryState(
         private set
 
     fun edit(config: ExternalLibrary = ExternalLibrary(name = "", endpoint = "", protocol = "webdav", mode = "direct")) {
+        if (config.disconnected) return
         error = null
         conflictingEdit = false
         tested = null
@@ -96,7 +99,7 @@ internal class ExternalLibraryState(
     private suspend fun reload() {
         var skipped = false
         val (available, folders) = withContext(Dispatchers.IO) {
-            api.snapshot { skipped = true }.keys.toList() to client.listFolders()
+            api.snapshot(includeDisconnected = true) { skipped = true }.keys.toList() to client.listFolders()
         }
         libraries = available
         localFolders = folders
@@ -111,7 +114,7 @@ internal class ExternalLibraryState(
         reload()
         tested = null
         testFailed = false
-        draft = libraries.firstOrNull { it.id == id }
+        draft = libraries.firstOrNull { it.id == id && !it.disconnected }
         conflictingEdit = false
     }
 
@@ -152,8 +155,40 @@ internal class ExternalLibraryState(
         reload()
     }
 
-    fun remove(library: ExternalLibrary) = run {
-        withContext(Dispatchers.IO) { api.remove(library) }
+    // Another device may have disconnected or deleted this mount. Reconcile
+    // Home and active transfers too, without retrying a destructive request.
+    private suspend fun reloadAfterConflict(library: ExternalLibrary): ExternalLibrary? {
         reload()
+        val latest = libraries.find { it.id == library.id }
+        if (latest == null || latest.disconnected != library.disconnected) {
+            connectionChanged(latest ?: library.copy(disconnected = true))
+        }
+        return latest
+    }
+
+    fun setDisconnected(library: ExternalLibrary, disconnected: Boolean) = run {
+        val updated = try {
+            withContext(Dispatchers.IO) { api.setDisconnected(library, disconnected) }
+        } catch (e: StatusException) {
+            if (e.status == 405) {
+                error = app.getString(R.string.ext_connection_upgrade)
+                return@run
+            }
+            if (e.status == 409 && reloadAfterConflict(library)?.disconnected == disconnected) return@run
+            throw e
+        }
+        libraries = libraries.map { if (it.id == updated.id) updated else it }
+        connectionChanged(updated)
+    }
+
+    fun remove(library: ExternalLibrary) = run {
+        try {
+            withContext(Dispatchers.IO) { api.remove(library) }
+        } catch (e: StatusException) {
+            if (e.status == 409) reloadAfterConflict(library)
+            throw e
+        }
+        libraries = libraries.filterNot { it.id == library.id }
+        connectionChanged(library.copy(disconnected = true))
     }
 }

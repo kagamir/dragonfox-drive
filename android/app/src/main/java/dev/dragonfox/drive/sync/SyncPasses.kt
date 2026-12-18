@@ -1,5 +1,6 @@
 package dev.dragonfox.drive.sync
 
+import dev.dragonfox.drive.mounts.mountPath
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -24,6 +25,10 @@ internal class SyncPasses(
 
     fun cancelUnless(config: SyncConfig?) {
         current?.takeIf { it.config != config }?.task?.cancel()
+    }
+
+    fun cancelMount(libraryId: String) {
+        current?.takeIf { it.config.remoteFolderId.mountPath()?.libraryId == libraryId }?.task?.cancel()
     }
 
     suspend fun run(config: SyncConfig, foreground: Boolean, eligible: () -> Boolean): Boolean {

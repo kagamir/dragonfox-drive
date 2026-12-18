@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.system.Os
+import dev.dragonfox.drive.mounts.mountPath
 import dev.dragonfox.drive.protocol.DriveClient
 import dev.dragonfox.drive.protocol.ExternalStorageException
 import dev.dragonfox.drive.protocol.StatusException
@@ -127,6 +128,16 @@ class SyncEngine(
     fun setVisible(value: Boolean) { visible.value = value }
     fun rescan() { wake.trySend(Unit) }
 
+    // Retain the selected ID so reconnecting, including from another device,
+    // resumes the original backup and never redirects it to local storage.
+    internal fun mountChanged(libraryId: String, disconnected: Boolean) {
+        if (disconnected) passes.cancelMount(libraryId)
+        else if (config.value.remoteFolderId.mountPath()?.libraryId == libraryId) rescan()
+    }
+
+    private fun abortPass(e: Exception) = (e is StatusException && e.status == 401) ||
+        (e is ExternalStorageException && e.code == "library_missing")
+
     private fun message(e: Exception): String =
         if (e is ExternalStorageException) app.storageMessage(e) else e.message ?: e.javaClass.simpleName
 
@@ -162,7 +173,7 @@ class SyncEngine(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (e is StatusException && e.status == 401) throw e
+                if (abortPass(e)) throw e
                 report("${file.name}：${message(e)}")
             }
         }
@@ -186,7 +197,7 @@ class SyncEngine(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (e is StatusException && e.status == 401) throw e
+            if (abortPass(e)) throw e
             report("${file.name}：${message(e)}")
         } finally {
             state.update { status -> status.copy(tasks = status.tasks.filterNot { it.path == file.path }) }

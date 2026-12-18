@@ -19,12 +19,15 @@ use crate::state::AppState;
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 // GET returns a complete snapshot for the account. Bound both dimensions.
 const MAX_ACCOUNT_ENCODED_BYTES: i64 = 32 * 1024 * 1024;
-const MAX_ACTIVE_LIBRARIES: i64 = 256;
+const MAX_SAVED_LIBRARIES: i64 = 256;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/external-libraries", get(list))
-        .route("/api/external-libraries/:id", put(save).delete(remove))
+        .route(
+            "/api/external-libraries/:id",
+            put(save).patch(set_connection).delete(remove),
+        )
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
             header::HeaderValue::from_static("private, no-store"),
@@ -37,6 +40,26 @@ struct Catalog {
     revision: i64,
     nonce: String,
     ciphertext: String,
+    disconnected: bool,
+}
+
+#[derive(Deserialize)]
+struct ListOptions {
+    #[serde(default)]
+    include_disconnected: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetConnection {
+    expected_revision: i64,
+    disconnected: bool,
+}
+
+#[derive(Serialize)]
+struct Connection {
+    revision: i64,
+    disconnected: bool,
 }
 
 #[derive(Deserialize)]
@@ -89,7 +112,7 @@ impl ExternalDestination {
         }
         let current: Option<i64> = sqlx::query_scalar(
             "SELECT revision FROM external_libraries \
-             WHERE user_id = ? AND id = ? AND ciphertext IS NOT NULL",
+             WHERE user_id = ? AND id = ? AND ciphertext IS NOT NULL AND disconnected = 0",
         )
         .bind(owner)
         .bind(&self.library_id)
@@ -150,15 +173,53 @@ fn conflict() -> ApiError {
     ApiError::Conflict("external library changed; reload its catalog".into())
 }
 
-async fn list(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Vec<Catalog>>> {
+async fn list(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(options): Query<ListOptions>,
+) -> ApiResult<Json<Vec<Catalog>>> {
     let rows = sqlx::query_as(
-        "SELECT id, revision, nonce, ciphertext FROM external_libraries \
-         WHERE user_id = ? AND ciphertext IS NOT NULL ORDER BY id",
+        "SELECT id, revision, nonce, ciphertext, disconnected FROM external_libraries \
+         WHERE user_id = ? AND ciphertext IS NOT NULL AND (disconnected = 0 OR ?) ORDER BY id",
     )
     .bind(&user.user_id)
+    .bind(options.include_disconnected)
     .fetch_all(&state.db)
     .await?;
     Ok(Json(rows))
+}
+
+// Both transitions invalidate prior listings, even across a fast disconnect
+// and reconnect. Keep the catalog byte-for-byte, including any pending deletes.
+async fn set_connection(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(change): Json<SetConnection>,
+) -> ApiResult<Json<Connection>> {
+    validate_id(&id)?;
+    if !(1..i64::MAX).contains(&change.expected_revision) {
+        return Err(ApiError::BadRequest("invalid expected_revision".into()));
+    }
+    let result = sqlx::query(
+        "UPDATE external_libraries SET disconnected = ?, revision = revision + 1 \
+         WHERE user_id = ? AND id = ? AND revision = ? AND ciphertext IS NOT NULL \
+         AND disconnected <> ?",
+    )
+    .bind(change.disconnected)
+    .bind(&user.user_id)
+    .bind(id)
+    .bind(change.expected_revision)
+    .bind(change.disconnected)
+    .execute(&state.db)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Err(conflict());
+    }
+    Ok(Json(Connection {
+        revision: change.expected_revision + 1,
+        disconnected: change.disconnected,
+    }))
 }
 
 async fn save(
@@ -216,7 +277,8 @@ async fn save(
     } else {
         sqlx::query(
             "UPDATE external_libraries SET revision = ?, nonce = ?, ciphertext = ? \
-             WHERE user_id = ? AND id = ? AND revision = ? AND ciphertext IS NOT NULL",
+             WHERE user_id = ? AND id = ? AND revision = ? AND ciphertext IS NOT NULL \
+             AND disconnected = 0",
         )
         .bind(revision)
         .bind(&catalog.nonce)
@@ -238,7 +300,7 @@ async fn save(
     .bind(&user.user_id)
     .fetch_one(&mut *tx)
     .await?;
-    if count > MAX_ACTIVE_LIBRARIES || bytes > MAX_ACCOUNT_ENCODED_BYTES {
+    if count > MAX_SAVED_LIBRARIES || bytes > MAX_ACCOUNT_ENCODED_BYTES {
         return Err(ApiError::PayloadTooLarge);
     }
     tx.commit().await?;
@@ -255,8 +317,10 @@ async fn remove(
     if expected.revision < 1 {
         return Err(ApiError::BadRequest("expected a positive revision".into()));
     }
+    // Explicit deletion retires either state. A revision obtained before a
+    // disconnect or reconnect cannot authorize removal of the current index.
     let changed = sqlx::query(
-        "UPDATE external_libraries SET nonce = NULL, ciphertext = NULL \
+        "UPDATE external_libraries SET nonce = NULL, ciphertext = NULL, disconnected = 0 \
          WHERE user_id = ? AND id = ? AND revision = ? AND ciphertext IS NOT NULL",
     )
     .bind(&user.user_id)
@@ -338,15 +402,193 @@ mod tests {
         .await
     }
 
+    async fn catalogs(state: &AppState, owner: &str, include_disconnected: bool) -> Vec<Catalog> {
+        list(
+            State(state.clone()),
+            user(owner),
+            Query(ListOptions {
+                include_disconnected,
+            }),
+        )
+        .await
+        .unwrap()
+        .0
+    }
+
+    async fn toggle(
+        state: &AppState,
+        owner: &str,
+        expected_revision: i64,
+        disconnected: bool,
+    ) -> ApiResult<Connection> {
+        set_connection(
+            State(state.clone()),
+            user(owner),
+            Path(ID.to_owned()),
+            Json(SetConnection {
+                expected_revision,
+                disconnected,
+            }),
+        )
+        .await
+        .map(|result| result.0)
+    }
+
+    #[tokio::test]
+    async fn disconnect_round_trip_preserves_catalog_and_isolates_accounts() {
+        let (state, _dir) = state().await;
+        write(&state, "alice", 0, 11).await.unwrap();
+        assert!(matches!(
+            toggle(&state, "bob", 1, true).await,
+            Err(ApiError::Conflict(_))
+        ));
+        write(&state, "bob", 0, 22).await.unwrap();
+
+        let off = toggle(&state, "alice", 1, true).await.unwrap();
+        assert!(off.disconnected);
+        assert_eq!(off.revision, 2);
+        assert!(catalogs(&state, "alice", false).await.is_empty());
+        let settings = catalogs(&state, "alice", true).await;
+        assert_eq!(settings.len(), 1);
+        assert!(settings[0].disconnected);
+        assert_eq!(settings[0].revision, 2);
+        assert_eq!(settings[0].ciphertext, payload(0, 11).ciphertext);
+        assert_eq!(catalogs(&state, "bob", false).await[0].revision, 1);
+
+        // A disconnected catalog cannot be overwritten or used as a move target.
+        for rev in [1, 2] {
+            assert!(matches!(
+                write(&state, "alice", rev, 33).await,
+                Err(ApiError::Conflict(_))
+            ));
+        }
+        let destination = ExternalDestination {
+            library_id: ID.into(),
+            revision: 2,
+        };
+        let mut db = state.db.acquire().await.unwrap();
+        assert!(matches!(
+            destination.verify(&mut db, "alice").await,
+            Err(ApiError::Conflict(_))
+        ));
+        drop(db);
+
+        assert!(matches!(
+            toggle(&state, "alice", 1, false).await,
+            Err(ApiError::Conflict(_))
+        ));
+        assert!(matches!(
+            toggle(&state, "alice", 2, true).await,
+            Err(ApiError::Conflict(_))
+        ));
+        let on = toggle(&state, "alice", 2, false).await.unwrap();
+        assert!(!on.disconnected);
+        assert_eq!(on.revision, 3);
+        let restored = catalogs(&state, "alice", false).await;
+        assert_eq!(restored.len(), 1);
+        assert!(!restored[0].disconnected);
+        assert_eq!(restored[0].id, ID);
+        assert_eq!(restored[0].nonce, payload(0, 11).nonce);
+        assert_eq!(restored[0].ciphertext, payload(0, 11).ciphertext);
+        assert_eq!(write(&state, "alice", 3, 44).await.unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_disconnected_catalog_requires_its_current_revision_and_retires_the_id() {
+        let (state, _dir) = state().await;
+        write(&state, "alice", 0, 11).await.unwrap();
+        toggle(&state, "alice", 1, true).await.unwrap();
+        for (owner, revision) in [("alice", 1), ("bob", 2)] {
+            assert!(matches!(
+                delete(&state, owner, revision).await,
+                Err(ApiError::Conflict(_))
+            ));
+        }
+        assert_eq!(
+            catalogs(&state, "alice", true).await[0].ciphertext,
+            payload(0, 11).ciphertext
+        );
+        assert_eq!(
+            delete(&state, "alice", 2).await.unwrap(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(catalogs(&state, "alice", true).await.is_empty());
+        let cleared: bool = sqlx::query_scalar(
+            "SELECT nonce IS NULL AND ciphertext IS NULL FROM external_libraries \
+             WHERE user_id = 'alice' AND id = ?",
+        )
+        .bind(ID)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert!(cleared);
+        assert!(matches!(
+            toggle(&state, "alice", 2, false).await,
+            Err(ApiError::Conflict(_))
+        ));
+        assert!(matches!(
+            write(&state, "alice", 0, 22).await,
+            Err(ApiError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn connection_changes_require_live_revision_and_cannot_race_catalog_edits() {
+        let (state, _dir) = state().await;
+        write(&state, "alice", 0, 1).await.unwrap();
+        for rev in [-1, 0, i64::MAX] {
+            assert!(matches!(
+                toggle(&state, "alice", rev, true).await,
+                Err(ApiError::BadRequest(_))
+            ));
+        }
+        let updates = tokio::join!(
+            toggle(&state, "alice", 1, true),
+            write(&state, "alice", 1, 2)
+        );
+        assert!(matches!(
+            updates,
+            (
+                Ok(Connection {
+                    revision: 2,
+                    disconnected: true
+                }),
+                Err(ApiError::Conflict(_))
+            ) | (Err(ApiError::Conflict(_)), Ok(2))
+        ));
+        write(&state, "bob", 0, 3).await.unwrap();
+        delete(&state, "bob", 1).await.unwrap();
+        assert!(matches!(
+            toggle(&state, "bob", 1, true).await,
+            Err(ApiError::Conflict(_))
+        ));
+        assert!(catalogs(&state, "bob", true).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn disconnected_catalogs_still_count_toward_the_account_limit() {
+        let (state, _dir) = state().await;
+        sqlx::query(
+            "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n < ?) \
+             INSERT INTO external_libraries (user_id, id, revision, nonce, ciphertext, disconnected) \
+             SELECT 'alice', n, 2, 'nonce', 'catalog', 1 FROM ids",
+        )
+        .bind(MAX_SAVED_LIBRARIES)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        assert!(matches!(
+            write(&state, "alice", 0, 1).await,
+            Err(ApiError::PayloadTooLarge)
+        ));
+        assert!(catalogs(&state, "alice", false).await.is_empty());
+    }
+
     #[tokio::test]
     async fn accounts_can_use_the_same_id_without_sharing_data() {
         let (state, _dir) = state().await;
         assert_eq!(write(&state, "alice", 0, 11).await.unwrap(), 1);
-        assert!(list(State(state.clone()), user("bob"))
-            .await
-            .unwrap()
-            .0
-            .is_empty());
+        assert!(catalogs(&state, "bob", false).await.is_empty());
         assert!(matches!(
             write(&state, "bob", 1, 12).await,
             Err(ApiError::Conflict(_))
@@ -360,7 +602,7 @@ mod tests {
             delete(&state, "bob", 1).await.unwrap(),
             StatusCode::NO_CONTENT
         );
-        let catalogs = list(State(state.clone()), user("alice")).await.unwrap().0;
+        let catalogs = catalogs(&state, "alice", false).await;
         assert_eq!(catalogs.len(), 1);
         assert_eq!(catalogs[0].revision, 1);
         assert_eq!(catalogs[0].ciphertext, payload(0, 11).ciphertext);
@@ -389,11 +631,7 @@ mod tests {
                 Err(ApiError::Conflict(_))
             ));
         }
-        assert!(list(State(state.clone()), user("alice"))
-            .await
-            .unwrap()
-            .0
-            .is_empty());
+        assert!(catalogs(&state, "alice", false).await.is_empty());
     }
 
     #[test]

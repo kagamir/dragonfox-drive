@@ -46,7 +46,7 @@ internal class DriveHttp(address: String) {
     fun request(
         method: String, path: String, token: String? = null, body: ByteArray? = null,
         binary: Boolean = false, expectedBytes: Int? = null, checkRead: (() -> Unit)? = null,
-        relayHeaders: Map<String, String> = emptyMap(), onSent: ((Int) -> Unit)? = null
+        relayHeaders: Map<String, String> = emptyMap(), expectedStatus: Int? = null, onSent: ((Int) -> Unit)? = null
     ): ByteArray {
         val request = Request.Builder().url(base + path).header("User-Agent", userAgent)
         if (token != null) request.header("Authorization", "Bearer $token")
@@ -86,6 +86,7 @@ internal class DriveHttp(address: String) {
                 val detail = if (relayHeaders.isEmpty()) json?.optString("error") else null
                 throw StatusException(response.code, "HTTP " + response.code + if (detail.isNullOrBlank()) "" else " · " + detail)
             }
+            if (expectedStatus != null && response.code != expectedStatus) throw IOException("Unexpected HTTP status ${response.code}")
             fun invalidLength(message: String): Nothing {
                 if (relayHeaders.isNotEmpty()) throw ExternalStorageException(method, "invalid_data")
                 throw IOException(message)

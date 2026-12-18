@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import dev.dragonfox.drive.R
+import dev.dragonfox.drive.mounts.mountPath
 import dev.dragonfox.drive.protocol.CloudFile
 import dev.dragonfox.drive.protocol.CloudFolder
 import dev.dragonfox.drive.protocol.DriveClient
@@ -83,6 +84,14 @@ class ManualTransfers(
     fun uploadFolder(parentId: String?, tree: Uri) = start(TransferRequest.Upload(parentId, emptyList(), tree))
     fun download(file: CloudFile, output: Uri) = start(TransferRequest.Download(file, output))
     fun cancel() { job?.cancel() }
+    internal fun cancelMount(libraryId: String) {
+        val id = when (val task = request) {
+            is TransferRequest.Upload -> task.parentId
+            is TransferRequest.Download -> task.file.id
+            null -> return
+        }
+        if (id.mountPath()?.libraryId == libraryId) cancel()
+    }
     fun retry() { (request as? TransferRequest.Upload)?.let(::start) }
     fun dismiss() {
         if (active.value.phase != TransferPhase.RUNNING) {
