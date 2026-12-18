@@ -41,13 +41,15 @@ data class CloudFile(
     val sha256: String? = null, val revision: String = "", val mime: String = "", val createdAt: String? = null,
     val capturedAt: String? = null
 ) {
-    val isImage: Boolean get() {
-        val type = mime.substringBefore(';').trim().lowercase()
-        if (type.isNotEmpty() && type != "application/octet-stream" && type != "binary/octet-stream") {
-            return type.startsWith("image/")
-        }
-        return name.substringAfterLast('.', "").lowercase() in imageExtensions
+    val isImage: Boolean get() = isImageFile(name, mime)
+}
+
+internal fun isImageFile(name: String, mime: String): Boolean {
+    val type = mime.substringBefore(';').trim().lowercase()
+    if (type.isNotEmpty() && type != "application/octet-stream" && type != "binary/octet-stream") {
+        return type.startsWith("image/")
     }
+    return name.substringAfterLast('.', "").lowercase() in imageExtensions
 }
 
 private val imageExtensions = setOf("apng", "avif", "bmp", "gif", "heic", "heif", "ico", "jfif", "jpeg",

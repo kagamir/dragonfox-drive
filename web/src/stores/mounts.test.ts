@@ -4,6 +4,7 @@ import { useAuthStore } from "./auth";
 import { useFoldersStore } from "./folders";
 import { useFilesStore } from "./files";
 import { useMountsStore } from "./mounts";
+import { moveAcrossLibraries } from "./crossMove";
 import { mountId } from "@/util/mountId";
 import { menuFor, type MenuHandlers } from "@/components/fileMenu";
 import { i18n } from "@/locales";
@@ -17,14 +18,21 @@ import { toBase64 } from "@/crypto/file";
 vi.mock("@/workers/crypto", () => ({
   ensureCryptoReady: vi.fn(), cryptoApi: { decryptChunk: async () => new TextEncoder().encode("text") },
 }));
-vi.mock("@/api/files", () => ({ filesApi: { remove: vi.fn(), list: async () => ({ files: [] }), getChunk: vi.fn() } }));
-vi.mock("@/api/folders", () => ({ foldersApi: { remove: vi.fn(), create: vi.fn(), patch: vi.fn() } }));
+vi.mock("@/api/files", () => ({ filesApi: { remove: vi.fn(), list: async () => ({ files: [], snapshot: "5" }),
+  deleteSelection: vi.fn(), getChunk: vi.fn() } }));
+vi.mock("@/api/folders", () => ({ foldersApi: { remove: vi.fn(), create: vi.fn(), patch: vi.fn(), list: vi.fn() } }));
 vi.mock("@/external/catalog", async original => ({
   ...await original<typeof import("@/external/catalog")>(), listLibraries: vi.fn(), saveLibrary: vi.fn(),
 }));
-vi.mock("@/external/files", () => ({
-  deleteFileObjects: vi.fn(), uploadFile: vi.fn(), chunkReader: () => async () => new Uint8Array(20),
-}));
+vi.mock("@/external/files", async original => {
+  const { externalContent } = await original<typeof import("@/external/files")>();
+  return {
+    deleteFileObjects: vi.fn(), uploadFile: vi.fn(),
+    externalContent: (library: ExternalLibrary, file: ExternalFile) => ({
+      ...externalContent(library, file), fetchChunk: async () => new Uint8Array(20),
+    }),
+  };
+});
 
 const local = crypto.randomUUID();
 const folder = { id: "ab".repeat(16), name: "Travel" };
@@ -186,5 +194,125 @@ describe("mounted deletion", () => {
     expect(last().folders).toEqual([]);
     expect(last().files).toEqual([file]);
     expect(vi.mocked(deleteFileObjects).mock.lastCall?.[1].id).toBe(second.id);
+  });
+});
+
+describe("cross-library moves", () => {
+  const dest = { ...library, id: crypto.randomUUID(), revision: 12, files: [] as ExternalFile[], folders: [],
+    config: { ...library.config, name: "Backups", mountParentId: undefined } };
+  const target = mountId(dest.id);
+  const copied = { ...file, id: "ee".repeat(16) };
+  const roots = [{ kind: "folder" as const, id: child }, { kind: "file" as const, id: entry }];
+  const move = (signal = new AbortController().signal) => moveAcrossLibraries(roots, root, target, signal, vi.fn());
+
+  beforeEach(async () => {
+    vi.mocked(listLibraries).mockResolvedValue({ libraries: [library, dest], unreadable: 0 });
+    await useMountsStore().refresh();
+    vi.mocked(uploadFile).mockResolvedValue(copied);
+  });
+
+  it("publishes files and empty folders together, guarding the source marker against the committed target", async () => {
+    await move();
+    expect(save.mock.calls.map(([, row, guard]) => [row.id, row.revision, row.files, guard])).toEqual([
+      [dest.id, 12, [copied], undefined],
+      [library.id, 1, [{ ...file, deleting: true }], { library_id: dest.id, revision: 13 }],
+      [library.id, 2, [], undefined],
+    ]);
+    const created = save.mock.calls[0]![1].folders![0]!;
+    expect(created.name).toBe(folder.name);
+    expect(created.id).not.toBe(folder.id);
+    expect(last().folders).toEqual([]);
+    expect(deleteFileObjects).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(deleteFileObjects).mock.calls[0]![1]).toEqual(file);
+  });
+
+  it("uses the target guard even when moving only empty directories to local storage", async () => {
+    const drive = useFoldersStore();
+    vi.spyOn(drive, "loadTree").mockResolvedValueOnce("6").mockResolvedValue("7");
+    vi.spyOn(drive, "createLocalFolder").mockImplementation(async (name, parentId, context) => {
+      expect(context?.snapshot).toBe("6");
+      drive.folders.push({ name, id: "fresh", parentId, mode: "auto", createdAt: "", folderKey: new Uint8Array(32) });
+      return { id: "fresh", snapshot: "7" };
+    });
+    await moveAcrossLibraries([roots[0]!], root, local, new AbortController().signal, vi.fn());
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0]![2]).toEqual({ folder_snapshot: "7", file_snapshot: "5" });
+    expect(last().folders).toEqual([]);
+    expect(deleteFileObjects).not.toHaveBeenCalled();
+  });
+
+  it("checks the local parent version before inserting a file and preserves the source on conflict", async () => {
+    vi.spyOn(useFoldersStore(), "loadTree").mockResolvedValue("9");
+    const copy = vi.spyOn(useFilesStore(), "copyToLocal").mockRejectedValue(new ApiError("parent deleted", 409));
+    await expect(moveAcrossLibraries([roots[1]!], root, local, new AbortController().signal, vi.fn()))
+      .rejects.toThrow(i18n.global.t("drive.moveChanged"));
+    expect(copy.mock.calls[0]!.slice(1, 3)).toEqual([local, "9"]);
+    expect(save).not.toHaveBeenCalled();
+    expect(deleteFileObjects).not.toHaveBeenCalled();
+  });
+
+  it("keeps the external original if another client publishes a same-name file during the copy", async () => {
+    vi.spyOn(useFoldersStore(), "loadTree").mockResolvedValue("8");
+    const files = useFilesStore();
+    vi.spyOn(files, "refresh").mockResolvedValue("57").mockResolvedValueOnce("55");
+    vi.spyOn(files, "copyToLocal").mockImplementation(async () => {
+      const meta = useMountsStore().listing.files.get(entry)!;
+      for (const id of ["fresh", "concurrent"]) {
+        files.files.push({ ...meta, id });
+        files.fileParents[id] = local;
+        files.displayNames[id] = file.name;
+      }
+      return { id: "fresh", matches: () => true };
+    });
+    await expect(moveAcrossLibraries([roots[1]!], root, local, new AbortController().signal, vi.fn()))
+      .rejects.toThrow(i18n.global.t("drive.moveChanged"));
+    expect(save).not.toHaveBeenCalled();
+    expect(deleteFileObjects).not.toHaveBeenCalled();
+  });
+
+  it("never removes a local tree through ordinary delete and refuses nested mounts", async () => {
+    const drive = useFoldersStore();
+    vi.spyOn(drive, "loadTree").mockResolvedValue("2");
+    const localMove = () => moveAcrossLibraries([{ kind: "folder", id: local }], null, target,
+      new AbortController().signal, vi.fn());
+    await expect(localMove()).rejects.toThrow(i18n.global.t("drive.localMountOnly"));
+    expect(save).not.toHaveBeenCalled();
+    vi.mocked(listLibraries).mockResolvedValue({ libraries: [dest], unreadable: 0 });
+    vi.mocked(filesApi.deleteSelection).mockRejectedValueOnce(new ApiError("stale", 409));
+    await expect(localMove()).rejects.toThrow(i18n.global.t("drive.moveChanged"));
+    expect(filesApi.deleteSelection).toHaveBeenCalledWith({
+      folder_ids: [local], file_ids: [], expected_folder_snapshot: "2", expected_file_snapshot: "5",
+      destination: { library_id: dest.id, revision: 13 },
+    });
+    expect(foldersApi.remove).not.toHaveBeenCalled();
+    expect(filesApi.remove).not.toHaveBeenCalled();
+  });
+
+  it("preflights the entire selection for collisions before writing", async () => {
+    vi.mocked(listLibraries).mockResolvedValue({ libraries: [library, { ...dest, files: [file] }], unreadable: 0 });
+    await expect(move()).rejects.toThrow(file.name);
+    expect(uploadFile).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("rejects stale catalog changes and in-flight cancellation without retiring the source", async () => {
+    vi.mocked(listLibraries).mockResolvedValueOnce({ libraries: [library, { ...dest, revision: 13 }], unreadable: 0 });
+    await expect(move()).rejects.toThrow();
+    expect(uploadFile).not.toHaveBeenCalled();
+    await useMountsStore().refresh();
+    const controller = new AbortController();
+    vi.mocked(uploadFile).mockImplementationOnce(async () => { controller.abort(); return copied; });
+    await expect(move(controller.signal)).rejects.toThrow();
+    expect(save).not.toHaveBeenCalled();
+    expect(deleteFileObjects).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(deleteFileObjects).mock.calls[0]![1].id).toBe(copied.id);
+  });
+
+  it.each([409, 0])("cleans a definite rejection but preserves a possibly committed copy (HTTP %s)", async status => {
+    save.mockRejectedValueOnce(new ApiError("failed", status));
+    await expect(move()).rejects.toThrow();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(deleteFileObjects).toHaveBeenCalledTimes(status === 409 ? 1 : 0);
+    if (status === 409) expect(vi.mocked(deleteFileObjects).mock.calls[0]![1].id).toBe(copied.id);
   });
 });

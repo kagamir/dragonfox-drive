@@ -17,6 +17,8 @@
     <string name="df_confirm_password">Confirm password</string>
     <string name="df_create_account">Create account</string>
     <string name="df_destination">Cloud destination</string>
+    <string name="df_destination_unavailable">The saved destination is unavailable. Check the connection or select another folder.</string>
+    <string name="df_external_destination">%1$s · External library</string>
     <string name="df_directory_hint">Your folder structure is preserved in the cloud. Photos and videos mode skips other file types.</string>
     <string name="df_edit">Edit</string>
     <string name="df_empty_folder">No subfolders here.</string>

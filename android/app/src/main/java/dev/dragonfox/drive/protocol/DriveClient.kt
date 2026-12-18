@@ -47,6 +47,13 @@ private fun digestHex(bytes: ByteArray): String = WireCrypto.hex(MessageDigest.g
 
 internal data class FileMaterial(val key: ByteArray, val row: JSONObject, val manifest: JSONObject)
 
+/** Bind the move to the exact rows used to copy or verify files. Unfinished
+ * uploads are invisible in Home and must never be lost in a folder move. */
+internal class LocalMoveInventory(
+    val folders: List<CloudFolder>, val files: List<CloudFile>, val pendingParents: Set<String?>,
+    val folderSnapshot: String, val fileSnapshot: String,
+)
+
 /** All I/O is blocking. Use a single client per signed-in account on worker threads. */
 class DriveClient internal constructor(session: DriveSession, private val clock: SessionClock, private val onSession: (DriveSession) -> Unit) {
     constructor(session: DriveSession, onSession: (DriveSession) -> Unit) : this(session, SessionClock(), onSession)
@@ -311,16 +318,17 @@ class DriveClient internal constructor(session: DriveSession, private val clock:
         }
     }
 
-    fun createFolder(parentId: String?, name: String): CloudFolder = synchronized(folderLock) {
+    fun createFolder(parentId: String?, name: String, type: FolderType = FolderType.AUTO): CloudFolder = synchronized(folderLock) {
         require(name.isNotEmpty())
         val key = WireCrypto.random(32)
         val id = createIn(parentId, "/api/folders") { parentKey ->
             JSONObject().putEncrypted("encrypted_folder_key", WireCrypto.seal(parentKey, key))
                 .putEncrypted("encrypted_name", WireCrypto.seal(key, WireCrypto.pad(name.toByteArray(), 32)))
+                .apply { type.wire?.let { putEncrypted("encrypted_type", WireCrypto.seal(key, it.toByteArray())) } }
         }.getString("id")
         folderInventoryCurrent = false
         folderKeys = folderKeys + (id to key)
-        CloudFolder(id, parentId, name)
+        CloudFolder(id, parentId, name, type)
     }
 
     fun renameFolder(id: String, newName: String) {
@@ -508,6 +516,27 @@ class DriveClient internal constructor(session: DriveSession, private val clock:
         }
     }
 
+    internal fun moveInventory(): LocalMoveInventory = synchronized(folderLock) {
+        val folders = listFolders()
+        val response = json("GET", "/api/files")
+        val rows = response.getJSONArray("files")
+        val pending = rows.objects().filter { it.getString("status") != "ready" }.mapTo(mutableSetOf(), ::parentOf)
+        LocalMoveInventory(folders, decodeFiles(rows), pending,
+            folderSnapshot ?: throw IOException("Server does not support library moves"), response.getString("snapshot"))
+    }
+
+    internal fun deleteMoved(
+        source: LocalMoveInventory, folders: Set<String>, files: Set<String>, destination: ExternalLibrary,
+    ) = synchronized(folderLock) {
+        val body = JSONObject().put("folder_ids", JSONArray(folders)).put("file_ids", JSONArray(files))
+            .put("expected_folder_snapshot", source.folderSnapshot).put("expected_file_snapshot", source.fileSnapshot)
+            .put("destination", destination.moveGuard())
+        json("POST", "/api/files/delete-selection", body)
+        folderKeys = folderKeys - folders
+        folderInventoryCurrent = false
+        files.forEach { sources.remove(it) }
+    }
+
     /** Older browser uploads omit the digest. Download only when sync needs to resolve a name + size collision. */
     fun contentSha256(file: CloudFile, onChunk: () -> Unit): String {
         file.sha256?.let { return it }
@@ -518,6 +547,10 @@ class DriveClient internal constructor(session: DriveSession, private val clock:
 
     /** Stop after an authenticated chunk if the consumer has enough bytes for an embedded thumbnail. */
     fun readFile(file: CloudFile, checkActive: () -> Unit, consume: (ByteArray) -> Boolean) {
+        for (chunk in readChunks(file, checkActive)) if (!consume(chunk)) return
+    }
+
+    internal fun readChunks(file: CloudFile, checkActive: () -> Unit): Sequence<ByteArray> = sequence {
         val source = sources[file.id]?.takeIf { it.revision == file.revision }
             ?: throw IOException("文件已变更，请重新扫描")
         require(file.size >= 0)
@@ -532,7 +565,7 @@ class DriveClient internal constructor(session: DriveSession, private val clock:
             size += plain.size
             check(size <= file.size) { "云端文件长度与清单不一致" }
             checkActive()
-            if (!consume(plain)) return
+            yield(plain)
         }
         check(size == file.size) { "云端文件长度与清单不一致" }
     }
@@ -558,11 +591,11 @@ class DriveClient internal constructor(session: DriveSession, private val clock:
         uploadStream(parentId, name, size, mime, null, open, onProgress)
 
     internal fun uploadStream(parentId: String?, name: String, size: Long, mime: String, createdAt: Instant?,
-        open: () -> InputStream, onProgress: (Long) -> Unit): CloudFile =
-        uploadVerified(parentId, name, size, mime, createdAt ?: Instant.now(), open, onProgress) {}
+        open: () -> InputStream, onProgress: (Long) -> Unit, capturedAt: String? = null): CloudFile =
+        uploadVerified(parentId, name, size, mime, createdAt ?: Instant.now(), open, onProgress, capturedAt) {}
 
     private fun uploadVerified(parentId: String?, name: String, size: Long, mime: String, createdAt: Instant,
-        open: () -> InputStream, onProgress: (Long) -> Unit, verifySource: () -> Unit): CloudFile {
+        open: () -> InputStream, onProgress: (Long) -> Unit, capturedTime: String? = null, verifySource: () -> Unit): CloudFile {
         require(size >= 0 && name.isNotEmpty())
         val count = if (size == 0L) 1L else (size - 1) / CHUNK_SIZE + 1
         require(count <= Int.MAX_VALUE) { "文件超过分块数量限制" }
@@ -584,14 +617,14 @@ class DriveClient internal constructor(session: DriveSession, private val clock:
             rememberUpload(id)
             var done = 0L
             val file = CloudFile(id, parentId, name, size, mime = mime.ifBlank { "application/octet-stream" }, createdAt = createdAt.toString())
-            var capturedAt: String? = null
+            var capturedAt: String? = capturedTime
             val digest = MessageDigest.getInstance("SHA-256")
             DataInputStream(open()).use { input ->
                 repeat(count.toInt()) { index ->
                     onProgress(done)
                     val plain = ByteArray(minOf(CHUNK_SIZE.toLong(), size - done).toInt())
                     input.readFully(plain)
-                    if (index == 0 && file.isImage) capturedAt = photoCaptureTime(plain)
+                    if (index == 0 && file.isImage && capturedAt == null) capturedAt = photoCaptureTime(plain)
                     digest.update(plain)
                     val cipher = WireCrypto.chunk(key, ivBase, index, contentId, plain)
                     var sent = 0

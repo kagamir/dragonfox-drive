@@ -6,7 +6,9 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.system.Os
 import dev.dragonfox.drive.protocol.DriveClient
+import dev.dragonfox.drive.protocol.ExternalStorageException
 import dev.dragonfox.drive.protocol.StatusException
+import dev.dragonfox.drive.transfer.storageMessage
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
@@ -16,6 +18,7 @@ class SyncEngine(
     context: Context,
     private val client: DriveClient,
     accountScope: String,
+    private val onChanged: () -> Unit = {},
     beginForegroundPass: (cancel: () -> Unit) -> AutoCloseable? = { AutoCloseable { } },
 ) : AutoCloseable {
     private val app = context.applicationContext
@@ -39,7 +42,7 @@ class SyncEngine(
         val count = if (caps == null) 0 else uploadLimit(true,
             !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED), caps.linkUpstreamBandwidthKbps)
         capacity.value = count
-        state.update { it.copy(online = count > 0, concurrency = count) }
+        state.update { it.copy(online = count > 0, concurrency = minOf(count, config.value.workerLimit)) }
     }
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
@@ -104,12 +107,13 @@ class SyncEngine(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            report(e.message ?: e.javaClass.simpleName)
+            report(message(e))
             val expired = e is StatusException && e.status == 401
             if (expired) state.update { it.copy(sessionExpired = true) }
             expired
         } finally {
             state.update { it.copy(scanning = false, running = false, tasks = emptyList()) }
+            if (state.value.completed > 0) onChanged()
         }
     }
 
@@ -117,10 +121,14 @@ class SyncEngine(
         val copy = config.normalized()
         storage.save(copy)
         mutableConfig.value = copy
+        state.update { it.copy(concurrency = minOf(capacity.value, copy.workerLimit)) }
     }
 
     fun setVisible(value: Boolean) { visible.value = value }
     fun rescan() { wake.trySend(Unit) }
+
+    private fun message(e: Exception): String =
+        if (e is ExternalStorageException) app.storageMessage(e) else e.message ?: e.javaClass.simpleName
 
     private fun report(message: String) {
         state.update { it.copy(errors = (it.errors + message).takeLast(12)) }
@@ -132,8 +140,7 @@ class SyncEngine(
         val job = currentCoroutineContext()
         val volumes = scanner.volumes()
         val roots = cfg.localFolders.map(::File)
-        val index = CloudIndex(client.listFolders(), client.listFiles())
-        check(index.containsFolder(cfg.remoteFolderId)) { "云端目标目录已被移除，请重新选择" }
+        val target = SyncTarget(client, cfg.remoteFolderId, storage::cachedDigest)
         roots.filterNot { scanner.accessible(it, volumes) }.forEach { report("存储设备不可用：${it.path}") }
         val pending = mutableListOf<Pending>()
         val files = selectedFiles(cfg, volumes.map { it.dir }, { scanner.accessible(it, volumes) }, { job.ensureActive() }) {
@@ -143,44 +150,33 @@ class SyncEngine(
             val mime = scanner.mime(file)
             if (!cfg.mode.accepts(mime)) continue
             val path = remotePath(file.parentFile ?: continue, volumes) ?: continue
-            val matches = index.candidates(cfg.remoteFolderId, path, file.name, file.length())
             try {
-                if (matches.isNotEmpty()) {
+                val matched = target.matches(file, path, { job.ensureActive() }) {
                     val stat = Os.stat(file.path)
                     val revision = listOf(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtim.tv_sec,
                         stat.st_mtim.tv_nsec, stat.st_ctim.tv_sec, stat.st_ctim.tv_nsec).joinToString(":")
-                    val local = storage.cachedDigest("local:${file.path}", revision) { digest(file) { job.ensureActive() } }
-                    if (matches.any { remote ->
-                        val hash = remote.sha256 ?: storage.cachedDigest("remote:${remote.id}", remote.revision) {
-                            client.contentSha256(remote) { job.ensureActive() }
-                        }
-                        local.equals(hash, ignoreCase = true)
-                    }) continue
+                    storage.cachedDigest("local:${file.path}", revision) { digest(file) { job.ensureActive() } }
                 }
+                if (matched) continue
                 pending += Pending(file, path, mime)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (e is StatusException && e.status == 401) throw e
-                report("${file.name}：${e.message}")
+                report("${file.name}：${message(e)}")
             }
         }
         state.update { it.copy(scanning = false, total = pending.size) }
-        uploadWithCapacity(pending, capacity) { upload(cfg, index, it) }
+        uploadWithCapacity(pending, capacity, cfg.workerLimit) { upload(target, it) }
     }
 
-    private suspend fun upload(cfg: SyncConfig, index: CloudIndex, item: Pending) {
+    private suspend fun upload(target: SyncTarget, item: Pending) {
         val job = currentCoroutineContext()
         val file = item.file
         val task = UploadTask(file.path, 0, file.length())
         state.update { it.copy(tasks = it.tasks + task) }
         try {
-            val parent = index.ensureFolder(cfg.remoteFolderId, item.path) { id, name ->
-                job.ensureActive()
-                client.createFolder(id, name)
-            }
-            job.ensureActive()
-            client.upload(parent, file, item.mime) { bytes ->
+            target.upload(file, item.path, item.mime, { job.ensureActive() }) { bytes ->
                 job.ensureActive()
                 state.update { status -> status.copy(tasks = status.tasks.map {
                     if (it.path == task.path) it.copy(sent = bytes) else it
@@ -191,7 +187,7 @@ class SyncEngine(
             throw e
         } catch (e: Exception) {
             if (e is StatusException && e.status == 401) throw e
-            report("${file.name}：${e.message}")
+            report("${file.name}：${message(e)}")
         } finally {
             state.update { status -> status.copy(tasks = status.tasks.filterNot { it.path == file.path }) }
         }

@@ -136,7 +136,7 @@ private fun LibraryEditor(draft: ExternalLibrary, state: ExternalLibraryState) {
             AlertDialog(onDismissRequest = { picking = false }, title = { Text(label(R.string.ext_mount_parent)) },
                 text = {
                     Column {
-                        FolderDestination(destination, folders, null, emptySet(), busy) { destination = it }
+                        FolderDestination(destination, folders, emptySet(), busy) { destination = it }
                     }
                 }, confirmButton = {
                     TextButton(enabled = !busy, modifier = Modifier.testTag("mount-confirm"), onClick = {

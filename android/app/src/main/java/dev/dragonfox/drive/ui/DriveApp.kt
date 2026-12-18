@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.dragonfox.drive.R
 import dev.dragonfox.drive.mounts.inFolders
+import dev.dragonfox.drive.protocol.CloudFolder
 import dev.dragonfox.drive.sync.FileAccess
 import dev.dragonfox.drive.sync.SyncEngine
 import dev.dragonfox.drive.sync.SyncMode
@@ -132,10 +133,10 @@ private fun SignedInApp(model: DriveModel, engine: SyncEngine) {
             } else if (externalOpen && external != null) {
                 ExternalLibraryScreen(external, onExit = { externalOpen = false })
             } else holder.SaveableStateProvider(tab.name) {
+                val mounts = model.mounts
+                val folders = remember(model.cloudFolders, mounts) { mounts.inFolders(model.cloudFolders) }
                 when (tab) {
                     DriveTab.HOME -> model.photoLoader?.let { loader ->
-                        val mounts = model.mounts
-                        val folders = remember(model.cloudFolders, mounts) { mounts.inFolders(model.cloudFolders) }
                         val files = remember(model.cloudFiles, mounts) { model.cloudFiles + mounts.flatMap { it.files } }
                         val deleting = remember(mounts) { mounts.flatMapTo(mutableSetOf()) { it.pending } }
                         CloudBrowser(folders, files, model::refreshDrive, model::setFolderType,
@@ -143,7 +144,7 @@ private fun SignedInApp(model: DriveModel, engine: SyncEngine) {
                             pendingDeletes = deleting,
                             itemTool = { tool, file, dismiss -> HomeItemTool(tool, file, model, dismiss) })
                     }
-                    DriveTab.SYNC -> SyncTab(model, engine)
+                    DriveTab.SYNC -> SyncTab(model, engine, folders)
                     DriveTab.ACCOUNT -> AccountTab(
                         username = model.account?.username.orEmpty(), server = model.account?.server.orEmpty(),
                         theme = model.theme, selectTheme = model::selectTheme, config = config,
@@ -157,7 +158,7 @@ private fun SignedInApp(model: DriveModel, engine: SyncEngine) {
 }
 
 @Composable
-private fun SyncTab(model: DriveModel, engine: SyncEngine) {
+private fun SyncTab(model: DriveModel, engine: SyncEngine, destinations: List<CloudFolder>) {
     val config by engine.config.collectAsStateWithLifecycle()
     val status by engine.status.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -170,8 +171,8 @@ private fun SyncTab(model: DriveModel, engine: SyncEngine) {
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(engine, config.remoteFolderId) {
-        if (config.remoteFolderId != null && model.cloudFolders.none { it.id == config.remoteFolderId }) {
+    LaunchedEffect(engine) {
+        if (config.remoteFolderId != null) {
             try { model.refreshFolders() }
             catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (_: Exception) { /* The saved ID remains usable if its display name is unavailable. */ }
@@ -210,14 +211,15 @@ private fun SyncTab(model: DriveModel, engine: SyncEngine) {
     Box(Modifier.fillMaxSize()) {
         AnimatedContent(page, Modifier.fillMaxSize(), transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "sync-page") { destination ->
             when (destination) {
-                "sync" -> Dashboard(config, status, remoteLabel(config.remoteFolderId, model.cloudFolders), allowed,
+                "sync" -> Dashboard(config, status, syncDestinationLabel(config.remoteFolderId, destinations), allowed,
                     onEdit = { edit(false) }, onRefresh = engine::rescan, onPermission = ::requestAccess,
                     onEnabled = { enabled ->
-                        if (enabled && (!allowed || config.localFolders.isEmpty())) edit(true)
+                        if (enabled && (!allowed || config.localFolders.isEmpty() ||
+                                !availableDestination(config.remoteFolderId, destinations))) edit(true)
                         else engine.configure(config.copy(enabled = enabled))
                     })
-                "edit" -> SyncEditor(SyncMode.valueOf(mode), folders, config.maxDepth, remoteLabel(target, model.cloudFolders),
-                    allowed, ::requestAccess, { page = "local" }, { page = "cloud" }, ::back, onSave = {
+                "edit" -> SyncEditor(SyncMode.valueOf(mode), folders, config.maxDepth, syncDestinationLabel(target, destinations),
+                    availableDestination(target, destinations), allowed, ::requestAccess, { page = "local" }, { page = "cloud" }, ::back, onSave = {
                         engine.configure(engine.config.value.copy(localFolders = folders.toSet(), recursiveFolders = recursiveFolders.toSet(), remoteFolderId = target,
                             mode = SyncMode.valueOf(mode), enabled = enableOnSave || config.enabled))
                         page = "sync"
@@ -231,7 +233,7 @@ private fun SyncTab(model: DriveModel, engine: SyncEngine) {
                         page = "edit"
                     }
                 }
-                "cloud" -> CloudPicker(model, target, ::back) { id -> target = id; page = "edit" }
+                "cloud" -> CloudPicker(destinations, model::refreshFolders, target, ::back) { id -> target = id; page = "edit" }
             }
         }
         SnackbarHost(notifier, Modifier.align(Alignment.BottomCenter))

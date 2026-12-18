@@ -64,6 +64,7 @@ export interface FileMeta {
 }
 
 export interface CreateFileRequest {
+  expected_folder_snapshot?: string;
   total_size: number;
   chunk_count: number;
   encrypted_file_key: string; // base64
@@ -147,6 +148,7 @@ export interface FolderInfo {
 }
 
 export interface CreateFolderRequest {
+  expected_folder_snapshot?: string;
   encrypted_type?: string | null;
   encrypted_type_nonce?: string | null;
   encrypted_parent_id: string | null;
@@ -177,6 +179,10 @@ export interface DeleteFolderRequest {
   folder_ids: string[];
   file_ids: string[];
 }
+
+export type LocalSnapshot = { folder_snapshot: string; file_snapshot: string };
+export type LibrarySnapshot = { library_id: string; revision: number };
+export type MoveDestination = LocalSnapshot | LibrarySnapshot;
 
 export interface DeleteFolderResponse {
   ok: true;

@@ -3,13 +3,22 @@ import type {
   CreateFileRequest,
   CreateFileResponse,
   FileMeta,
+  DeleteFolderRequest,
+  DeleteFolderResponse,
+  LibrarySnapshot,
   ChunkIndices,
   ReplaceContentRequest,
   ReplaceContentResponse,
 } from "./types";
 
 export const filesApi = {
-  list: () => http.get<{ files: FileMeta[] }>("/api/files"),
+  list: () => http.get<{ files: FileMeta[]; snapshot?: string }>("/api/files"),
+
+  deleteSelection: (body: DeleteFolderRequest & {
+    expected_file_snapshot: string;
+    expected_folder_snapshot: string;
+    destination: LibrarySnapshot;
+  }) => http.post<DeleteFolderResponse>("/api/files/delete-selection", body),
 
   create: (body: CreateFileRequest) =>
     http.post<CreateFileResponse>("/api/files", body),
@@ -48,10 +57,14 @@ export const filesApi = {
       if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
       xhr.setRequestHeader("Content-Type", "application/octet-stream");
       if (signal) {
-        signal.addEventListener("abort", () => {
+        const abort = () => {
           xhr.abort();
           reject(new ApiError("upload aborted", 0));
-        });
+        };
+        if (signal.aborted) return abort();
+        signal.addEventListener("abort", abort, { once: true });
+        // A move can share one signal across many files and thousands of chunks.
+        xhr.onloadend = () => signal.removeEventListener("abort", abort);
       }
       if (onProgress) {
         xhr.upload.onprogress = (e) => {

@@ -18,6 +18,10 @@
     <string name="df_home_share">Share</string>
     <string name="df_home_actions_for">Actions for %1$s</string>
     <string name="df_home_move_here">Move here</string>
+    <string name="df_move_across">This device will transfer and verify the files before deleting the originals. Any public links to them will stop working.</string>
+    <string name="df_move_contains_mount">A mounted library and any folder containing it can only move to a local folder.</string>
+    <string name="df_move_duplicate">An item with the same name already exists. Rename one of the items and try again.</string>
+    <string name="df_move_incomplete">The move could not be confirmed. %1$s Some copies may already exist. Check both folders before retrying.</string>
     <string name="df_home_selected">%1$d selected</string>
     <string name="df_home_delete_one">Permanently delete “%1$s”?</string>
     <string name="df_home_delete_many">Permanently delete the %1$d selected items?</string>

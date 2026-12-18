@@ -5,10 +5,11 @@ import dev.dragonfox.drive.protocol.CloudFolder
 import dev.dragonfox.drive.protocol.ExternalFile
 import dev.dragonfox.drive.protocol.ExternalLibraries
 import dev.dragonfox.drive.protocol.ExternalLibrary
+import dev.dragonfox.drive.protocol.ExternalStorageException
 import java.io.IOException
 
 /**
- * Home and the transfer queue use these IDs in memory only. A local UUID and two
+ * Home, transfers and persisted sync destinations share these IDs. A local UUID and two
  * catalogs with the same internal file ID must never address the same object.
  */
 internal data class MountPath(val libraryId: String, val itemId: String? = null) {
@@ -32,7 +33,8 @@ internal fun String?.mountPath(): MountPath? {
 }
 
 internal fun ExternalFile.asCloudFile(path: MountPath): CloudFile =
-    CloudFile(path.child(id), path.child(parentId), name, size, revision = id, mime = mime, createdAt = createdAt)
+    CloudFile(path.child(id), path.child(parentId), name, size, revision = id, mime = mime, createdAt = createdAt,
+        capturedAt = capturedAt)
 
 internal class MountedLibrary(val config: ExternalLibrary, records: List<ExternalFile>) {
     val path = MountPath(config.id)
@@ -51,7 +53,7 @@ internal fun ExternalLibraries.mounts(skipUnreadable: () -> Unit = {}) =
     snapshot(skipUnreadable).map { (library, files) -> MountedLibrary(library, files) }
 
 internal fun List<MountedLibrary>.resolve(path: MountPath): MountedLibrary =
-    find { it.config.id == path.libraryId } ?: throw IOException("Library unavailable")
+    find { it.config.id == path.libraryId } ?: throw ExternalStorageException("GET", "library_missing")
 
 internal fun List<MountedLibrary>.inFolders(local: List<CloudFolder>): List<CloudFolder> {
     if (isEmpty()) return local

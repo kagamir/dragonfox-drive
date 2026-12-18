@@ -5,6 +5,7 @@ import { useRouter } from "vue-router";
 import { useAuthStore } from "@/stores/auth";
 import { useFilesStore } from "@/stores/files";
 import { useMountsStore } from "@/stores/mounts";
+import { moveAcrossLibraries, MoveError, type MoveProgress } from "@/stores/crossMove";
 import { isMounted, mountId, mountRoot } from "@/util/mountId";
 import { useFoldersStore, FolderModeUnsupportedError, PAGE_SIZE, type FolderMode } from "@/stores/folders";
 import { useConfirm } from "@/composables/useConfirm";
@@ -26,6 +27,7 @@ import DfButton from "@/components/ui/DfButton.vue";
 import DfSegmented from "@/components/ui/DfSegmented.vue";
 import DfInput from "@/components/ui/DfInput.vue";
 import DfSpinner from "@/components/ui/DfSpinner.vue";
+import DfModal from "@/components/ui/DfModal.vue";
 import DfContextMenu from "@/components/ui/DfContextMenu.vue";
 import FilePreviewModal from "@/components/FilePreviewModal.vue";
 import MovePickerModal from "@/components/MovePickerModal.vue";
@@ -51,6 +53,8 @@ const newTextFileName = ref<string | null>(null);
 const view = ref<"list" | "grid">("list");
 const selection = ref<string[]>([]);
 const bulkMoving = ref(false);
+const moveProgress = ref<MoveProgress | null>(null);
+let moveAbort: AbortController | null = null;
 const ctxMenu = ref<InstanceType<typeof DfContextMenu> | null>(null);
 const ctxTarget = ref<Entry | null>(null);
 
@@ -91,6 +95,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   active = false;
+  moveAbort?.abort();
   files.closePreview();
   mounts.clear();
 });
@@ -239,19 +244,25 @@ const includesMountRoot = computed(() => selection.value.some(key => {
   const { id } = parseKey(key);
   return mountRoot(id) === id;
 }));
-function mountNotice(ids: string[]) {
+const localMoveOnly = computed(() => moveExcludeIds.value.some(id => mountRoot(id) === id) ||
+  containsMount(moveExcludeIds.value));
+function containsMount(ids: string[]) {
+  if (!ids.length) return false;
   const selected = new Set(ids);
   for (const node of mounts.folders) {
     if (!("provider" in node)) continue;
     let parent = node.parentId;
     const seen = new Set<string>();
     while (parent && !seen.has(parent)) {
-      if (selected.has(parent)) return " " + t("external.parentDeleted");
+      if (selected.has(parent)) return true;
       seen.add(parent);
       parent = folders.navigation.get(parent)?.parentId ?? null;
     }
   }
-  return "";
+  return false;
+}
+function mountNotice(ids: string[]) {
+  return containsMount(ids) ? " " + t("external.parentDeleted") : "";
 }
 async function bulkDelete() {
   if (!selection.value.length || includesMountRoot.value) return;
@@ -274,6 +285,34 @@ async function bulkDelete() {
   }
 }
 async function onMovePicked(dest: string | null) {
+  if (moveProgress.value) return;
+  const from = folders.currentFolderId;
+  if (mountRoot(dest) !== mountRoot(from)) {
+    const items = bulkMoving.value ? selection.value.map(parseKey) : moveTarget.value ? [moveTarget.value] : [];
+    cancelMove();
+    if (!items.length) return;
+    const controller = new AbortController();
+    moveAbort = controller;
+    moveProgress.value = { index: 0, count: 0, ratio: 0, name: "" };
+    try {
+      await moveAcrossLibraries(items, from, dest, controller.signal, progress => { moveProgress.value = progress; });
+      if (active) toast.success(t("toast.moved"));
+    } catch (e) {
+      if (!active) return;
+      if (controller.signal.aborted) {
+        toast.info(t("drive.moveCancelled"));
+        await folders.loadTree();
+        if (active) await Promise.all([mounts.refresh(), files.refresh()]);
+      } else {
+        toast.error(e instanceof MoveError ? e.message : t("drive.moveInterrupted"));
+      }
+    } finally {
+      moveAbort = null;
+      moveProgress.value = null;
+      selection.value = [];
+    }
+    return;
+  }
   if (bulkMoving.value) {
     bulkMoving.value = false;
     bulkMoveSelection.value = [];
@@ -299,6 +338,9 @@ async function onMovePicked(dest: string | null) {
     else await files.moveFile(tgt.id, dest);
     toast.success(t("toast.moved"));
   } catch { toast.error(t("toast.moveFailed")); }
+}
+function cancelTransfer() {
+  if (!moveProgress.value?.finishing) moveAbort?.abort();
 }
 function cancelMove() {
   moveTarget.value = null;
@@ -514,9 +556,26 @@ const queueUploads = computed(() =>
     <MovePickerModal
       :open="moveTarget !== null || bulkMoving"
       :exclude-ids="moveExcludeIds"
+      :local-only="localMoveOnly"
       @pick="onMovePicked"
       @cancel="cancelMove"
     />
+    <DfModal :open="!!moveProgress" :title="t('drive.move')" size="sm" @close="cancelTransfer">
+      <div v-if="moveProgress" role="status" class="space-y-3 text-sm">
+        <div class="flex items-center gap-2">
+          <DfSpinner class="size-4 text-brand" />
+          {{ moveProgress.finishing ? t("drive.moveFinishing") : moveProgress.count
+            ? t("drive.moveVerifying", { i: moveProgress.index, n: moveProgress.count }) : t("common.loading") }}
+        </div>
+        <template v-if="moveProgress.name">
+          <p class="truncate text-fg-muted">{{ moveProgress.name }}</p>
+          <progress class="h-1.5 w-full accent-brand" max="1" :value="moveProgress.ratio" />
+        </template>
+        <div v-if="!moveProgress.finishing" class="flex justify-end">
+          <DfButton size="sm" variant="ghost" @click="cancelTransfer">{{ t("common.cancel") }}</DfButton>
+        </div>
+      </div>
+    </DfModal>
     <ShareDialog v-if="shareTarget" :file="shareTarget" @close="shareTarget = null" />
     <DfContextMenu ref="ctxMenu" :items="ctxItems" />
   </div>

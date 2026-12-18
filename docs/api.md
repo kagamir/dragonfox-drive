@@ -241,7 +241,7 @@ All `/api/files*` endpoints require `Authorization: Bearer <access_token>`.
 
 Response:
 ```json
-{ "files": [ { "id": "...", "status": "ready", ... } ] }
+{ "files": [ { "id": "...", "status": "ready", ... } ], "snapshot": "17" }
 ```
 
 Only opaque metadata; the manifest itself is encrypted.
@@ -361,6 +361,38 @@ disk. (Aligned with the folder cascade delete in `DELETE /api/folders/:id` —
 there is no soft-delete / trash.) Returns `404` if the id is unknown or not
 owned by the caller.
 
+### `POST /api/files/delete-selection`
+
+Use this endpoint to complete a move from local storage to an external
+library. First copy the selection and verify the destination contents.
+Supply the two local listing snapshots used to plan the copy and the
+external catalog revision containing the verified copies.
+
+```json
+{
+  "folder_ids": [],
+  "file_ids": ["62f68c61-33dc-481f-91bb-165f524a1596"],
+  "expected_folder_snapshot": "4",
+  "expected_file_snapshot": "17",
+  "destination": {
+    "library_id": "f3ee3e9f-7249-49e9-969c-2bf99a0ef71a",
+    "revision": 3
+  }
+}
+```
+
+All fields are required. Include every descendant ID for a folder move.
+At least one array must contain an ID. The server checks both snapshots
+and the active destination revision for the same account in one write
+transaction. A stale snapshot, changed revision or missing library returns
+`409`. A missing, duplicate or unowned source ID or a file that is not ready
+returns `404`. These failures preserve the entire source selection.
+
+Successful deletion removes the listed rows and their public shares
+together, then reclaims the stored objects. The response includes the counts, for example
+`{"ok":true,"deleted_folders":0,"deleted_files":1}`. To recover from a lost
+response, reload both listings and the destination catalog before retrying.
+
 ## Folders
 
 All `/api/folders*` endpoints require `Authorization: Bearer <access_token>`.
@@ -394,7 +426,8 @@ Response:
       "created_at": "2026-06-22T10:00:00Z",
       "updated_at": "2026-06-22T10:00:00Z"
     }
-  ]
+  ],
+  "snapshot": "4"
 }
 ```
 
@@ -429,7 +462,9 @@ For a root folder, omit `encrypted_parent_id` and `encrypted_parent_id_nonce`
 
 The optional `encrypted_type` and `encrypted_type_nonce` pair can be set at creation.
 
-Response: `{ "id": "uuid" }`.
+The response includes the updated folder snapshot, for example
+`{ "id": "uuid", "snapshot": "5" }`. Subsequent creates can pass this
+value as `expected_folder_snapshot` to guard a nested import.
 
 ### `PATCH /api/folders/:id`
 
@@ -600,7 +635,7 @@ ciphertexts use standard padded Base64.
 | Method | Path | Request | Response |
 | --- | --- | --- | --- |
 | GET | `/api/external-libraries` | — | Array of `{id,revision,nonce,ciphertext}` |
-| PUT | `/api/external-libraries/:id` | `{expected_revision,nonce,ciphertext}` | `{revision}` |
+| PUT | `/api/external-libraries/:id` | `{expected_revision,nonce,ciphertext}` and optional `destination` | `{revision}` |
 | DELETE | `/api/external-libraries/:id?revision=N` | — | 204 |
 | GET / PUT / DELETE | `/api/external-libraries/:id/object` | Relay headers, with binary ciphertext on PUT | Binary ciphertext on GET, 204 on successful PUT or DELETE |
 | POST | `/api/external-libraries/:id/object` | Relay headers for a generated WebDAV bucket, no body | 204 after ensuring the collection exists |
@@ -611,6 +646,23 @@ its revision. A stale write or removal returns 409. Removed library IDs
 remain retired. The server accepts up to 4 MiB of decoded ciphertext per
 catalog and 256 active catalogs totaling up to 32 MiB of Base64 ciphertext per
 account. Clients allow disconnecting an empty library.
+
+For a move from an external library, include `destination` on the source
+catalog PUT that first marks files for deletion or removes empty folders.
+After verifying the copied data, supply exactly one of the following objects.
+
+| Verified destination | `destination` |
+| --- | --- |
+| A different external library on this account | `{"library_id":"f3ee3e9f-7249-49e9-969c-2bf99a0ef71a","revision":3}` |
+| Local storage | `{"folder_snapshot":"4","file_snapshot":"17"}` |
+
+The server checks the destination and the source `expected_revision` in
+the same transaction. A missing or changed destination returns `409` and
+leaves the source catalog unchanged. Omit `destination` for regular edits
+and subsequent cleanup. An explicit null or incomplete object is invalid.
+The client verifies file contents because the server cannot inspect the
+encrypted catalogs. Never fall back to an unconditional source deletion
+when an older server rejects the request.
 
 The relay takes an HTTPS object URL in `X-DF-Target` and the provider's Basic
 or SigV4 header in `X-DF-Authorization`. For S3 it also forwards

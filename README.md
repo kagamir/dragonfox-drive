@@ -50,11 +50,22 @@ on the web and **Home** on Android. The mount follows the local folder when
 you move or rename it. If you delete its parent, the library returns to the
 root with its contents intact.
 
-Browse, preview, upload, download and manage files there. Move items within
-the same library. To move the whole mount, change its parent in the connection
-settings or move the library folder in the file browser. Public links and
-Android automatic sync use local storage. Update all clients before making
-changes to a library. Older clients cannot open the new v5 index.
+Use **Move** in the web app or Android to move files and folders between
+local storage and a mount, or between two mounts. The client streams the
+selection through the device, encrypts it using the destination settings,
+then reads it back and verifies it before removing the originals. A name
+collision stops the move. If a transfer stops partway through, check both
+locations for copies before retrying. Public links work only for local
+files and expire when the originals leave local storage.
+
+Moves within a library only update metadata. A mount or a folder containing
+a mount can move to another local folder. To change the mount location,
+you can also edit the connection settings.
+
+On Android, choose a mount or any of its folders as the destination in
+**Sync** for one-way automatic backups from the device. If the destination
+disappears, select a new one. No uploads are redirected to local storage.
+Update the server and clients together. Older clients cannot open the v5 index.
 
 | Transfer mode | File data path | Setup |
 | --- | --- | --- |

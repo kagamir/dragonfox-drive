@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { clearRefreshToken } from "@/api/client";
 import { FILE_CHUNK_SIZE } from "@/crypto/file";
 import type { ExternalLibrary } from "./catalog";
-import { chunkReader, deleteFileObjects, downloadFile, uploadFile } from "./files";
+import { chunkReader, deleteFileObjects, downloadFile, externalContent, uploadFile } from "./files";
 import { directFetch } from "./directFetch";
 
 vi.mock("./directFetch", () => ({ directFetch: vi.fn() }));
@@ -28,6 +28,46 @@ it("round-trips an empty file as an authenticated object", async () => {
   expect(await (await downloadFile(library, entry)).text()).toBe("");
   await deleteFileObjects(library, entry);
   expect(objects.size).toBe(0);
+});
+
+it.each([0, FILE_CHUNK_SIZE + 1])("moves %i bytes using fresh keys and verifies the destination layout", async size => {
+  const payload = new Uint8Array(size).fill(63);
+  const original = await uploadFile(library, new File([payload], "image.jpg", { type: "image/jpeg", lastModified: 123 }));
+  original.capturedAt = "2017-12-14T11:33:20+08:00";
+  const target = { ...library, config: { ...library.config, endpoint: "https://dav.example/other",
+    decoration: { shape: true, meanKiB: 512, stdKiB: 0, carrier: "raw" as const, flat: true } } };
+  const progress: number[] = [];
+  vi.mocked(directFetch).mockClear();
+  const entry = await uploadFile(target, externalContent(library, original), undefined, p => progress.push(p));
+  expect(entry).toMatchObject({ size, name: original.name, mime: original.mime,
+    createdAt: original.createdAt, capturedAt: original.capturedAt });
+  expect(entry.id).not.toBe(original.id);
+  expect(entry.iv).not.toBe(original.iv);
+  expect(entry.key).not.toBe(original.key);
+  expect(entry.bucketed).toBeUndefined();
+  expect(progress.at(-1)).toBe(1);
+  expect(progress).toEqual([...progress].sort((a, b) => a - b));
+  const transfers = vi.mocked(directFetch).mock.calls;
+  const targetGets = transfers.filter(([url, req]) => req.method === "GET" && url.startsWith(target.config.endpoint));
+  expect(targetGets).toHaveLength(entry.layout!.targets.length);
+  // The first destination write precedes the second source read.
+  expect(transfers.slice(0, 2).map(([, req]) => req.method)).toEqual(["GET", "PUT"]);
+  const plain = new Uint8Array(await (await downloadFile(target, entry)).arrayBuffer());
+  expect(plain).toHaveLength(size);
+  expect(plain.every(byte => byte === 63)).toBe(true);
+});
+
+it("rejects a corrupt destination and removes only the unpublished copy", async () => {
+  const original = await uploadFile(library, new File(["data"], "source"));
+  const sourcePaths = [...objects.keys()];
+  vi.mocked(directFetch).mockImplementation(async (url, init) => {
+    const response = await provider(url, init);
+    if (init.method === "PUT") objects.get(url)![0] ^= 1;
+    return response;
+  });
+  await expect(uploadFile(library, externalContent(library, original))).rejects.toThrow();
+  expect([...objects.keys()]).toEqual(sourcePaths);
+  expect(await (await downloadFile(library, original)).text()).toBe("data");
 });
 
 it("defaults to bucketed storage and preserves the file location when switching policies", async () => {

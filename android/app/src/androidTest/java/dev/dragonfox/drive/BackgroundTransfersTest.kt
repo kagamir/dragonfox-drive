@@ -17,8 +17,13 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dev.dragonfox.drive.background.ActiveTransferService
 import dev.dragonfox.drive.background.BackgroundSyncJob
 import dev.dragonfox.drive.background.TransferRuntime
+import dev.dragonfox.drive.mounts.MountPath
+import dev.dragonfox.drive.mounts.mounts
 import dev.dragonfox.drive.protocol.DriveClient
+import dev.dragonfox.drive.protocol.ExternalLibraries
+import dev.dragonfox.drive.protocol.ExternalLibrary
 import dev.dragonfox.drive.sync.SyncConfig
+import dev.dragonfox.drive.sync.SyncEngine
 import dev.dragonfox.drive.sync.SyncMode
 import dev.dragonfox.drive.sync.SyncStorage
 import dev.dragonfox.drive.transfer.TransferPhase
@@ -27,6 +32,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetAddress
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +53,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import okio.Buffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeNotNull
@@ -154,6 +161,79 @@ class BackgroundTransfersTest {
             resolver.delete(document, null, null)
             if (previous == null) vault.clear() else vault.save(previous)
             api.logout()
+        }
+    }
+
+    @Test fun scheduledSyncRestoresAMountedDestinationByAccountAndNeverFallsBackToHome() = runBlocking(Dispatchers.IO) {
+        val server = InstrumentationRegistry.getArguments().getString("syncServer")
+        assumeNotNull(server)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val id = UUID.randomUUID().toString().take(12)
+        val source = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "backup-$id")
+        MockWebServer().use { proxy ->
+            // Use the real API for sessions and encrypted catalogs. Only the S3 object store is simulated.
+            val objects = ConcurrentHashMap<String, ByteArray>()
+            val upstream = HeldUploads(requireNotNull(server))
+            proxy.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val url = request.getHeader("X-DF-Target") ?: return upstream.dispatch(request)
+                    if (!url.startsWith("https://storage.example/mobile/")) return MockResponse().setResponseCode(403)
+                    return when (request.method) {
+                        "PUT" -> {
+                            objects[url] = request.body.readByteArray()
+                            MockResponse().setResponseCode(204)
+                        }
+                        "DELETE" -> {
+                            objects.remove(url)
+                            MockResponse().setResponseCode(204)
+                        }
+                        else -> MockResponse().setResponseCode(405)
+                    }
+                }
+            }
+            proxy.start(InetAddress.getByName("127.0.0.1"), 0)
+            val client = DriveClient.register("http://127.0.0.1:${proxy.port}", "ext_$id", UUID.randomUUID().toString()) {}
+            val provider = ExternalLibraries(client)
+            val library = ExternalLibrary("Archive", "https://storage.example", protocol = "s3",
+                mode = "relay", bucket = "mobile", accessKey = "key", secretKey = "secret")
+            provider.save(library)
+            val folder = provider.createFolder(provider.mounts().single().config, "Backup")
+            val destination = MountPath(library.id, folder).id
+            val scope = client.session.server + "\n" + client.session.userId
+            val storage = SyncStorage(context, scope)
+            val other = SyncStorage(context, "another-$id")
+            try {
+                storage.save(SyncConfig(setOf(source.path), destination, SyncMode.ALL, true))
+                assertEquals(SyncConfig(), other.load())
+            } finally { storage.close(); other.close() }
+            val engine = SyncEngine(context, client, scope)
+            try {
+                assertTrue(source.mkdirs())
+                File(source, "one.txt").writeText("A")
+                File(source, "two.txt").writeText("B")
+                assertEquals(destination, engine.config.value.remoteFolderId)
+                withTimeout(30_000) { engine.status.first { it.online } }
+                assertEquals(1, engine.status.value.concurrency)
+                assertTrue(engine.runScheduled())
+                assertEquals(2, engine.status.value.completed)
+                val tree = provider.mounts().single()
+                assertEquals(2, tree.files.size)
+                assertEquals(2, objects.size)
+                assertEquals(destination, tree.folders.single { it.name == Environment.DIRECTORY_DOWNLOADS }.parentId)
+                // No GET is implemented above. The persisted hashes suffice on the next pass.
+                assertTrue(engine.runScheduled())
+                assertEquals(0, engine.status.value.total)
+                provider.deleteSelected(tree.config, listOf(folder))
+                assertFalse(engine.runScheduled())
+                assertTrue(engine.status.value.errors.isNotEmpty())
+                assertTrue(objects.isEmpty())
+                assertTrue(client.listFolders().isEmpty())
+                assertTrue(client.listFiles().isEmpty())
+            } finally {
+                engine.close()
+                source.deleteRecursively()
+                client.logout()
+            }
         }
     }
 

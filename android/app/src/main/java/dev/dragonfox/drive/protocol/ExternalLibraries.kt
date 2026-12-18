@@ -1,10 +1,13 @@
 package dev.dragonfox.drive.protocol
 
+import dev.dragonfox.drive.gallery.photoCaptureTime
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.DigestInputStream
+import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
 
@@ -35,7 +38,19 @@ data class ExternalFile(
     val id: String, val name: String, val mime: String, val size: Long, val createdAt: String, val deleting: Boolean,
     val parentId: String? = null,
     val bucketed: Boolean = false,
+    val capturedAt: String? = null,
 )
+
+internal fun ExternalLibrary.moveGuard(): JSONObject =
+    JSONObject().put("library_id", id).put("revision", revision)
+
+private fun ExternalLibrary.sameStorage(other: ExternalLibrary) =
+    id == other.id && endpoint == other.endpoint && protocol == other.protocol &&
+        bucket == other.bucket && prefix == other.prefix
+
+internal fun ExternalLibrary.requireSameStorage(other: ExternalLibrary) {
+    if (!sameStorage(other)) throw StatusException(409, "外部存储位置已变更，请刷新后重试")
+}
 
 private const val collection = "/api/external-libraries"
 private val uuidV4 = Regex("[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
@@ -60,7 +75,8 @@ private fun chunks(size: Long): Int {
 private fun JSONObject.fileInfo(): ExternalFile {
     val result = ExternalFile(getString("id"), getString("name"), getString("mime"), getLong("size"),
         getString("createdAt"), if (has("deleting")) getBoolean("deleting") else false, externalParent(),
-        bucketed = if (has("bucketed")) requireNotNull(get("bucketed") as? Boolean) else false)
+        bucketed = if (has("bucketed")) requireNotNull(get("bucketed") as? Boolean) else false,
+        capturedAt = cloudTimestamp(optString("capturedAt")))
     require(externalFileId.matches(result.id))
     chunks(result.size)
     require(WireCrypto.unb64(getString("key")).size == 32 && WireCrypto.unb64(getString("iv")).size == 12)
@@ -178,7 +194,7 @@ class ExternalLibraries(private val client: DriveClient) {
         }
     }
 
-    private fun commit(library: ExternalLibrary, files: List<JSONObject>): Long {
+    private fun commit(library: ExternalLibrary, files: List<JSONObject>, destination: JSONObject? = null): Long {
         // Even the default policy now writes bucketed objects. Older clients
         // must never rewrite a mounted catalog or address those objects as flat.
         val data = JSONObject().put("version", 5).put("config", library.config()).put("files", JSONArray(files))
@@ -186,6 +202,7 @@ class ExternalLibraries(private val client: DriveClient) {
         val sealed = WireCrypto.seal(master, data.toString().toByteArray(Charsets.UTF_8), aad(library.id))
         val payload = JSONObject().put("expected_revision", library.revision)
             .put("nonce", WireCrypto.b64(sealed.iv)).put("ciphertext", WireCrypto.b64(sealed.bytes))
+            .put("destination", destination)
         return client.json("PUT", "$collection/${library.id}", payload).getLong("revision")
     }
 
@@ -200,8 +217,7 @@ class ExternalLibraries(private val client: DriveClient) {
         if (previous != null) {
             val old = previous.library
             requireRevision(library, old)
-            require((previous.files.isEmpty() && old.folders.isEmpty()) || (old.endpoint == library.endpoint && old.protocol == library.protocol &&
-                old.bucket == library.bucket && old.prefix == library.prefix)) { "有文件或文件夹时不能更换存储位置" }
+            require((previous.files.isEmpty() && old.folders.isEmpty()) || old.sameStorage(library)) { "有文件或文件夹时不能更换存储位置" }
         }
         // Changing credentials or policy must preserve the existing folder tree.
         commit(library.copy(folders = previous?.library?.folders.orEmpty()), previous?.files.orEmpty())
@@ -290,6 +306,7 @@ class ExternalLibraries(private val client: DriveClient) {
         parentId: String? = null, createdAt: Instant? = null, checkActive: () -> Unit = {}): ExternalFile {
         require(name.isNotBlank()) { "缺少文件名" }
         val current = catalog(library.id)
+        library.requireSameStorage(current.library)
         require(parentId == null || current.library.folders.any { it.id == parentId }) { "上级文件夹不存在" }
         return publish(current, name, mime, input, parentId, (createdAt ?: Instant.now()).toString(), checkActive)
     }
@@ -308,10 +325,10 @@ class ExternalLibraries(private val client: DriveClient) {
         return publish(current, old.name, old.mime, bytes.inputStream(), old.parentId, old.createdAt, {}, retired = row)
     }
 
-    private fun publish(current: Catalog, name: String, mime: String, input: InputStream, parentId: String?,
-        createdAt: String, checkActive: () -> Unit, retired: JSONObject? = null): ExternalFile {
-        val bucketed = current.library.decoration?.flat != true
-        val policy = current.library.decoration?.takeIf { it.decoratesBytes }
+    private fun stage(library: ExternalLibrary, name: String, mime: String, input: InputStream, parentId: String?,
+        createdAt: String, checkActive: () -> Unit, capturedAt: String? = null): JSONObject {
+        val bucketed = library.decoration?.flat != true
+        val policy = library.decoration?.takeIf { it.decoratesBytes }
         val carrier = policy?.carrier ?: "raw"
         val targets = JSONArray()
         var attempted = 0
@@ -321,9 +338,7 @@ class ExternalLibraries(private val client: DriveClient) {
         val buffer = ByteArray(externalChunkSize)
         var count = 0
         var size = 0L
-        var writingCatalog = false
-        val revision: Long
-        val entry: JSONObject
+        var capturedTime = capturedAt
         try {
             while (true) {
                 checkActive()
@@ -332,13 +347,14 @@ class ExternalLibraries(private val client: DriveClient) {
                 require(count < Int.MAX_VALUE) { "文件过大" }
                 val i = count++
                 val plain = if (length == buffer.size) buffer else buffer.copyOf(length)
+                if (i == 0 && capturedTime == null && isImageFile(name, mime)) capturedTime = photoCaptureTime(plain)
                 val cipher = WireCrypto.chunk(key, iv, i, id, plain)
                 if (bucketed && i == 0) {
-                    transport.ensureBucket(current.library, id)
+                    transport.ensureBucket(library, id)
                     checkActive()
                 }
                 if (policy == null) {
-                    transport.transfer(current.library, "PUT", id, attempted++, cipher, bucketed = bucketed)
+                    transport.transfer(library, "PUT", id, attempted++, cipher, bucketed = bucketed)
                 } else {
                     var offset = 0
                     while (offset < cipher.size) {
@@ -348,7 +364,7 @@ class ExternalLibraries(private val client: DriveClient) {
                         val part = Decoration.encodePart(carrier, target, cipher.copyOfRange(offset, end), policy.dense)
                         checkActive()
                         require(attempted < Int.MAX_VALUE) { "文件过大" }
-                        transport.transfer(current.library, "PUT", id, attempted++, part, carrier = carrier, bucketed = bucketed)
+                        transport.transfer(library, "PUT", id, attempted++, part, carrier = carrier, bucketed = bucketed)
                         targets.put(target)
                         offset = end
                     }
@@ -357,27 +373,49 @@ class ExternalLibraries(private val client: DriveClient) {
                 if (length < buffer.size) break
             }
             checkActive()
-            entry = JSONObject().put("id", id).put("name", name).put("mime", mime)
+            val entry = JSONObject().put("id", id).put("name", name).put("mime", mime)
                 // Reserve the field so marking deletion also fits in a full catalog.
                 .put("size", size).put("createdAt", createdAt).put("deleting", false)
                 .put("key", WireCrypto.b64(key)).put("iv", WireCrypto.b64(iv))
                 .put("parentId", parentId)
+            if (capturedTime != null) entry.put("capturedAt", capturedTime)
             if (bucketed) entry.put("bucketed", true)
             if (policy != null) entry.put("layout", JSONObject().put("carrier", carrier).put("targets", targets).apply {
                 if (policy.dense) put("dense", true)
             })
-            writingCatalog = true
-            revision = commit(current.library, current.files + entry)
+            return entry
         } catch (e: Exception) {
-            // A lost acknowledgement can mean that the catalog already references these objects.
+            for (i in 0 until attempted) {
+                try { transport.transfer(library, "DELETE", id, i, carrier = carrier, bucketed = bucketed) }
+                catch (cleanup: Exception) { e.addSuppressed(cleanup); break }
+            }
+            throw e
+        }
+    }
+
+    // Never delete objects after an ambiguous catalog acknowledgement.
+    private fun publishBatch(current: Catalog, stageFiles: (MutableList<JSONObject>) -> Unit): Long {
+        val staged = mutableListOf<JSONObject>()
+        var writingCatalog = false
+        try {
+            stageFiles(staged)
+            writingCatalog = true
+            return commit(current.library, current.files + staged)
+        } catch (e: Exception) {
             if (!writingCatalog || (e is StatusException && e.status in 400..499)) {
-                for (i in 0 until attempted) {
-                    try { transport.transfer(current.library, "DELETE", id, i, carrier = carrier, bucketed = bucketed) }
-                    catch (cleanup: Exception) { e.addSuppressed(cleanup); break }
+                for (row in staged) {
+                    try { deleteObjects(current.library, row.put("deleting", true)) }
+                    catch (cleanup: Exception) { e.addSuppressed(cleanup) }
                 }
             }
             throw e
         }
+    }
+
+    private fun publish(current: Catalog, name: String, mime: String, input: InputStream, parentId: String?,
+        createdAt: String, checkActive: () -> Unit, retired: JSONObject? = null): ExternalFile {
+        val entry = stage(current.library, name, mime, input, parentId, createdAt, checkActive)
+        val revision = publishBatch(current) { it.add(entry) }
         if (retired != null) {
             // The new file is already durable. A failed cleanup leaves a
             // retryable tombstone and must never trigger upload rollback.
@@ -390,18 +428,64 @@ class ExternalLibraries(private val client: DriveClient) {
         return entry.fileInfo()
     }
 
+    /** Publish a move into an external destination only after every new object
+     * passes an authenticated read-back. The one CAS also covers empty folders. */
+    internal fun receiveMove(
+        library: ExternalLibrary, parentId: String?, sourceParent: String?, folders: Collection<CloudFolder>,
+        files: Collection<CloudFile>, checkActive: () -> Unit, open: (CloudFile) -> InputStream,
+    ): ExternalLibrary {
+        val current = catalog(library.id)
+        requireRevision(library, current.library)
+        val parents = mutableMapOf(sourceParent to parentId)
+        val newFolders = folders.map { folder ->
+            val id = WireCrypto.hex(WireCrypto.random(16))
+            parents[folder.id] = id
+            ExternalFolder(id, folder.name, parents.getValue(folder.parentId), folder.type)
+        }
+        val draft = library.copy(folders = library.folders + newFolders)
+        validateExternalFolders(draft.folders)
+        val revision = publishBatch(Catalog(draft, current.files)) { staged ->
+            for (file in files) {
+                checkActive()
+                val source = MessageDigest.getInstance("SHA-256")
+                val row = DigestInputStream(open(file), source).use { input ->
+                    stage(draft, file.name, file.mime, input, parents.getValue(file.parentId),
+                        file.createdAt ?: Instant.now().toString(), checkActive, file.capturedAt)
+                }
+                staged.add(row)
+                val hash = source.digest()
+                val copy = MessageDigest.getInstance("SHA-256")
+                for (chunk in readChunks(draft, row, checkActive)) copy.update(chunk)
+                if (row.getLong("size") != file.size || !hash.contentEquals(copy.digest()) ||
+                    file.sha256 != null && !file.sha256.equals(WireCrypto.hex(hash), ignoreCase = true)) {
+                    throw IOException("目标文件校验失败")
+                }
+            }
+            checkActive()
+        }
+        return draft.copy(revision = revision, fileCount = current.files.size + files.size)
+    }
+
     fun download(library: ExternalLibrary, file: ExternalFile, output: OutputStream, checkActive: () -> Unit = {}) {
         readFile(library, file, checkActive) { bytes -> output.write(bytes); true }
     }
 
     /** Deliver a complete authenticated chunk at a time. Thumbnails can stop after the first chunk. */
     fun readFile(library: ExternalLibrary, file: ExternalFile, checkActive: () -> Unit, consume: (ByteArray) -> Boolean) {
+        for (chunk in readChunks(library, file, checkActive)) if (!consume(chunk)) return
+    }
+
+    internal fun readChunks(library: ExternalLibrary, file: ExternalFile, checkActive: () -> Unit): Sequence<ByteArray> = sequence {
         checkActive()
         val current = catalog(library.id)
         val row = current.file(file.id)
+        require(row.getLong("size") == file.size) { "文件已变更，请刷新" }
+        yieldAll(readChunks(current.library, row, checkActive))
+    }
+
+    private fun readChunks(library: ExternalLibrary, row: JSONObject, checkActive: () -> Unit): Sequence<ByteArray> = sequence {
         val entry = row.fileInfo()
         require(!entry.deleting) { "文件正在删除" }
-        require(entry.size == file.size) { "文件已变更，请刷新" }
         val key = WireCrypto.unb64(row.getString("key"))
         val iv = WireCrypto.unb64(row.getString("iv"))
         val layout = ExternalLayout.read(row, entry.size)
@@ -410,7 +494,7 @@ class ExternalLibraries(private val client: DriveClient) {
             checkActive()
             val length = minOf(externalChunkSize.toLong(), entry.size - i.toLong() * externalChunkSize).toInt()
             val cipher = if (layout == null) {
-                transport.transfer(current.library, "GET", entry.id, i, expectedBytes = length + 16, bucketed = entry.bucketed)
+                transport.transfer(library, "GET", entry.id, i, expectedBytes = length + 16, bucketed = entry.bucketed)
             } else {
                 val buffer = ByteArray(length + 16)
                 var offset = 0
@@ -419,7 +503,7 @@ class ExternalLibraries(private val client: DriveClient) {
                     val target = layout.targets[part]
                     val geo = Decoration.geometry(layout.carrier, target, layout.dense)
                     val n = minOf(buffer.size - offset, geo.capacity)
-                    val bytes = transport.transfer(current.library, "GET", entry.id, part++,
+                    val bytes = transport.transfer(library, "GET", entry.id, part++,
                         expectedBytes = geo.size, carrier = layout.carrier, bucketed = entry.bucketed)
                     Decoration.decodePart(layout.carrier, target, bytes, n, layout.dense).copyInto(buffer, offset)
                     offset += n
@@ -428,7 +512,7 @@ class ExternalLibraries(private val client: DriveClient) {
             }
             val plain = WireCrypto.openChunk(key, iv, i, entry.id, cipher)
             checkActive()
-            if (!consume(plain)) return
+            yield(plain)
         }
     }
 
@@ -445,7 +529,11 @@ class ExternalLibraries(private val client: DriveClient) {
 
     /** Check the exact selection revision before expanding folders. Keep the
      * tree and all deletion markers on partial failure so retries are safe. */
-    fun deleteSelected(library: ExternalLibrary, ids: Collection<String>) {
+    fun deleteSelected(library: ExternalLibrary, ids: Collection<String>) = deleteSelected(library, ids, null) {}
+
+    internal fun deleteSelected(
+        library: ExternalLibrary, ids: Collection<String>, destination: JSONObject?, checkActive: () -> Unit,
+    ) {
         if (ids.isEmpty()) return
         val current = catalog(library.id)
         requireRevision(library, current.library)
@@ -463,14 +551,16 @@ class ExternalLibraries(private val client: DriveClient) {
             if (removing.add(parent)) children[parent]?.forEach { pending.addLast(it.id) }
         }
         val victims = filesById.filter { (id, row) -> id in selected || row.externalParent() in removing }
+        checkActive()
         var marked = current.library
         if (victims.isNotEmpty()) {
             victims.values.forEach { it.put("deleting", true) }
-            marked = marked.copy(revision = commit(marked, current.files))
+            marked = marked.copy(revision = commit(marked, current.files, destination))
             victims.values.forEach { deleteObjects(marked, it) }
         }
         val kept = current.files.filterNot { it.getString("id") in victims }
-        commit(marked.copy(folders = folders.filterNot { it.id in removing }), kept)
+        // For empty trees the final update is also the first destructive write.
+        commit(marked.copy(folders = folders.filterNot { it.id in removing }), kept, destination.takeIf { victims.isEmpty() })
     }
 
     private fun removeMarked(marked: ExternalLibrary, files: List<JSONObject>, row: JSONObject) {

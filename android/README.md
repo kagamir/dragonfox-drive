@@ -42,8 +42,24 @@ automatic backups. In **Account → External libraries**, edit a WebDAV or S3
 connection. Choose a local mount folder to display the library in **Home**.
 The default location is the root. Deleting the parent returns the library
 to the root and keeps its files. Use the usual file and gallery views for
-browsing, previews and transfers. Moves stay within a library. Sharing and
-automatic backups use local storage.
+browsing, previews and transfers.
+
+Use **Move** for a single item or a selection. Choose local storage or a
+folder in any mounted library. A mount and any folder that contains one
+can only move to another local folder. Moving across libraries transfers
+data through the phone and applies the destination storage settings. The
+app checks for name conflicts, copies the selection and reads it back
+before removing the originals. A failed transfer may leave copies, so
+review both locations before retrying. Public links only work in local
+storage and stop working when the original is removed.
+
+In **Sync**, choose a mounted library or subfolder as the cloud destination
+to back up the selected device folders. The app remembers the destination
+per account and follows its ID across renames. If the mount or folder is
+removed, select another destination to resume. Backups are one-way. A
+scan skips identical files at the same relative path and keeps versions
+with different contents. Uploads to a mount run one at a time to avoid
+competing catalog updates.
 
 **Flatten directories** is off by default. New objects use hash buckets.
 Turn it on to place them in a single directory. This setting is independent

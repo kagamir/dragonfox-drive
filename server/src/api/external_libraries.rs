@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tower_http::set_header::SetResponseHeaderLayer;
 use uuid::{Uuid, Variant, Version};
 
+use super::tree_snapshot::Listing;
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -44,6 +45,61 @@ struct SaveCatalog {
     expected_revision: i64,
     nonce: String,
     ciphertext: String,
+    #[serde(default, deserialize_with = "destination_if_present")]
+    destination: Option<Destination>,
+}
+
+// Omitting the guard is valid for ordinary catalog edits. An explicit null
+// or a partial guard must never silently downgrade a move to an ordinary edit.
+fn destination_if_present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Destination>, D::Error> {
+    let fields = serde_json::Map::deserialize(deserializer)?;
+    Destination::deserialize(serde_json::Value::Object(fields))
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Destination {
+    External(ExternalDestination),
+    Local {
+        folder_snapshot: String,
+        file_snapshot: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExternalDestination {
+    library_id: String,
+    revision: i64,
+}
+
+impl ExternalDestination {
+    pub(super) async fn verify(
+        &self,
+        db: &mut sqlx::SqliteConnection,
+        owner: &str,
+    ) -> ApiResult<()> {
+        validate_id(&self.library_id)?;
+        if self.revision < 1 {
+            return Err(ApiError::BadRequest("expected a positive revision".into()));
+        }
+        let current: Option<i64> = sqlx::query_scalar(
+            "SELECT revision FROM external_libraries \
+             WHERE user_id = ? AND id = ? AND ciphertext IS NOT NULL",
+        )
+        .bind(owner)
+        .bind(&self.library_id)
+        .fetch_optional(db)
+        .await?;
+        if current != Some(self.revision) {
+            return Err(conflict());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -117,6 +173,34 @@ async fn save(
     // Take the write lock before checking the aggregate limit so concurrent
     // creations cannot overrun the snapshot budget.
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(destination) = &catalog.destination {
+        if catalog.expected_revision == 0 {
+            return Err(ApiError::BadRequest(
+                "moves require an existing source".into(),
+            ));
+        }
+        match destination {
+            Destination::External(target) => {
+                if target.library_id == id {
+                    return Err(ApiError::BadRequest(
+                        "source and destination must differ".into(),
+                    ));
+                }
+                target.verify(&mut tx, &user.user_id).await?;
+            }
+            Destination::Local {
+                folder_snapshot,
+                file_snapshot,
+            } => {
+                Listing::Folders
+                    .verify(&mut tx, &user.user_id, Some(folder_snapshot))
+                    .await?;
+                Listing::Files
+                    .verify(&mut tx, &user.user_id, Some(file_snapshot))
+                    .await?;
+            }
+        }
+    }
     let revision = catalog.expected_revision + 1;
     let changed = if catalog.expected_revision == 0 {
         sqlx::query(
@@ -190,9 +274,11 @@ async fn remove(
 mod tests {
     use super::*;
     use crate::{config::Settings, db};
+    use serde_json::json;
     use std::sync::Arc;
 
     const ID: &str = "39174d1a-fdb5-4d27-8dda-7ec7ca31fe66";
+    const OTHER: &str = "f3ee3e9f-7249-49e9-969c-2bf99a0ef71a";
 
     async fn state() -> (AppState, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -227,6 +313,7 @@ mod tests {
             expected_revision: revision,
             nonce: STANDARD.encode([byte; 12]),
             ciphertext: STANDARD.encode([byte; 48]),
+            destination: None,
         }
     }
 
@@ -307,6 +394,109 @@ mod tests {
             .unwrap()
             .0
             .is_empty());
+    }
+
+    #[test]
+    fn a_supplied_move_guard_must_be_complete_and_unambiguous() {
+        let parse = |destination| {
+            serde_json::from_value::<SaveCatalog>(json!({
+                "expected_revision": 1, "nonce": "n", "ciphertext": "c", "destination": destination
+            }))
+        };
+        assert!(parse(json!({"library_id": OTHER, "revision": 3})).is_ok());
+        assert!(parse(json!({"file_snapshot": "1", "folder_snapshot": "2"})).is_ok());
+        for invalid in [
+            json!(null),
+            json!({}),
+            json!([OTHER, 3]),
+            json!({"library_id": OTHER}),
+            json!({"file_snapshot": "1"}),
+            json!({"folder_snapshot": "1", "file_snapshot": 2}),
+            json!({"library_id": OTHER, "revision": 3, "file_snapshot": "1"}),
+        ] {
+            assert!(parse(invalid.clone()).is_err(), "accepted {invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_checks_both_catalogs_and_ignores_other_accounts_and_retired_libraries() {
+        let (state, _dir) = state().await;
+        write(&state, "alice", 0, 1).await.unwrap();
+        let create = |owner| {
+            save(
+                State(state.clone()),
+                user(owner),
+                Path(OTHER.into()),
+                Json(payload(0, 2)),
+            )
+        };
+        let retire = |source_revision, id: &str, revision| {
+            let mut catalog = payload(source_revision, 3);
+            catalog.destination = Some(Destination::External(ExternalDestination {
+                library_id: id.into(),
+                revision,
+            }));
+            save(
+                State(state.clone()),
+                user("alice"),
+                Path(ID.into()),
+                Json(catalog),
+            )
+        };
+        let _ = create("bob").await.unwrap();
+        assert!(matches!(
+            retire(1, OTHER, 1).await,
+            Err(ApiError::Conflict(_))
+        ));
+        assert!(matches!(
+            retire(1, ID, 1).await,
+            Err(ApiError::BadRequest(_))
+        ));
+        let _ = create("alice").await.unwrap();
+        assert!(matches!(
+            retire(1, OTHER, 2).await,
+            Err(ApiError::Conflict(_))
+        ));
+        assert_eq!(retire(1, OTHER, 1).await.unwrap().0.revision, 2);
+        assert!(matches!(
+            retire(1, OTHER, 1).await,
+            Err(ApiError::Conflict(_))
+        ));
+        remove(
+            State(state.clone()),
+            user("alice"),
+            Path(OTHER.into()),
+            Query(Revision { revision: 1 }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            retire(2, OTHER, 1).await,
+            Err(ApiError::Conflict(_))
+        ));
+        assert_eq!(write(&state, "alice", 2, 4).await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_move_into_local_storage_checks_both_destination_snapshots() {
+        let (state, _dir) = state().await;
+        write(&state, "alice", 0, 1).await.unwrap();
+        let retire = |folders: &str, files: &str| {
+            let mut catalog = payload(1, 2);
+            catalog.destination = Some(Destination::Local {
+                folder_snapshot: folders.into(),
+                file_snapshot: files.into(),
+            });
+            save(
+                State(state.clone()),
+                user("alice"),
+                Path(ID.into()),
+                Json(catalog),
+            )
+        };
+        assert!(matches!(retire("0", "1").await, Err(ApiError::Conflict(_))));
+        assert!(matches!(retire("1", "0").await, Err(ApiError::Conflict(_))));
+        assert_eq!(retire("0", "0").await.unwrap().0.revision, 2);
     }
 
     #[test]

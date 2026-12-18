@@ -2,6 +2,7 @@ import { defineStore } from "pinia";
 import { ref, computed, watch } from "vue";
 
 import { foldersApi } from "@/api/folders";
+import { trackSession } from "@/api/client";
 import { cryptoApi, ensureCryptoReady } from "@/workers/crypto";
 import { useAuthStore } from "./auth";
 import { useFilesStore } from "./files";
@@ -158,7 +159,7 @@ export const useFoldersStore = defineStore("folders", () => {
   watch([search, sortKey, sortDir], () => { page.value = 0; });
   watch(totalPages, count => { if (page.value >= count) page.value = count - 1; });
 
-  async function loadTree(): Promise<void> {
+  async function loadTree(): Promise<string | undefined> {
     const requestId = ++loadId;
     loading.value = true;
     error.value = null;
@@ -166,7 +167,7 @@ export const useFoldersStore = defineStore("folders", () => {
       await ensureCryptoReady();
       if (requestId !== loadId) return;
       const mk = masterKey();
-      const { folders: rows } = await foldersApi.list();
+      const { folders: rows, snapshot } = await foldersApi.list();
 
       // 1. decrypt parent ids with master_key
       const shape: { row: FolderInfo; parentId: string | null }[] = [];
@@ -243,6 +244,7 @@ export const useFoldersStore = defineStore("folders", () => {
         name: nameById.get(s.row.id) ?? "(encrypted)",
         createdAt: s.row.created_at,
       }));
+      return snapshot;
     } catch (e) {
       if (requestId === loadId) error.value = (e as Error).message;
     } finally {
@@ -267,8 +269,20 @@ export const useFoldersStore = defineStore("folders", () => {
       await mounts.editFolder(parentId, { name }, true);
       return;
     }
+    await createLocalFolder(name, parentId);
+  }
+
+  async function createLocalFolder(name: string, parentId: string | null,
+    move?: { signal: AbortSignal; snapshot: string; mode?: "photos" | "normal" }) {
+    const signal = move?.signal;
+    const sameSession = trackSession();
+    function check() {
+      signal?.throwIfAborted();
+      if (!sameSession()) throw new DOMException("Account changed", "AbortError");
+    }
     try {
       await ensureCryptoReady();
+      check();
       const mk = masterKey();
       const folderKey = await cryptoApi.newFolderKey();
       let wrapperKey: Uint8Array;
@@ -282,7 +296,10 @@ export const useFoldersStore = defineStore("folders", () => {
       const wrapped = await cryptoApi.wrapFolderKey(folderKey, wrapperKey);
       const nameEnc = await cryptoApi.encryptFolderName(folderKey, name);
       const parentEnc = await cryptoApi.encryptParentId(mk, parentId);
+      const type = move?.mode ? await encrypt(folderKey, new TextEncoder().encode(move.mode)) : null;
       const body: CreateFolderRequest = {
+        ...(move && { expected_folder_snapshot: move.snapshot }),
+        ...(type && { encrypted_type: toBase64(type.ciphertext), encrypted_type_nonce: toBase64(type.iv) }),
         encrypted_parent_id: parentEnc ? toBase64(parentEnc.ciphertext) : null,
         encrypted_parent_id_nonce: parentEnc ? toBase64(parentEnc.iv) : null,
         encrypted_folder_key: toBase64(wrapped.ciphertext),
@@ -290,13 +307,16 @@ export const useFoldersStore = defineStore("folders", () => {
         encrypted_name: toBase64(nameEnc.ciphertext),
         encrypted_name_nonce: toBase64(nameEnc.iv),
       };
-      const { id } = await foldersApi.create(body);
+      check();
+      const { id, snapshot } = await foldersApi.create(body);
+      check();
       folders.value = [
         ...folders.value,
-        { id, parentId, folderKey, name, createdAt: new Date().toISOString() },
+        { id, parentId, folderKey, name, mode: move?.mode, createdAt: new Date().toISOString() },
       ];
+      return { id, snapshot };
     } catch (e) {
-      error.value = (e as Error).message;
+      if (sameSession() && !signal?.aborted) error.value = (e as Error).message;
       throw e;
     }
   }
@@ -415,6 +435,7 @@ export const useFoldersStore = defineStore("folders", () => {
     navigateTo,
     setPage,
     createFolder,
+    createLocalFolder,
     renameFolder,
     moveFolder,
     deleteFolder,

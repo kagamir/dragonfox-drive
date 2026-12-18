@@ -92,7 +92,7 @@ internal class TransferRuntime private constructor(private val app: Context) {
         val accountKey = client.session.server + "\n" + client.session.userId
         val changes = MutableStateFlow(0L)
         lateinit var engine: SyncEngine
-        engine = SyncEngine(app, client, accountKey) { cancel ->
+        engine = SyncEngine(app, client, accountKey, onChanged = { changes.update { it + 1 } }) { cancel ->
             try {
                 ActiveTransferService.acquire(app, progress = {
                     engine.status.value.let { it.completed to it.total }

@@ -43,6 +43,29 @@ describe("MovePickerModal", () => {
     w.unmount();
   });
 
+  it("offers the local root and other libraries from a mount, but only local parents for mounts", async () => {
+    setActivePinia(createPinia());
+    const folders = useFoldersStore();
+    folders.currentFolderId = "mount:one";
+    vi.spyOn(folders, "navigation", "get").mockReturnValue(new Map([
+      ["local", { id: "local", name: "Work", parentId: null }],
+      ["mount:one", { id: "mount:one", name: "Archive", parentId: "local", provider: "WebDAV" }],
+      ["mount:two", { id: "mount:two", name: "Photos", parentId: null, provider: "S3" }],
+      ["mount:two:child", { id: "mount:two:child", name: "Camera", parentId: "mount:two" }],
+    ]));
+    const w = mount(MovePickerModal, { props: { open: true }, attachTo: document.body, global });
+    await flushPromises();
+    const button = [...document.body.querySelectorAll("button")].find(el => el.textContent?.includes("Camera"));
+    button!.click();
+    expect(w.emitted("pick")?.[0]).toEqual(["mount:two:child"]);
+    document.body.querySelector<HTMLButtonElement>('[data-testid="move-root-btn"]')!.click();
+    expect(w.emitted("pick")?.[1]).toEqual([null]);
+    await w.setProps({ localOnly: true });
+    expect(document.body.textContent).toContain("Work");
+    expect(document.body.textContent).not.toMatch(/Archive|Camera|Photos/);
+    w.unmount();
+  });
+
   it("renders nothing when open is false", () => {
     setActivePinia(createPinia());
     const w = mount(MovePickerModal, { props: { open: false }, attachTo: document.body, global });

@@ -8,6 +8,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.dragonfox.drive.background.AccountTransfers
+import dev.dragonfox.drive.background.ActiveTransferService
 import dev.dragonfox.drive.background.TransferRuntime
 import dev.dragonfox.drive.R
 import dev.dragonfox.drive.gallery.PhotoLoader
@@ -33,17 +34,22 @@ import dev.dragonfox.drive.sync.SyncEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import dev.dragonfox.drive.transfer.ManualTransfers
+import dev.dragonfox.drive.transfer.MoveConflict
+import dev.dragonfox.drive.transfer.moveAcrossLibraries
 import dev.dragonfox.drive.transfer.storageMessage
 import kotlinx.coroutines.async
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class DriveModel(private val app: Application) : AndroidViewModel(app), HomeManagement {
     private val preferences = app.getSharedPreferences("appearance", Context.MODE_PRIVATE)
@@ -84,7 +90,7 @@ internal class DriveModel(private val app: Application) : AndroidViewModel(app),
         private set
     var photoLoader by mutableStateOf<PhotoLoader?>(null)
         private set
-    // Mounts participate in Home only. Keep the sync and mount-point pickers local.
+    // Home and Sync project mounts onto the same local folder tree.
     var mounts by mutableStateOf(emptyList<MountedLibrary>())
         private set
     var cloudFiles by mutableStateOf<List<CloudFile>>(emptyList())
@@ -194,6 +200,10 @@ internal class DriveModel(private val app: Application) : AndroidViewModel(app),
         cloudFolders = folders
         cloudFiles = files
         homeRefreshNotice = null
+        reloadMounts(api)
+    }
+
+    private suspend fun reloadMounts(api: DriveClient) {
         try {
             var skipped = false
             mounts = onServer(api) { ExternalLibraries(it).mounts { skipped = true } }
@@ -201,13 +211,17 @@ internal class DriveModel(private val app: Application) : AndroidViewModel(app),
         } catch (e: Exception) {
             // A provider index error must not block access to local folders.
             if (e is CancellationException || (e is StatusException && e.status == 401)) throw e
+            mounts = emptyList()
             homeRefreshNotice = app.getString(R.string.ext_mount_reload_error)
         }
     }
 
     suspend fun refreshFolders() {
         val api = currentApi()
-        cloudChanges.withLock { cloudFolders = onServer(api, DriveClient::listFolders) }
+        cloudChanges.withLock {
+            cloudFolders = onServer(api, DriveClient::listFolders)
+            reloadMounts(api)
+        }
     }
 
     suspend fun refreshDrive() {
@@ -315,23 +329,49 @@ internal class DriveModel(private val app: Application) : AndroidViewModel(app),
 
     override suspend fun move(items: List<HomeItem>, parentId: String?) {
         val first = items.first().id.mountPath()
+        val destination = parentId.mountPath()
+        require(items.all { it.id.mountPath()?.libraryId == first?.libraryId })
+        if (first != null && first.itemId == null) {
+            require(items.size == 1 && destination == null)
+            homeWrite { ExternalLibraries(it).save(mounts.resolve(first).config.copy(mountParentId = parentId)) }
+            return
+        }
+        if (first?.libraryId != destination?.libraryId) {
+            moveAcross(items, parentId)
+            return
+        }
         if (first == null) {
-            require(parentId.mountPath() == null && items.none { it.id.mountPath() != null })
             applyBatch(items) { api, item ->
                 if (item.isFolder) api.moveFolder(item.id, parentId) else api.moveFile(item.id, parentId)
             }
             return
         }
         homeWrite { client ->
-            val provider = ExternalLibraries(client)
-            val config = mounts.resolve(first).config
-            if (first.itemId == null) {
-                require(items.size == 1 && parentId.mountPath() == null)
-                provider.save(config.copy(mountParentId = parentId))
-            } else {
-                val ids = items.map { requireNotNull(first.destination(it.id)) }
-                provider.move(config, ids, first.destination(parentId))
+            val ids = items.map { requireNotNull(first.destination(it.id)) }
+            ExternalLibraries(client).move(mounts.resolve(first).config, ids, first.destination(parentId))
+        }
+    }
+
+    private suspend fun moveAcross(items: List<HomeItem>, parentId: String?) {
+        val scope = homeScope ?: throw CancellationException()
+        val stopped = AtomicBoolean()
+        try {
+            homeWrite { api ->
+                ActiveTransferService.acquire(app, onStopped = { stopped.set(true) }).use {
+                    moveAcrossLibraries(api, items.map { it.id }, parentId, cloudFolders, cloudFiles, mounts) {
+                        if (!scope.isActive || runtime.current.value?.client !== api) throw CancellationException()
+                        if (stopped.get()) throw IOException(app.getString(R.string.df_request_failed))
+                    }
+                }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: MoveConflict) {
+            throw IOException(app.getString(if (e.containsMount) R.string.df_move_contains_mount else R.string.df_move_duplicate), e)
+        } catch (e: Exception) {
+            val reason = if (e is StatusException && e.status == 409) app.getString(R.string.ext_catalog_conflict)
+                else e.localizedMessage ?: app.getString(R.string.df_request_failed)
+            throw IOException(app.getString(R.string.df_move_incomplete, reason), e)
         }
     }
 

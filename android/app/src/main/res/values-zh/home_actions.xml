@@ -18,6 +18,10 @@
     <string name="df_home_share">分享</string>
     <string name="df_home_actions_for">%1$s 的操作</string>
     <string name="df_home_move_here">移动到此处</string>
+    <string name="df_move_across">跨库移动会通过本机传输文件，校验通过后再删除原件。已有分享链接将失效。</string>
+    <string name="df_move_contains_mount">挂载点和包含挂载点的文件夹只能移至本地目录。</string>
+    <string name="df_move_duplicate">存在同名项目，请重命名后重试。</string>
+    <string name="df_move_incomplete">无法确认移动已完成。%1$s 目标目录可能已有副本，请检查两边的目录后再重试。</string>
     <string name="df_home_selected">已选 %1$d 项</string>
     <string name="df_home_delete_one">永久删除“%1$s”？</string>
     <string name="df_home_delete_many">永久删除这 %1$d 个项目？</string>

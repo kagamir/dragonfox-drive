@@ -2,7 +2,7 @@ import { defineStore } from "pinia";
 import { computed, nextTick, reactive, ref, shallowRef, watch } from "vue";
 
 import { filesApi } from "@/api/files";
-import { refreshAuthToken, ApiError } from "@/api/client";
+import { refreshAuthToken, ApiError, trackSession } from "@/api/client";
 import type { FileMeta } from "@/api/types";
 import { cryptoApi, ensureCryptoReady } from "@/workers/crypto";
 import { useAuthStore } from "./auth";
@@ -12,7 +12,7 @@ import { isMounted } from "@/util/mountId";
 import { FILE_CHUNK_SIZE, chunkCount, newContentId, manifestCreatedAt, serializeManifest, toBase64, fromBase64, toHex, type Manifest } from "@/crypto/file";
 import { kindOf, canPreview, PREVIEW_CAPS, type FileKind } from "@/crypto/preview";
 import { displayMime, mediaKind } from "@/util/media";
-import type { WrappedKey } from "@/crypto/keys";
+import { moveReader, verifyMoveTarget, type MoveSource } from "@/crypto/move";
 
 export interface UploadSession {
   fileId: string;
@@ -30,8 +30,16 @@ export interface DownloadSession {
   abort: AbortController;
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+async function delay(ms: number, signal?: AbortSignal) {
+  await new Promise<void>(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
 }
 
 /** Run `fn` over `items` with at most `limit` concurrent invocations. */
@@ -78,6 +86,8 @@ export const useFilesStore = defineStore("files", () => {
     ? { ...displayNames.value, ...mounts.listing.names } : displayNames.value);
   const allMimes = computed(() => mounts.listing.files.size
     ? { ...displayMimes.value, ...mounts.listing.mimes } : displayMimes.value);
+  const allCaptures = computed(() => mounts.listing.files.size
+    ? { ...displayCapturedAt.value, ...mounts.listing.captures } : displayCapturedAt.value);
   watch(() => auth.masterKey, () => {
     ++refreshId;
     files.value = [];
@@ -168,13 +178,13 @@ export const useFilesStore = defineStore("files", () => {
     return cryptoApi.decryptParentId(masterKey(), fromBase64(parent), fromBase64(nonce));
   }
 
-  async function refresh(): Promise<void> {
+  async function refresh(): Promise<string | undefined> {
     loading.value = true;
     error.value = null;
     const id = ++refreshId;
     const baseline = files.value;
     try {
-      const { files: rows } = await filesApi.list();
+      const { files: rows, snapshot } = await filesApi.list();
       if (id !== refreshId) return;
 
       // Build the next listing off-screen. Publishing rows before their parent
@@ -237,6 +247,7 @@ export const useFilesStore = defineStore("files", () => {
       displayCapturedAt.value = captures;
       unplacedFileCount.value = unplaced;
       files.value = rows;
+      return snapshot;
     } catch (e) {
       if (id === refreshId) error.value = (e as Error).message;
     } finally {
@@ -247,6 +258,58 @@ export const useFilesStore = defineStore("files", () => {
   function filesWithParent(parentId: string | null): FileMeta[] {
     if (parentId && isMounted(parentId)) return mounts.listing.children.get(parentId) ?? [];
     return files.value.filter((file) => fileParents.value[file.id] === parentId);
+  }
+
+  // Local uploads and moves use the same wrapping scheme. Only public row
+  // fields leave the client. Source names and timestamps stay in the manifest.
+  async function prepareLocalUpload(file: File | MoveSource, parentId: string | null) {
+    await ensureCryptoReady();
+    const { fileKey, ivBase } = await cryptoApi.newFileKeyMaterial();
+    const wrapped = await cryptoApi.wrap(fileKey, wrapKeyForFile(parentId));
+    const parentEnc = await cryptoApi.encryptParentId(masterKey(), parentId);
+    const metadata = "manifest" in file ? file.manifest : {
+      name: file.name, mime: file.type || "application/octet-stream", size: file.size,
+      created_at: manifestCreatedAt(file.lastModified),
+      captured_at: mediaKind(file.type, file.name) === "image" ? await cryptoApi.readCaptureTime(file) : undefined,
+    };
+    const manifest: Manifest = {
+      ...metadata, version: 1, chunk_size: FILE_CHUNK_SIZE,
+      iv_base: toBase64(ivBase), content_id: newContentId(),
+    };
+    const em = await cryptoApi.seal(fileKey, serializeManifest(manifest));
+    const sealed = { encrypted_manifest: toBase64(em.ciphertext), encrypted_manifest_nonce: toBase64(em.iv) };
+    const body = {
+      total_size: manifest.size,
+      chunk_count: chunkCount(manifest.size),
+      encrypted_file_key: toBase64(wrapped.ciphertext),
+      encrypted_file_key_nonce: toBase64(wrapped.iv),
+      ...(parentEnc && {
+        encrypted_parent_id: toBase64(parentEnc.ciphertext),
+        encrypted_parent_id_nonce: toBase64(parentEnc.iv),
+      }),
+    };
+    return { fileKey, ivBase, body, manifest, sealed };
+  }
+
+  async function sendChunk(id: string, index: number, cipher: Uint8Array, sameSession: () => boolean, signal?: AbortSignal) {
+    let attempt = 0;
+    let refreshed = false;
+    while (!signal?.aborted) {
+      if (!sameSession()) throw new DOMException("Account changed", "AbortError");
+      try {
+        await filesApi.putChunk(id, index, cipher, undefined, signal);
+        return;
+      } catch (e) {
+        if (signal?.aborted) return;
+        if (!sameSession()) throw e;
+        if (!refreshed && e instanceof ApiError && e.status === 401) {
+          refreshed = true;
+          if (await refreshAuthToken()) continue;
+        }
+        if (++attempt > 3) throw e;
+        await delay(500 * 2 ** attempt, signal);
+      }
+    }
   }
 
   async function upload(file: File, parentId = useFoldersStore().currentFolderId): Promise<string> {
@@ -270,56 +333,15 @@ export const useFilesStore = defineStore("files", () => {
         transfer.phase = "done";
         return id;
       }
-      await ensureCryptoReady();
-      const mk = masterKey();
-      const { fileKey, ivBase } = await cryptoApi.newFileKeyMaterial();
-      const total = file.size;
-      const n = chunkCount(total);
-
-      const foldersStore = useFoldersStore();
-      let wrapKey: Uint8Array;
-      if (parentId === null) {
-        wrapKey = mk;
-      } else {
-        const fk = foldersStore.folderKeyOf(parentId);
-        if (!fk) throw new Error("current folder key not available");
-        wrapKey = fk;
-      }
-      const wrapped: WrappedKey = await cryptoApi.wrap(fileKey, wrapKey);
-      const parentEnc = await cryptoApi.encryptParentId(mk, parentId);
-      ({ id } = await filesApi.create({
-        total_size: total,
-        chunk_count: n,
-        encrypted_file_key: toBase64(wrapped.ciphertext),
-        encrypted_file_key_nonce: toBase64(wrapped.iv),
-        ...(parentEnc
-          ? {
-              encrypted_parent_id: toBase64(parentEnc.ciphertext),
-              encrypted_parent_id_nonce: toBase64(parentEnc.iv),
-            }
-          : {}),
-      }));
+      const sameSession = trackSession();
+      const { fileKey, ivBase, manifest, body, sealed } = await prepareLocalUpload(file, parentId);
+      if (!sameSession()) throw new DOMException("Account changed", "AbortError");
+      const { total_size: total, chunk_count: n } = body;
+      ({ id } = await filesApi.create(body));
+      if (!sameSession()) throw new DOMException("Account changed", "AbortError");
       fileParents.value[id] = parentId;
-
-      const contentId = newContentId();
-      const manifestObj = {
-        version: 1,
-        name: file.name,
-        mime: file.type || "application/octet-stream",
-        size: total,
-        chunk_size: FILE_CHUNK_SIZE,
-        iv_base: toBase64(ivBase),
-        content_id: contentId,
-        // File pickers and drag-and-drop expose the source modification time.
-        created_at: manifestCreatedAt(file.lastModified),
-        captured_at: mediaKind(file.type, file.name) === "image" ? await cryptoApi.readCaptureTime(file) : undefined,
-      };
-      const manifestBytes = serializeManifest(manifestObj);
-      const em = await cryptoApi.seal(fileKey, manifestBytes);
-      await filesApi.putManifest(id, {
-        encrypted_manifest: toBase64(em.ciphertext),
-        encrypted_manifest_nonce: toBase64(em.iv),
-      });
+      await filesApi.putManifest(id, sealed);
+      if (!sameSession()) throw new DOMException("Account changed", "AbortError");
 
       const done = new Set<number>();
       session = reactive<UploadSession>({
@@ -340,33 +362,15 @@ export const useFilesStore = defineStore("files", () => {
         const start = i * FILE_CHUNK_SIZE;
         const slice = file.slice(start, Math.min(start + FILE_CHUNK_SIZE, total));
         const plaintext = new Uint8Array(await slice.arrayBuffer());
-        let attempt = 0;
-        let refreshed = false;
-        while (true) {
-          const ciphertext = await cryptoApi.encryptChunk(fileKey, ivBase, i, plaintext, contentId);
-          try {
-            await filesApi.putChunk(
-              id, i, ciphertext,
-              undefined,
-              session!.abort.signal,
-            );
-            break;
-          } catch (e) {
-            if (session!.abort.signal.aborted) return;
-            if (!refreshed && e instanceof ApiError && e.status === 401) {
-              refreshed = true;
-              if (await refreshAuthToken()) continue;
-            }
-            if (++attempt > 3) throw e;
-            await delay(500 * 2 ** attempt);
-          }
-        }
+        const cipher = await cryptoApi.encryptChunk(fileKey, ivBase, i, plaintext, manifest.content_id);
+        await sendChunk(id, i, cipher, sameSession, session!.abort.signal);
         done.add(i);
         session!.progress = done.size / n;
         uploadProgress.value = session!.progress;
       });
 
       if (session.abort.signal.aborted) return id;
+      if (!sameSession()) throw new DOMException("Account changed", "AbortError");
       session.phase = "finalizing";
       await filesApi.finalize(id);
       session.phase = "done";
@@ -407,15 +411,64 @@ export const useFilesStore = defineStore("files", () => {
     URL.revokeObjectURL(url);
   }
 
+  function localReader(id: string) {
+    return async (i: number, signal?: AbortSignal) => {
+      const response = await (signal ? filesApi.getChunk(id, i, signal) : filesApi.getChunk(id, i));
+      return new Uint8Array(await response.arrayBuffer());
+    };
+  }
+
   // Local and mounted entries feed the same authenticated decryption,
   // thumbnail and streaming paths. Only the ciphertext source differs.
-  async function openContent(meta: FileMeta) {
+  async function openContent(meta: FileMeta): Promise<MoveSource> {
     if (isMounted(meta.id)) return mounts.open(meta.id);
-    const unlocked = await unlockFile(meta);
-    return { ...unlocked, fetchChunk: async (i: number, signal?: AbortSignal) => {
-      const response = await (signal ? filesApi.getChunk(meta.id, i, signal) : filesApi.getChunk(meta.id, i));
-      return new Uint8Array(await response.arrayBuffer());
-    } };
+    return { ...await unlockFile(meta), fetchChunk: localReader(meta.id) };
+  }
+
+  /** Keep the verified destination's encrypted row for checking the final
+   * snapshot, so concurrent reparenting or edits cannot authorize deletion. */
+  async function copyToLocal(source: MoveSource, parentId: string | null, folderSnapshot: string,
+    signal?: AbortSignal, progress?: (ratio: number) => void) {
+    const sameSession = trackSession();
+    const check = () => {
+      signal?.throwIfAborted();
+      if (!sameSession()) throw new DOMException("Account changed", "AbortError");
+    };
+    check();
+    const read = moveReader(source, signal);
+    const { fileKey, ivBase, body, sealed, manifest } = await prepareLocalUpload(source, parentId);
+    check();
+    const { id } = await filesApi.create({ ...body, expected_folder_snapshot: folderSnapshot });
+    const count = body.chunk_count;
+    try {
+      check();
+      await filesApi.putManifest(id, sealed);
+      for (let i = 0; i < count; i++) {
+        const plain = await read(i);
+        const cipher = await cryptoApi.encryptChunk(fileKey, ivBase, i, plain, manifest.content_id);
+        await sendChunk(id, i, cipher, sameSession, signal);
+        check();
+        progress?.((i + 1) / (2 * count));
+      }
+      check();
+    } catch (error) {
+      if (sameSession()) await filesApi.remove(id).catch(() => undefined);
+      throw error;
+    }
+
+    // Once finalization starts a lost response can mean a committed file.
+    // Never remove it unconditionally from here, even when verification fails.
+    await filesApi.finalize(id);
+    check();
+    await verifyMoveTarget({ fileKey, manifest, fetchChunk: localReader(id) }, signal, ratio => progress?.((1 + ratio) / 2));
+    check();
+    const matches = (row: FileMeta) => row.id === id && row.status === "ready" &&
+      row.total_size === body.total_size && row.chunk_count === count &&
+      row.encrypted_file_key === body.encrypted_file_key && row.encrypted_file_key_nonce === body.encrypted_file_key_nonce &&
+      row.encrypted_parent_id === (body.encrypted_parent_id ?? null) &&
+      row.encrypted_parent_id_nonce === (body.encrypted_parent_id_nonce ?? null) &&
+      row.encrypted_manifest === sealed.encrypted_manifest && row.encrypted_manifest_nonce === sealed.encrypted_manifest_nonce;
+    return { id, matches };
   }
 
   async function download(meta: FileMeta): Promise<void> {
@@ -769,7 +822,7 @@ export const useFilesStore = defineStore("files", () => {
     displayNames: allNames,
     displayMimes: allMimes,
     displayCreatedAt,
-    displayCapturedAt,
+    displayCapturedAt: allCaptures,
     activeUploads,
     activeDownloads,
     fileParents,
@@ -786,6 +839,8 @@ export const useFilesStore = defineStore("files", () => {
     saveTextFile,
     createTextFile,
     unlockFile,
+    openContent,
+    copyToLocal,
     preview,
     previewError,
     previewLoading,

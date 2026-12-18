@@ -1,4 +1,5 @@
 import { http, request, trackSession } from "@/api/client";
+import type { MoveDestination } from "@/api/types";
 import { fromBase64, toBase64 } from "@/crypto/file";
 import type { RawKey } from "@/crypto/kdf";
 import { decrypt, encrypt } from "@/crypto/symmetric";
@@ -29,6 +30,7 @@ export interface ExternalFile {
   mime: string;
   size: number;
   createdAt: string;
+  capturedAt?: string;
   key: string;
   iv: string;
   deleting?: boolean;
@@ -134,6 +136,7 @@ export async function openLibrary(key: RawKey, row: SealedRecord): Promise<Exter
       !Array.isArray(files) || files.some((f: ExternalFile) => !f || typeof f.id !== "string" || !/^[0-9a-f]{32}$/.test(f.id) ||
         !Number.isSafeInteger(f.size) || f.size < 0 || typeof f.name !== "string" ||
         typeof f.mime !== "string" || typeof f.createdAt !== "string" ||
+        (f.capturedAt !== undefined && typeof f.capturedAt !== "string") ||
         (f.deleting !== undefined && typeof f.deleting !== "boolean") ||
         fromBase64(f.key).length !== 32 || fromBase64(f.iv).length !== 12) ||
       new Set(files.map((f: ExternalFile) => f.id)).size !== files.length) {
@@ -151,7 +154,7 @@ export async function listLibraries(key: RawKey) {
   return { libraries, unreadable: rows.length - libraries.length };
 }
 
-export async function saveLibrary(key: RawKey, library: ExternalLibrary): Promise<ExternalLibrary> {
+export async function saveLibrary(key: RawKey, library: ExternalLibrary, destination?: MoveDestination): Promise<ExternalLibrary> {
   const sameSession = trackSession();
   const { config, files, folders } = library;
   // Every writer must understand the new default for future uploads, even
@@ -164,6 +167,7 @@ export async function saveLibrary(key: RawKey, library: ExternalLibrary): Promis
   if (!sameSession()) throw new Error("Account changed");
   const response = await http.put<Response>(`${collection}/${library.id}`, {
     expected_revision: library.revision, nonce: toBase64(sealed.iv), ciphertext: toBase64(sealed.ciphertext),
+    ...(destination && { destination }),
   }, { rawResponse: true });
   const { revision } = await response.json() as { revision: number };
   if (revision !== library.revision + 1) throw new Error("Unexpected catalog revision");

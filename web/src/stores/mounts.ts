@@ -1,11 +1,12 @@
 import { defineStore } from "pinia";
 import { computed, watch } from "vue";
 import { ApiError, trackSession } from "@/api/client";
-import type { FileMeta } from "@/api/types";
+import type { FileMeta, LibrarySnapshot, MoveDestination } from "@/api/types";
 import { createLibrarySession } from "@/composables/useExternalLibraries";
-import { chunkCount, FILE_CHUNK_SIZE, fromBase64, newContentId, type Manifest } from "@/crypto/file";
+import { chunkCount, newContentId } from "@/crypto/file";
 import { validFolderName, type ExternalFile, type ExternalFolder, type ExternalLibrary } from "@/external/catalog";
-import { chunkReader, deleteFileObjects, uploadFile } from "@/external/files";
+import { externalContent, deleteFileObjects, uploadFile } from "@/external/files";
+import { receiveMove, type MoveTree } from "@/external/receiveMove";
 import { publishUpload } from "@/external/publish";
 import { i18n } from "@/locales";
 import { isMounted, mountId } from "@/util/mountId";
@@ -42,6 +43,7 @@ export const useMountsStore = defineStore("mounts", () => {
     const children = new Map<string, FileMeta[]>();
     const names: Record<string, string> = {};
     const mimes: Record<string, string> = {};
+    const captures: Record<string, number> = {};
     for (const library of session.libraries.value) {
       for (const file of library.files) {
         const id = mountId(library.id, file.id);
@@ -58,9 +60,10 @@ export const useMountsStore = defineStore("mounts", () => {
         children.set(parent, items);
         names[id] = file.name;
         mimes[id] = file.mime;
+        if (file.capturedAt) captures[id] = Date.parse(file.capturedAt);
       }
     }
-    return { files, children, names, mimes };
+    return { files, children, names, mimes, captures };
   });
 
   function locate(id: string) {
@@ -86,9 +89,20 @@ export const useMountsStore = defineStore("mounts", () => {
 
   function open(id: string) {
     const { library, file } = fileAt(id);
-    const manifest: Manifest = { version: 1, name: file.name, size: file.size, mime: file.mime,
-      chunk_size: FILE_CHUNK_SIZE, content_id: file.id, iv_base: file.iv, created_at: file.createdAt };
-    return { fileKey: fromBase64(file.key), manifest, fetchChunk: chunkReader(library, file) };
+    return externalContent(library, file);
+  }
+
+  function snapshot(id: string): LibrarySnapshot {
+    const { library } = folderAt(id);
+    return { library_id: library.id, revision: library.revision };
+  }
+
+  function importTree(id: string, tree: MoveTree, abort: AbortSignal): Promise<LibrarySnapshot> {
+    return run(async (check, signal) => {
+      const { library, folder } = folderAt(id);
+      const result = await receiveMove(library, folder?.id, tree, signal, check, session.save);
+      return { library_id: result.id, revision: result.revision };
+    }, abort);
   }
 
   // Every commit uses the revision seen by the user. Never retry a destructive
@@ -162,7 +176,7 @@ export const useMountsStore = defineStore("mounts", () => {
   // Keep a durable deletion marker until every object has been removed.
   // A failed transfer leaves the entry visible for retry from any device.
   async function finishDeletion(library: ExternalLibrary, files: ExternalFile[], folders: Set<string>,
-    check: () => void, signal: AbortSignal) {
+    check: () => void, signal: AbortSignal, destination?: MoveDestination) {
     for (const file of files) {
       check();
       await deleteFileObjects(library, file, signal);
@@ -170,7 +184,24 @@ export const useMountsStore = defineStore("mounts", () => {
     check();
     const ids = new Set(files.map(file => file.id));
     await session.save({ ...library, files: library.files.filter(file => !ids.has(file.id)),
-      folders: library.folders?.filter(folder => !folders.has(folder.id)) });
+      folders: library.folders?.filter(folder => !folders.has(folder.id)) }, destination);
+  }
+
+  // Guard the first irreversible step against changes on either side. For
+  // empty directories the only commit is the removal of the directories.
+  function retireTree(source: LibrarySnapshot, tree: MoveTree, destination: MoveDestination) {
+    return run(async (check, signal) => {
+      const { library } = locate(mountId(source.library_id));
+      if (library.revision !== source.revision) throw new MountError(t("external.conflict"));
+      const ids = new Set(tree.files.map(({ meta }) => meta.id));
+      const files = library.files.filter(f => ids.has(mountId(library.id, f.id)));
+      const folders = new Set(tree.folders.map(folder => folderAt(folder.id).folder!.id));
+      if (files.length !== ids.size || files.some(f => f.deleting)) throw new MountError(t("external.missing"));
+      const current = files.length ? await session.save({
+        ...library, files: library.files.map(f => ids.has(mountId(library.id, f.id)) ? { ...f, deleting: true } : f),
+      }, destination) : library;
+      await finishDeletion(current, files, folders, check, signal, files.length ? undefined : destination);
+    });
   }
 
   function remove(id: string, kind: "file" | "folder") {
@@ -237,6 +268,7 @@ export const useMountsStore = defineStore("mounts", () => {
 
   return {
     folders, listing, open, editFolder, setMode, editFile, move, remove, upload, replaceText,
+    snapshot, importTree, retireTree,
     refresh: session.refresh, loadError: session.loadError, unreadable: session.unreadable, clear,
   };
 });

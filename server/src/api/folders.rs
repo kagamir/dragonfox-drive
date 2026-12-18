@@ -8,7 +8,7 @@ use axum::{
     Json,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::auth::AuthUser;
@@ -16,6 +16,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::models::FolderRow;
 use crate::state::AppState;
 use crate::storage;
+use super::external_libraries::ExternalDestination;
 
 #[derive(Debug, Serialize)]
 pub struct FolderMeta {
@@ -129,8 +130,9 @@ pub async fn create(
     .bind(obj.get("encrypted_type_nonce").and_then(Value::as_str))
     .execute(&mut *tx)
     .await?;
+    let snapshot = super::tree_snapshot::Listing::Folders.token(&mut tx, &user.user_id).await?;
     tx.commit().await?;
-    Ok(Json(json!({ "id": id })))
+    Ok(Json(json!({ "id": id, "snapshot": snapshot })))
 }
 
 pub async fn patch(
@@ -207,6 +209,35 @@ pub async fn delete(
     Path(id): Path<String>,
     Json(req): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    delete_items(state, user, req, DeleteMode::Folder(id)).await
+}
+
+pub async fn delete_selection(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    if req.get("expected_folder_snapshot").is_none() || req.get("expected_file_snapshot").is_none() {
+        return Err(ApiError::BadRequest("both source snapshots are required".into()));
+    }
+    let destination = req.get("destination")
+        .filter(|v| v.is_object())
+        .and_then(|v| ExternalDestination::deserialize(v).ok())
+        .ok_or_else(|| ApiError::BadRequest("expected destination library_id and revision".into()))?;
+    delete_items(state, user, req, DeleteMode::Move(destination)).await
+}
+
+enum DeleteMode {
+    Folder(String),
+    Move(ExternalDestination),
+}
+
+async fn delete_items(
+    state: AppState,
+    user: AuthUser,
+    req: Value,
+    mode: DeleteMode,
+) -> ApiResult<Json<Value>> {
     let folder_ids: Vec<String> = req
         .get("folder_ids")
         .and_then(|v| v.as_array())
@@ -225,36 +256,49 @@ pub async fn delete(
         })
         .collect::<ApiResult<_>>()?;
 
-    if !folder_ids.contains(&id) {
-        return Err(ApiError::BadRequest("target id must be included in folder_ids".into()));
+    if folder_ids.is_empty() && file_ids.is_empty() {
+        return Err(ApiError::BadRequest("empty selection".into()));
+    }
+    if let DeleteMode::Folder(id) = &mode {
+        if !folder_ids.contains(id) {
+            return Err(ApiError::BadRequest("target id must be included in folder_ids".into()));
+        }
     }
 
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     super::tree_snapshot::check(&mut tx, &user.user_id, &req).await?;
-    {
+    if let DeleteMode::Move(destination) = &mode {
+        destination.verify(&mut tx, &user.user_id).await?;
+    }
+    // Bound the number of SQL parameters even for a large recursive move.
+    for batch in folder_ids.chunks(500) {
         let mut qb = sqlx::QueryBuilder::new("DELETE FROM folders WHERE owner_id = ");
         qb.push_bind(&user.user_id).push(" AND id IN (");
         let mut sep = qb.separated(", ");
-        for fid in &folder_ids {
+        for fid in batch {
             sep.push_bind(fid);
         }
         sep.push_unseparated(")");
         let res = qb.build().execute(&mut *tx).await?;
-        if res.rows_affected() != folder_ids.len() as u64 {
+        if res.rows_affected() != batch.len() as u64 {
             tx.rollback().await?;
             return Err(ApiError::NotFound);
         }
     }
-    if !file_ids.is_empty() {
+    for batch in file_ids.chunks(500) {
         let mut qb = sqlx::QueryBuilder::new("DELETE FROM files WHERE owner_id = ");
-        qb.push_bind(&user.user_id).push(" AND id IN (");
+        qb.push_bind(&user.user_id);
+        if matches!(mode, DeleteMode::Move(_)) {
+            qb.push(" AND status = 'ready'");
+        }
+        qb.push(" AND id IN (");
         let mut sep = qb.separated(", ");
-        for fid in &file_ids {
+        for fid in batch {
             sep.push_bind(fid.to_string());
         }
         sep.push_unseparated(")");
         let res = qb.build().execute(&mut *tx).await?;
-        if res.rows_affected() != file_ids.len() as u64 {
+        if res.rows_affected() != batch.len() as u64 {
             tx.rollback().await?;
             return Err(ApiError::NotFound);
         }
@@ -319,6 +363,8 @@ mod tests {
         let res = create(State(state.clone()), auth("u1"), Json(create_body(None))).await.unwrap();
         let id = res.0["id"].as_str().unwrap().to_string();
         assert!(!id.is_empty());
+        let listing = list(State(state.clone()), auth("u1")).await.unwrap();
+        assert_eq!(res.0["snapshot"], listing.0["snapshot"]);
         let row: (String,) = sqlx::query_as("SELECT encrypted_name FROM folders WHERE id = ?")
             .bind(&id).fetch_one(&state.db).await.unwrap();
         assert_eq!(row.0, "n");
@@ -461,6 +507,56 @@ mod tests {
         assert_eq!(fc, 0);
         let (fic,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM files WHERE owner_id='u1'").fetch_one(&state.db).await.unwrap();
         assert_eq!(fic, 0, "hard delete removes the row");
+    }
+
+    #[tokio::test]
+    async fn moving_a_selection_requires_both_snapshots_and_a_live_destination() {
+        let (state, _dir) = folders_state().await;
+        seed_user(&state, "owner").await;
+        let folder = create(State(state.clone()), auth("owner"), Json(create_body(None)))
+            .await.unwrap().0["id"].clone();
+        let file = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO files (id, owner_id, status, total_size, chunk_count) \
+                     VALUES (?, 'owner', 'ready', 0, 1)")
+            .bind(&file).execute(&state.db).await.unwrap();
+        let library = uuid::Uuid::new_v4().to_string();
+        let remove = |body| delete_selection(State(state.clone()), auth("owner"), Json(body));
+        let mut request = json!({
+            "folder_ids": [folder], "file_ids": [file],
+            "expected_folder_snapshot": "1", "expected_file_snapshot": "1",
+            "destination": {"library_id": library, "revision": 1},
+        });
+        for key in ["folder_ids", "file_ids", "expected_folder_snapshot", "expected_file_snapshot", "destination"] {
+            let mut missing = request.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(matches!(remove(missing).await, Err(ApiError::BadRequest(_))));
+        }
+        assert!(matches!(remove(request.clone()).await, Err(ApiError::Conflict(_))));
+        sqlx::query("INSERT INTO external_libraries (user_id, id, revision, nonce, ciphertext) \
+                     VALUES ('owner', ?, 1, 'n', 'c')")
+            .bind(&library).execute(&state.db).await.unwrap();
+        let mut stale = request.clone();
+        stale["destination"]["revision"] = json!(2);
+        assert!(matches!(remove(stale).await, Err(ApiError::Conflict(_))));
+        for key in ["expected_folder_snapshot", "expected_file_snapshot"] {
+            let mut stale = request.clone();
+            stale[key] = json!("0");
+            assert!(matches!(remove(stale).await, Err(ApiError::Conflict(_))));
+        }
+        let mut invalid = request.clone();
+        invalid["file_ids"] = json!([file, uuid::Uuid::new_v4()]);
+        assert!(matches!(remove(invalid).await, Err(ApiError::NotFound)));
+        // The failed file deletion must roll back the folder deletion and its revision too.
+        let mut only_file = request.clone();
+        only_file["folder_ids"] = json!([]);
+        request["file_ids"] = json!([]);
+        let mut empty = request.clone();
+        empty["folder_ids"] = json!([]);
+        assert!(matches!(remove(empty).await, Err(ApiError::BadRequest(_))));
+        assert_eq!(remove(only_file).await.unwrap().0["deleted_files"], 1);
+        assert!(matches!(remove(request.clone()).await, Err(ApiError::Conflict(_))));
+        request["expected_file_snapshot"] = json!("2");
+        assert_eq!(remove(request).await.unwrap().0["deleted_folders"], 1);
     }
 
     #[tokio::test]

@@ -1,7 +1,8 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { setActivePinia, createPinia } from "pinia";
 import { flushPromises } from "@vue/test-utils";
-import { parseManifest, toBase64, type Manifest } from "@/crypto/file";
+import { FILE_CHUNK_SIZE, chunkAad, parseManifest, toBase64, type Manifest } from "@/crypto/file";
+import { chunkIv, encryptChunk } from "@/crypto/symmetric";
 import type { FileMeta } from "@/api/types";
 
 const {
@@ -100,7 +101,7 @@ import { useFilesStore } from "./files";
 import { useAuthStore } from "./auth";
 import { cryptoApi } from "@/workers/crypto";
 import { filesApi } from "@/api/files";
-import { ApiError } from "@/api/client";
+import { ApiError, clearRefreshToken } from "@/api/client";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -253,14 +254,16 @@ describe("files store", () => {
     const old = { ...current, encrypted_parent_id: "YQ==", encrypted_parent_id_nonce: "YQ==" };
     const parent = deferred<string>();
     vi.mocked(cryptoApi.decryptParentId).mockReturnValueOnce(parent.promise);
-    vi.mocked(filesApi.list).mockResolvedValueOnce({ files: [old] }).mockResolvedValueOnce({ files: [current] });
+    vi.mocked(filesApi.list)
+      .mockResolvedValueOnce({ files: [old], snapshot: "9" })
+      .mockResolvedValueOnce({ files: [current], snapshot: "10" });
     const olderRefresh = files.refresh();
     await flushPromises();
-    await files.refresh();
+    expect(await files.refresh()).toBe("10");
     expect(files.filesWithParent(null)).toEqual([current]);
 
     parent.resolve("old-folder");
-    await olderRefresh;
+    expect(await olderRefresh).toBeUndefined();
     expect(files.filesWithParent(null)).toEqual([current]);
     expect(files.filesWithParent("old-folder")).toEqual([]);
     expect(files.displayNames.moved).toBe("dl.txt");
@@ -279,6 +282,80 @@ describe("files store", () => {
     });
     expect(createMock.mock.lastCall![0]).not.toHaveProperty("captured_at");
     expect(putManifestMock.mock.lastCall![1]).not.toHaveProperty("captured_at");
+  });
+
+  describe("copying into local storage", () => {
+    const fileKey = new Uint8Array(32).fill(27);
+    const iv = new Uint8Array(12).fill(30);
+    const manifest: Manifest = {
+      name: "sunset.jpg", mime: "image/jpeg", size: 2, version: 1,
+      content_id: "ac".repeat(16), chunk_size: FILE_CHUNK_SIZE, iv_base: toBase64(iv),
+      created_at: "2022-12-06T08:30:20.000Z", captured_at: "2021-02-09T08:30:20.000Z",
+    };
+    const source = {
+      fileKey, manifest, fetchChunk: async () => encryptChunk(fileKey, iv, new Uint8Array([1, 2]), chunkAad(manifest.content_id, 0)),
+    };
+    beforeEach(() => {
+      useAuthStore().masterKey = new Uint8Array(32);
+      getChunkMock.mockClear();
+    });
+
+    it("verifies the local copy and recognizes its encrypted identity in a later snapshot", async () => {
+      const progress = vi.fn();
+      vi.mocked(cryptoApi.encryptChunk).mockImplementationOnce((key, base, index, bytes, id) =>
+        encryptChunk(key, chunkIv(base, index), bytes, chunkAad(id!, index)));
+      getChunkMock.mockImplementationOnce(async () => new Response(putChunkMock.mock.lastCall![2]));
+      folderKeyOfMock.mockReturnValueOnce(new Uint8Array(32));
+      const receipt = await useFilesStore().copyToLocal(source, "folder", "18", undefined, progress);
+      expect(createMock.mock.lastCall![0].expected_folder_snapshot).toBe("18");
+      expect(receipt.id).toBe("fid");
+      expect(progress.mock.calls).toEqual([[0.5], [1]]);
+      expect(getChunkMock).toHaveBeenCalledWith("fid", 0);
+      expect(finalizeMock.mock.invocationCallOrder[0]).toBeLessThan(getChunkMock.mock.invocationCallOrder[0]!);
+      const saved = parseManifest(vi.mocked(cryptoApi.seal).mock.lastCall![1]);
+      expect(saved).toMatchObject({ name: manifest.name, mime: manifest.mime,
+        created_at: manifest.created_at, captured_at: manifest.captured_at });
+      expect(saved.content_id).not.toBe(manifest.content_id);
+      const row = { ...listingFile("fid"), ...createMock.mock.lastCall![0], ...putManifestMock.mock.lastCall![1] };
+      expect(receipt.matches(row)).toBe(true);
+      for (const change of [{ status: "pending" }, { encrypted_parent_id: null }, { encrypted_manifest: "edited" },
+        { encrypted_file_key_nonce: "rewrapped" }, { total_size: 0 }]) {
+        expect(receipt.matches({ ...row, ...change })).toBe(false);
+      }
+      expect(removeMock).not.toHaveBeenCalled();
+    });
+
+    it("removes a pending copy when the source chunk does not match its declared size", async () => {
+      const bad = { ...source, manifest: { ...manifest, size: 3 } };
+      await expect(useFilesStore().copyToLocal(bad, null, "1")).rejects.toThrow("chunk size");
+      expect(putChunkMock).not.toHaveBeenCalled();
+      expect(finalizeMock).not.toHaveBeenCalled();
+      expect(removeMock).toHaveBeenCalledWith("fid");
+    });
+
+    it("cleans up a pending copy on cancellation without finalizing it", async () => {
+      const abort = new AbortController();
+      await expect(useFilesStore().copyToLocal(source, null, "1", abort.signal, () => abort.abort()))
+        .rejects.toMatchObject({ name: "AbortError" });
+      expect(finalizeMock).not.toHaveBeenCalled();
+      expect(removeMock).toHaveBeenCalledWith("fid");
+    });
+
+    it("never continues a transfer under a different sign-in", async () => {
+      await expect(useFilesStore().copyToLocal({ ...source, fetchChunk: async () => {
+        clearRefreshToken();
+        return source.fetchChunk();
+      } }, null, "1")).rejects.toMatchObject({ name: "AbortError" });
+      expect(putChunkMock).not.toHaveBeenCalled();
+      expect(removeMock).not.toHaveBeenCalled();
+    });
+
+    it("fails closed on corrupt readback without deleting a finalized record", async () => {
+      getChunkMock.mockResolvedValueOnce(new Response(new Uint8Array(18)));
+      await expect(useFilesStore().copyToLocal(source, null, "1")).rejects.toThrow();
+      expect(finalizeMock).toHaveBeenCalledWith("fid");
+      expect(removeMock).not.toHaveBeenCalled();
+    });
   });
 
   it("upload runs create → putManifest → putChunk → finalize", async () => {

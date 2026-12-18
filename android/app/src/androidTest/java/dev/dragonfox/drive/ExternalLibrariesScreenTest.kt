@@ -22,6 +22,69 @@ import org.junit.runner.RunWith
 class ExternalLibrariesScreenTest {
     @get:Rule val screen = createEmptyComposeRule()
 
+    @Test fun moveAnEmptyFolderIntoAMountAndUseItAsASyncDestination() {
+        val server = InstrumentationRegistry.getArguments().getString("syncServer")
+        assumeNotNull(server)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val client = DriveClient.register(requireNotNull(server), "move_" + UUID.randomUUID().toString().take(12),
+            UUID.randomUUID().toString()) {}
+        val vault = SessionVault(context)
+        val original = vault.read()
+        try {
+            val parent = client.createFolder(null, "Backups")
+            val source = client.createFolder(null, "Camera")
+            val api = ExternalLibraries(client)
+            // An empty folder only needs the encrypted catalog. No provider is reachable.
+            val library = ExternalLibrary("Archive", "https://127.0.0.1/dav/", mountParentId = parent.id)
+            api.save(library)
+            val mount = "mount:" + library.id
+            vault.save(client.session)
+            ActivityScenario.launch(MainActivity::class.java).use {
+                fun click(tag: String) {
+                    val enabled = hasTestTag(tag) and isEnabled()
+                    screen.waitUntil(30_000) { screen.onAllNodes(enabled).fetchSemanticsNodes().isNotEmpty() }
+                    screen.onNode(enabled).performClick()
+                }
+                fun edit(tag: String) {
+                    screen.onNode(hasScrollAction()).performScrollToNode(hasTestTag(tag))
+                    click(tag)
+                }
+                click("home-more-" + source.id)
+                click("home-move")
+                click("home-destination-" + parent.id)
+                click("home-destination-$mount")
+                screen.onNodeWithText(context.getString(R.string.df_move_across)).assertIsDisplayed()
+                click("home-confirm")
+                screen.waitUntil(30_000) { screen.onAllNodesWithTag("home-confirm").fetchSemanticsNodes().isEmpty() }
+                assertEquals(listOf(parent.id), client.listFolders().map { it.id })
+                val updated = api.snapshot().keys.single()
+                val moved = updated.folders.single()
+                assertEquals(source.name, moved.name)
+
+                click("tab-sync")
+                edit("sync-edit")
+                edit("sync-cloud")
+                click("sync-destination-" + parent.id)
+                click("sync-destination-$mount")
+                click("sync-destination-$mount:" + moved.id)
+                click("sync-use-destination")
+                val selected = context.getString(R.string.df_external_destination, "/Backups/Archive/Camera")
+                screen.onNode(hasScrollAction()).performScrollToNode(hasText(selected))
+                screen.onNodeWithText(selected).assertIsDisplayed()
+
+                // A stale selection must not become an implicit upload to the local root.
+                api.deleteFolder(updated, moved.id)
+                edit("sync-cloud")
+                val missing = context.getString(R.string.df_destination_unavailable)
+                screen.waitUntil(30_000) { screen.onAllNodesWithText(missing).fetchSemanticsNodes().isNotEmpty() }
+                screen.onNodeWithTag("sync-use-destination").assertIsNotEnabled()
+            }
+        } finally {
+            if (original == null) vault.clear() else vault.save(original)
+            client.logout()
+        }
+    }
+
     @Test fun libraryMountAppearsInsideTheChosenFolderInHome() {
         val server = InstrumentationRegistry.getArguments().getString("syncServer")
         assumeNotNull(server)

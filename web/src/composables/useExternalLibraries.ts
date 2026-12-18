@@ -1,6 +1,7 @@
 import { onMounted, onScopeDispose, ref, shallowRef } from "vue";
 import { i18n } from "@/locales";
 import { ApiError, trackSession } from "@/api/client";
+import type { MoveDestination } from "@/api/types";
 import { listLibraries, saveLibrary, type ExternalLibrary } from "@/external/catalog";
 import { StorageError } from "@/external/transport";
 import { useAuthStore } from "@/stores/auth";
@@ -66,10 +67,10 @@ export function createLibrarySession() {
     return libraries.find(library => library.id === id);
   }
 
-  async function save(library: ExternalLibrary) {
+  async function save(library: ExternalLibrary, destination?: MoveDestination) {
     const start = generation;
     const sameSession = trackSession();
-    const updated = await saveLibrary(key(), library);
+    const updated = await saveLibrary(key(), library, destination);
     if (generation === start && sameSession() &&
         !libraries.value.some(row => row.id === updated.id && row.revision > updated.revision)) {
       libraries.value = [...libraries.value.filter(row => row.id !== updated.id), updated];

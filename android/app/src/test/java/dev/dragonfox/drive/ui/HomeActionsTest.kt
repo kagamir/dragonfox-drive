@@ -19,6 +19,19 @@ class HomeActionsTest {
         assertEquals(setOf("picked", "leaf", "grandchild"), blockedDestinations(tree, chosen))
     }
 
+    @Test fun mountedDestinationsKeepLibraryIdentityAndAreExcludedWithTheirParent() {
+        val tree = listOf(CloudFolder("local", null, "Local"), CloudFolder("mount:a", "local", "A"),
+            CloudFolder("mount:a:photos", "mount:a", "Photos"), CloudFolder("mount:b", null, "B"),
+            CloudFolder("mount:b:photos", "mount:b", "Photos"))
+        val blocked = blockedDestinations(tree, listOf(HomeItem("local", true, "Local")))
+        assertEquals(setOf("local", "mount:a", "mount:a:photos"), blocked)
+        assertTrue(availableDestination(null, tree))
+        assertTrue(availableDestination("mount:a", tree))
+        assertTrue(availableDestination("mount:b:photos", tree))
+        assertFalse(availableDestination("mount:a:photos", tree.filter { it.id !in blocked }))
+        assertFalse(availableDestination("mount:missing", tree))
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun leavingHomeDoesNotResubmitOrLoseThePendingResult() = runTest {
         val submissions = HomeSubmissions(this)

@@ -16,11 +16,12 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource as label
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.dragonfox.drive.R
+import dev.dragonfox.drive.protocol.CloudFolder
 import dev.dragonfox.drive.sync.FolderScanner
 import dev.dragonfox.drive.sync.MediaBucket
 import dev.dragonfox.drive.sync.storageDepth
@@ -188,18 +189,18 @@ internal fun RetryLine(error: String, retry: () -> Unit) {
 }
 
 @Composable
-internal fun CloudPicker(model: DriveModel, initial: String?, onBack: () -> Unit, onDone: (String?) -> Unit) {
+internal fun CloudPicker(folders: List<CloudFolder>, refreshFolders: suspend () -> Unit, initial: String?,
+    onBack: () -> Unit, onDone: (String?) -> Unit) {
     val context = LocalContext.current
     var active by rememberSaveable { mutableStateOf(initial) }
-    val folders = model.cloudFolders
+    val available = availableDestination(active, folders)
     var refresh by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(refresh) {
         loading = true; error = null
         try {
-            model.refreshFolders()
-            if (active != null && model.cloudFolders.none { it.id == active }) active = null
+            refreshFolders()
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             error = e.localizedMessage ?: context.getString(R.string.df_request_failed)
@@ -213,22 +214,28 @@ internal fun CloudPicker(model: DriveModel, initial: String?, onBack: () -> Unit
     BackHandler(active != null) { up() }
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
         Header(label(R.string.df_choose_cloud), ::up)
-        Text(remoteLabel(active, folders), Modifier.widthIn(max = 740.dp).fillMaxWidth().padding(16.dp),
-            style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+        if (!loading) Text(syncDestinationLabel(active, folders), Modifier.widthIn(max = 740.dp).fillMaxWidth().padding(16.dp),
+            style = MaterialTheme.typography.titleMedium, color = if (available) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
         LazyColumn(Modifier.widthIn(max = 740.dp).fillMaxWidth().weight(1f), contentPadding = PaddingValues(horizontal = 16.dp)) {
             when {
                 loading -> item { LoadingLine() }
                 error != null -> item { RetryLine(error.orEmpty()) { refresh++ } }
+                !available -> item {
+                    TextButton(onClick = { active = null }) { Text(label(R.string.df_root)) }
+                    TextButton(onClick = { refresh++ }) { Text(label(R.string.df_retry)) }
+                }
                 children.isEmpty() -> item { Text(label(R.string.df_no_subfolders), style = MaterialTheme.typography.bodyMedium) }
                 else -> items(children, key = { it.id }) { folder ->
-                    ListItem(headlineContent = { Text(folder.name) }, leadingContent = { Icon(painterResource(R.drawable.df_folder), null) },
+                    ListItem(headlineContent = { Text(folder.name) }, leadingContent = { DestinationIcon(folder) },
                         trailingContent = { Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null) },
-                        modifier = Modifier.fillMaxWidth().clickable { active = folder.id })
+                        modifier = Modifier.fillMaxWidth().testTag("sync-destination-" + folder.id).clickable { active = folder.id })
                     HorizontalDivider()
                 }
             }
         }
-        Button(onClick = { onDone(active) }, enabled = !loading && error == null,
-            modifier = Modifier.widthIn(max = 740.dp).fillMaxWidth().padding(16.dp)) { Text(label(R.string.df_use_destination)) }
+        Button(onClick = { onDone(active) }, enabled = !loading && error == null && available,
+            modifier = Modifier.widthIn(max = 740.dp).fillMaxWidth().padding(16.dp).testTag("sync-use-destination")) {
+            Text(label(R.string.df_use_destination))
+        }
     }
 }

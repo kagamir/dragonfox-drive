@@ -38,6 +38,7 @@ pub fn routes() -> Router<AppState> {
             get(storage_decoration::get).put(storage_decoration::put),
         )
         .route("/api/files", get(files::list).post(files::create))
+        .route("/api/files/delete-selection", post(folders::delete_selection))
         .route(
             "/api/files/:id/manifest",
             get(files::get_manifest).put(files::put_manifest),

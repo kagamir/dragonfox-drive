@@ -91,6 +91,30 @@ the library's own folder IDs determine parentage. The optional `viewMode`
 on the config or a folder selects `normal` or `photos`. Omit it for automatic
 classification.
 
+### Moving between storage locations
+
+A move within one location preserves the ciphertext and layout. For a
+cross-library move, the client decrypts one authenticated chunk at a time,
+uses new keys and content IDs, and writes with the target policy. It
+preserves the logical hierarchy, folder display modes, names, MIME types
+and source file timestamps. The optional encrypted file field `capturedAt`
+holds the original photo timestamp, corresponding to `captured_at` in a
+local manifest.
+
+Before removing any originals, the client verifies the new contents by
+reading them back. The server checks both the source and destination
+versions in one transaction when deleting local rows or marking external
+files for deletion. A changed snapshot prevents source removal. A failed
+move can leave copies at the destination. An interrupted external cleanup
+keeps its deletion markers for retry. Update both the server and client
+before using this operation.
+
+Android automatic backups use the same destination policy and folder IDs.
+The sync target stores the library ID and optional in-library folder ID
+on the device. Changing the local mount point preserves that selection.
+
+### Catalog versions
+
 The clients read versions 1–5. All new writes use version 5. Upgrade all
 clients before editing settings or files. An older client cannot safely
 preserve the placement of new objects. The authenticated catalog envelope,

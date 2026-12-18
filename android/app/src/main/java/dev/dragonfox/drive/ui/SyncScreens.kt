@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.dragonfox.drive.R
+import dev.dragonfox.drive.mounts.mountPath
 import dev.dragonfox.drive.protocol.CloudFolder
 import dev.dragonfox.drive.sync.FolderScanner
 import dev.dragonfox.drive.sync.storageDepth
@@ -46,6 +47,16 @@ internal fun remoteLabel(id: String?, folders: List<CloudFolder>): String {
         cursor = byId[cursor.parentId] ?: break
     }
     return "/" + parts.asReversed().joinToString("/")
+}
+
+internal fun availableDestination(id: String?, folders: List<CloudFolder>) =
+    id == null || folders.any { it.id == id }
+
+@Composable
+internal fun syncDestinationLabel(id: String?, folders: List<CloudFolder>): String {
+    if (!availableDestination(id, folders)) return label(R.string.df_destination_unavailable)
+    val path = remoteLabel(id, folders)
+    return if (id.mountPath() == null) path else label(R.string.df_external_destination, path)
 }
 
 @Composable
@@ -165,7 +176,8 @@ private fun Detail(icon: Int, title: String, subtitle: String) {
 }
 
 @Composable
-internal fun SyncEditor(mode: SyncMode, folders: List<String>, maxDepth: Int, target: String, allowed: Boolean, onGrant: () -> Unit,
+internal fun SyncEditor(mode: SyncMode, folders: List<String>, maxDepth: Int, target: String, targetAvailable: Boolean,
+    allowed: Boolean, onGrant: () -> Unit,
     onLocal: () -> Unit, onCloud: () -> Unit, onBack: () -> Unit, onSave: () -> Unit) {
     val context = LocalContext.current
     val eligible by produceState<List<String>?>(null, folders, maxDepth, allowed) {
@@ -195,11 +207,12 @@ internal fun SyncEditor(mode: SyncMode, folders: List<String>, maxDepth: Int, ta
             }
             item { Panel {
                 Detail(R.drawable.df_cloud, label(R.string.df_destination), target)
-                OutlinedButton(onClick = onCloud) { Text(label(R.string.df_choose_cloud)) }
+                OutlinedButton(onClick = onCloud, modifier = Modifier.testTag("sync-cloud")) { Text(label(R.string.df_choose_cloud)) }
             } }
             item { Text(label(R.string.df_directory_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         }
-        Button(onClick = onSave, enabled = folders.isNotEmpty() && allowed, modifier = Modifier.widthIn(max = 740.dp).fillMaxWidth().padding(16.dp)) {
+        Button(onClick = onSave, enabled = folders.isNotEmpty() && allowed && targetAvailable,
+            modifier = Modifier.widthIn(max = 740.dp).fillMaxWidth().padding(16.dp)) {
             Text(label(R.string.df_save))
         }
     }
